@@ -59,6 +59,15 @@ fn resize_to_exact_size() {
 }
 
 #[test]
+fn shrinking_mixes_light_like_an_eye_does() {
+    setup();
+    // Fine black and white stripes, seen from afar, are half as bright as white: 188 in sRGB numbers, not 128.
+    paint(&file("stripes.png"), 200, 40, |x, _| if x % 2 == 0 { WHITE } else { BLACK });
+    ok(&["picture", "resize", &file("stripes.png"), &file("stripes-small.png"), "--width", "50"]);
+    near(channels(&pixel(&file("stripes-small.png"), 25, 5))[0], 188.0, 4.0);
+}
+
+#[test]
 fn crop() {
     setup();
     ok(&["picture", "crop", &file("in.png"), &file("crop.png"), "--x", "10", "--y", "10", "--width", "50", "--height", "40"]);
@@ -295,6 +304,24 @@ fn cutout_removes_the_background() {
 }
 
 #[test]
+fn cutout_leaves_no_halo_of_the_old_background() {
+    if !has_model("cutout") {
+        return skip("cutout model not installed");
+    }
+    setup();
+    // A red ball with a soft edge on white: the edge is pink in the picture, and red with less of it in the cutout.
+    paint(&file("soft-ball.png"), 1600, 1200, |x, y| {
+        let away = (f64::from(x) - 800.0).hypot(f64::from(y) - 600.0);
+        let white = ((away - 340.0) / 4.0).clamp(0.0, 1.0) * 255.0;
+        [255, white as u8, white as u8, 255]
+    });
+    ok(&["picture", "cutout", &file("soft-ball.png"), &file("soft-cut.png")]);
+    let soft: Vec<f64> = rgba(&file("soft-cut.png"), None).chunks(4).filter(|p| (60..200).contains(&p[3])).map(|p| f64::from(p[1])).collect();
+    let white = soft.iter().sum::<f64>() / soft.len().max(1) as f64;
+    assert!(soft.len() > 1000 && white < 80.0, "{} soft pixels with {white} of white in them", soft.len());
+}
+
+#[test]
 fn depth_makes_a_near_white_far_black_map() {
     if !has_model("depth") {
         return skip("depth model not installed");
@@ -426,6 +453,18 @@ fn compose_blends_rotates_and_rejects_bad_layers() {
     assert!(cli(&["picture", "compose", &file("bad-blend.json"), &file("x.png")]).stderr.contains("Unknown blend"));
     fs::write(file("no-layers.json"), json!({ "width": 10 }).to_string()).unwrap();
     assert!(cli(&["picture", "compose", &file("no-layers.json"), &file("x.png")]).stderr.contains("needs \"layers\""));
+}
+
+#[test]
+fn a_turned_picture_layer_has_smooth_edges() {
+    setup();
+    paint(&file("red.png"), 100, 100, |_, _| RED);
+    let design = json!({ "width": 200, "height": 200, "background": "#000000", "layers": [{ "image": "red.png", "x": 50, "y": 50, "rotate": 10 }] });
+    fs::write(file("turned.json"), design.to_string()).unwrap();
+    ok(&["picture", "compose", &file("turned.json"), &file("turned.png")]);
+    // Along the turned sides the red fades into the black instead of stepping.
+    let between = rgba(&file("turned.png"), None).chunks(4).filter(|p| (30..225).contains(&p[0])).count();
+    assert!(between > 200, "only {between} mixed pixels along the edges");
 }
 
 #[test]

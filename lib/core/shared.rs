@@ -3605,7 +3605,13 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
                 "Apache-2.0",
             ),
         ),
-        ("cutout", model("onnx-community/BiRefNet_lite-ONNX", strings!["config.json", "onnx/model.onnx"], "picture cutout, video reframe --follow: remove the background. 225 MB", "MIT")),
+        (
+            "cutout",
+            AiModel {
+                revision: "de15b22ba131738a16dff04aab8bdf8dc32e3ac1", // picture.rs has its steps written for exactly this file
+                ..model("onnx-community/BiRefNet_lite-ONNX", strings!["config.json", "onnx/model.onnx"], "picture cutout, video reframe --follow: remove the background. 225 MB", "MIT")
+            },
+        ),
         (
             "depth",
             model("onnx-community/depth-anything-v2-small", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "picture depth, picture parallax: how far away everything is. 100 MB", "Apache-2.0"),
