@@ -3494,7 +3494,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         // 3. The parts of the picture, a few at the same time; meanwhile the music, the voice-over and the mix.
         let mixed = ctx.temp_file("mix-final.wav");
         let mut tracks = movie.audio.clone().unwrap_or_default();
-        let (cached, moments) = std::thread::scope(|scope| -> Result<(usize, Option<PictureMoments>)> {
+        let cached = std::thread::scope(|scope| -> Result<usize> {
             let helper = std::thread::Builder::new().stack_size(16 << 20);
             let (backing, spoken, tracks) = (&mut backing, &mut spoken, &mut tracks);
             let (movie, ctx, lengths, scene_sound, mixed, speak) = (&movie, &ctx, &lengths, &scene_sound, &mixed, &speak);
@@ -3523,9 +3523,9 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
                 }
                 mix_sound(movie, tracks, lengths, scene_sound, length, mixed, ctx)
             })?;
-            let picture = (|| -> Result<(usize, Option<PictureMoments>)> {
+            let picture = (|| -> Result<usize> {
                 if sound_only {
-                    return Ok((0, None));
+                    return Ok(0);
                 }
                 let mut cached = movie.scenes.len();
                 if picture_cached {
@@ -3538,16 +3538,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
                     join_parts(&parts, &partial, ctx)?;
                     move_file(&partial, &picture_file)?; // only finished pictures go into the cache
                 }
-                // The picture's part of the check (every frame read) is saved with the cached picture.
-                let moments = match read_json_as(&moments_file) {
-                    Ok(moments) => moments,
-                    Err(_) => {
-                        let moments = picture_moments(&picture_file)?;
-                        fs::write(&moments_file, json_text(&moments))?;
-                        moments
-                    }
-                };
-                Ok((cached, Some(moments)))
+                Ok(cached)
             })();
             let sounds = sounds.join().unwrap_or_else(|_| Err(anyhow!("Making the sound failed.")));
             let picture = picture?;
@@ -3579,14 +3570,28 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
 
         // 4. Picture and sound together. The mix was limited with room for AAC; if the finished sound still peaks
         // above -1.2 dB, it is limited lower and put in again (sound only, quick). A mix kept as given is left alone.
+        // Meanwhile the picture's part of the check reads every frame (once: it is saved with the cached picture).
         let picture = (!sound_only).then_some(picture_file.as_str());
-        mux(picture, &mixed, output, length, None, &ctx)?;
-        if !ctx.as_given {
-            let peak = listen::loudness(output)?.peak;
-            if peak > -1.2 {
-                mux(picture, &mixed, output, length, Some(-2.0 - (peak + 1.5)), &ctx)?;
+        let moments = std::thread::scope(|scope| -> Result<Option<PictureMoments>> {
+            let moments = picture.map(|picture| {
+                scope.spawn(|| match read_json_as(&moments_file) {
+                    Ok(moments) => Ok(moments),
+                    Err(_) => {
+                        let moments = picture_moments(picture)?;
+                        fs::write(&moments_file, json_text(&moments))?;
+                        Ok(moments)
+                    }
+                })
+            });
+            mux(picture, &mixed, output, length, None, &ctx)?;
+            if !ctx.as_given {
+                let peak = listen::loudness(output)?.peak;
+                if peak > -1.2 {
+                    mux(picture, &mixed, output, length, Some(-2.0 - (peak + 1.5)), &ctx)?;
+                }
             }
-        }
+            moments.map(|moments| moments.join().unwrap_or_else(|_| Err(anyhow!("the picture check crashed")))).transpose()
+        })?;
 
         // 5. Quality check. A picture that holds still inside a title, canvas, page, color or unmoving picture scene,
         // or is black inside a color scene, is how it was designed; so is silence where nothing was meant to sound.
