@@ -359,56 +359,95 @@ pub fn band_name(hz: f64) -> String {
 }
 
 /// How strong each octave band is, in dB compared with the whole sound (one number per BAND_CENTERS entry).
-/// 0 dB = all of it; -20 dB = a hundredth. Looks at up to 400 blocks spread over the sound. rate: usually RATE.
+/// 0 dB = all of it; -20 dB = a hundredth. rate: usually RATE.
 pub fn band_levels(mono: &[f32], rate: u32) -> Result<Vec<f64>> {
+    let mut bands = BandMeter::new(rate);
+    bands.add(mono);
+    bands.levels()
+}
+
+/// The band levels of a file, both channels averaged, read a little at a time.
+pub fn band_levels_of(input: &str) -> Result<Vec<f64>> {
+    let mut bands = BandMeter::new(RATE);
+    each_mono_block(input, |mono| bands.add(mono))?;
+    bands.levels()
+}
+
+// Adds up how strong every frequency is, one block of SIZE samples after the other.
+struct BandMeter {
+    rate: u32,
+    fft: Arc<dyn rustfft::Fft<f64>>,
+    window: Vec<f64>,
+    waiting: Vec<f32>, // samples that do not fill a block yet
+    power: Vec<f64>,
+    blocks: usize,
+}
+
+impl BandMeter {
     const SIZE: usize = 8192;
-    if mono.len() < SIZE {
-        bail!("The sound is too short to measure (needs a quarter of a second or more).");
+
+    fn new(rate: u32) -> BandMeter {
+        let size = BandMeter::SIZE;
+        // Soft edges (Hann window).
+        let window = (0..size).map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (size - 1) as f64).cos()).collect();
+        BandMeter { rate, fft: FftPlanner::new().plan_fft_forward(size), window, waiting: Vec::new(), power: vec![0.0; size / 2], blocks: 0 }
     }
-    let mut power = vec![0.0; SIZE / 2];
-    let step = SIZE.max((mono.len() - SIZE) / 400);
-    let fft = FftPlanner::new().plan_fft_forward(SIZE);
-    let mut block = vec![Complex::default(); SIZE];
-    let mut start = 0;
-    while start + SIZE <= mono.len() {
-        for (i, value) in block.iter_mut().enumerate() {
-            // Soft edges (Hann window).
-            *value = Complex::from(f64::from(mono[start + i]) * (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (SIZE - 1) as f64).cos()));
+
+    fn add(&mut self, mono: &[f32]) {
+        self.waiting.extend_from_slice(mono);
+        let mut blocks = self.waiting.chunks_exact(BandMeter::SIZE);
+        for samples in &mut blocks {
+            let mut block: Vec<Complex<f64>> = samples.iter().zip(&self.window).map(|(v, w)| Complex::from(f64::from(*v) * w)).collect();
+            self.fft.process(&mut block);
+            self.power.iter_mut().zip(&block).for_each(|(sum, value)| *sum += value.norm_sqr());
+            self.blocks += 1;
         }
-        fft.process(&mut block);
-        for (sum, value) in power.iter_mut().zip(&block) {
-            *sum += value.norm_sqr();
-        }
-        start += step;
+        self.waiting = blocks.remainder().to_vec();
     }
-    let hz = |k: usize| k as f64 * f64::from(rate) / SIZE as f64;
-    let total: f64 = (0..SIZE / 2).filter(|&k| hz(k) >= 22.0 && hz(k) < 22600.0).map(|k| power[k]).sum();
-    Ok(BAND_CENTERS
-        .iter()
-        .map(|&center| {
-            let sum: f64 = (0..SIZE / 2).filter(|&k| hz(k) >= center / std::f64::consts::SQRT_2 && hz(k) < center * std::f64::consts::SQRT_2).map(|k| power[k]).sum();
-            round_to(10.0 * (sum.max(1e-20) / total.max(1e-20)).log10(), 1)
-        })
-        .collect())
+
+    fn levels(&self) -> Result<Vec<f64>> {
+        if self.blocks == 0 {
+            bail!("The sound is too short to measure (needs a quarter of a second or more).");
+        }
+        let between = |low: f64, high: f64| -> f64 {
+            self.power.iter().enumerate().filter(|(k, _)| (low..high).contains(&(*k as f64 * f64::from(self.rate) / BandMeter::SIZE as f64))).map(|(_, power)| power).sum()
+        };
+        let total = between(22.0, 22600.0);
+        let level = |center: &f64| 10.0 * (between(center / std::f64::consts::SQRT_2, center * std::f64::consts::SQRT_2).max(1e-20) / total.max(1e-20)).log10();
+        Ok(BAND_CENTERS.iter().map(|center| round_to(level(center), 1)).collect())
+    }
+}
+
+// Read a sound with both channels averaged into one (at RATE), a block at a time.
+fn each_mono_block(input: &str, mut use_block: impl FnMut(&[f32])) -> Result<()> {
+    let mut reader = SoundReader::open(input, 0.0, None)?;
+    let (mut block, mut mono) = (Vec::new(), Vec::new());
+    while reader.read(&mut block)? {
+        mono.clear();
+        mono.extend(block.chunks_exact(2).map(|frame| (frame[0] + frame[1]) / 2.0));
+        use_block(&mono);
+    }
+    Ok(())
 }
 
 /// Both channels of a sound averaged into one (at RATE).
 pub fn mono_of(input: &str) -> Result<Vec<f32>> {
-    let channels = decode(input, 0.0, None)?;
-    Ok(channels[0].iter().zip(&channels[1]).map(|(l, r)| (l + r) / 2.0).collect())
+    let mut sound = Vec::new();
+    each_mono_block(input, |mono| sound.extend_from_slice(mono))?;
+    Ok(sound)
 }
 
 /// EQ a sound toward the tonal balance of a reference (a track that sounds the way you want):
 /// one gentle filter per octave, each at most 12 dB up or down. strength: 0..1 of the way there.
 /// Answers { before, reference, after, gains } (each band name → dB).
 pub fn match_reference(input: &str, output: &str, reference: &str, strength: f64) -> Result<Answer> {
-    let before = band_levels(&mono_of(input)?, RATE)?;
-    let target = band_levels(&mono_of(reference)?, RATE)?;
+    let before = band_levels_of(input)?;
+    let target = band_levels_of(reference)?;
     let gains: Vec<f64> = before.iter().zip(&target).map(|(level, goal)| round_to(((goal - level) * strength).clamp(-12.0, 12.0), 1)).collect();
     let filter: Vec<String> = BAND_CENTERS.iter().zip(&gains).map(|(center, gain)| format!("equalizer=f={center}:t=o:w=1:g={gain}")).collect();
     // A video keeps its picture as it is.
     edit_sound(input, output, &[], &format!("{},alimiter=limit=0.95:latency=1", filter.join(",")), true, &[])?;
-    let after = band_levels(&mono_of(output)?, RATE)?;
+    let after = band_levels_of(output)?;
     let named = |values: &[f64]| BAND_CENTERS.iter().zip(values).map(|(c, v)| (band_name(*c), json!(v))).collect::<Map<String, Value>>();
     answer(json!({ "before": named(&before), "reference": named(&target), "after": named(&after), "gains": named(&gains) }))
 }
