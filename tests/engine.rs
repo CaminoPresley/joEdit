@@ -74,6 +74,48 @@ fn a_file_that_is_not_media_says_so() {
 }
 
 #[test]
+fn a_changed_file_is_probed_again() {
+    let path = file("changing.mp4");
+    let color = |size: &str| run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=red:s={size}:d=0.2"), &path]);
+    color("64x32");
+    assert_eq!(probe(&path).unwrap().video().unwrap().width, 64);
+    assert_eq!(probe(&path).unwrap().video().unwrap().width, 64);
+    color("128x64");
+    assert_eq!(probe(&path).unwrap().video().unwrap().width, 128);
+}
+
+// Which program wrote a video's H.264: x264 signs its streams, Apple's media engine does not.
+fn written_by_x264(path: &str) -> bool {
+    let bytes = fs::read(path).unwrap();
+    bytes.windows(4).any(|part| part == b"x264")
+}
+
+#[test]
+fn finished_videos_are_whole_whichever_encoder_writes_them() {
+    setup();
+    // The same edit with Apple's media engine (where there is one) and with the processor.
+    ok(&["video", "resize", &file("in.mp4"), &file("engine.mp4"), "--width", "160"]);
+    let run = cli_in(&lib(), &DIR, &["video", "resize", &file("in.mp4"), &file("processor.mp4"), "--width", "160"], &[("JOEDIT_VIDEO_CPU", "1")]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(written_by_x264(&file("processor.mp4")));
+    let frames = |path: &str| read_frames(path, &FrameOptions::default()).unwrap().map(|frame| frame.unwrap().pixels).collect::<Vec<_>>();
+    let (engine, processor) = (frames(&file("engine.mp4")), frames(&file("processor.mp4")));
+    assert_eq!(engine.len(), processor.len());
+    for (a, b) in engine.iter().zip(&processor) {
+        let off: u64 = a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+        assert!(off / (a.len() as u64) < 4, "the pictures differ by {} on average", off / a.len() as u64);
+    }
+    assert_eq!(stream_facts(&file("engine.mp4")), stream_facts(&file("processor.mp4")));
+    // Drawings stay with x264 (smaller), and so does a picture wider than the media engine takes.
+    let mut out = write_video(&file("drawn.mp4"), &VideoOptions { width: 64, height: 32, fps: 10.0, drawn: true, ..Default::default() }).unwrap();
+    out.write(&vec![128; 64 * 32 * 4]).unwrap();
+    out.finish().unwrap();
+    assert!(written_by_x264(&file("drawn.mp4")));
+    ok(&["video", "resize", &file("in.mp4"), &file("wide.mp4"), "--width", "4400"]);
+    assert_eq!(probe(&file("wide.mp4")).unwrap().video().unwrap().width, 4400);
+}
+
+#[test]
 fn frames_go_out_of_and_back_into_a_video() {
     let mut out = write_video(&file("frames.mp4"), &VideoOptions { width: 64, height: 32, fps: 10.0, ..Default::default() }).unwrap();
     for i in 0..10 {

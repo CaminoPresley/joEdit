@@ -408,7 +408,93 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
     let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
     all.extend(bt709(args));
+    if let Some(encoded) = on_media_engine(&all) {
+        // A picture the media engine does not take (wider than 4096), or an engine that is not there: the processor does it.
+        match run_with("ffmpeg", &reading_alpha(&decode_on_media_engine(&encoded)), &[], cwd) {
+            Err(error) if error.to_string().contains("videotoolbox") => {}
+            done => return done.map(|_| ()),
+        }
+    }
     run_with("ffmpeg", &reading_alpha(&all), &[], cwd).map(|_| ())
+}
+
+// ---------- The media engine ----------
+// Apple's chips have a part of their own for video: it reads and writes H.264 and HEVC without the processor. Finished
+// H.264 is written by it at a quality that measured as good as x264's (FINAL_PRESET at FINAL_CRF) in every test film.
+
+/// True on a Mac with Apple Silicon. Not in a virtual machine (it has no media engine), nor with JOEDIT_VIDEO_CPU=1.
+static MEDIA_ENGINE: LazyLock<bool> = LazyLock::new(|| {
+    let asked_off = std::env::var("JOEDIT_VIDEO_CPU").is_ok_and(|v| !v.is_empty());
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && !asked_off && !is_virtual_mac()
+});
+
+#[cfg(target_os = "macos")]
+fn is_virtual_mac() -> bool {
+    let (mut answer, mut size) = (0i32, size_of::<i32>());
+    // SAFETY: `answer` is the 4 bytes that `size` says, and the name is a C string.
+    let asked = unsafe { libc::sysctlbyname(c"kern.hv_vmm_present".as_ptr(), (&raw mut answer).cast(), &mut size, std::ptr::null_mut(), 0) };
+    asked == 0 && answer == 1
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_virtual_mac() -> bool {
+    false
+}
+
+/// The same ffmpeg command with its finished H.264 (FINAL_PRESET, FINAL_CRF, yuv420p) written by the media engine, or None
+/// where there is none or the command writes something else.
+fn on_media_engine(args: &[String]) -> Option<Vec<String>> {
+    let after_inputs = args.iter().rposition(|a| a == "-i").map_or(0, |at| at + 2);
+    let has = |flag: &str, value: &str| args[after_inputs.min(args.len())..].windows(2).any(|pair| pair[0] == flag && pair[1] == value);
+    let finished = has("-c:v", "libx264") && has("-preset", FINAL_PRESET) && has("-crf", FINAL_CRF) && has("-pix_fmt", "yuv420p");
+    if !finished || !*MEDIA_ENGINE {
+        return None;
+    }
+    let mut changed = args[..after_inputs].to_vec();
+    let mut rest = args[after_inputs..].iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "-c:v" => {
+                rest.next();
+                changed.extend(strings!["-c:v", "h264_videotoolbox", "-q:v", MEDIA_ENGINE_QUALITY, "-g", "60"]);
+            }
+            "-preset" | "-crf" => {
+                rest.next();
+            }
+            // The same color tags, written into the stream (see bt709).
+            "-x264-params" => {
+                rest.next();
+                changed.extend(strings!["-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"]);
+            }
+            _ => changed.push(arg.clone()),
+        }
+    }
+    Some(changed)
+}
+
+// The media engine's quality (0..100) for finished videos. 84 and up keeps the fine dither of soft gradients, which 83
+// turns into bands; there it scored at least as well as x264 "faster" at CRF 17 on films, footage and drawings (PSNR,
+// SSIM, XPSNR, mean and worst frame).
+const MEDIA_ENGINE_QUALITY: &str = "84";
+
+// True if the media engine is here and reads this kind of video, to the same bits as the processor. Only videos that say
+// they are BT.709 (cameras, phones, joEdit's own): it gives the picture in another layout (nv12), and on the way back from
+// it ffmpeg would change the colors of a video that says nothing or something else.
+fn media_engine_reads(video: &Stream) -> bool {
+    *MEDIA_ENGINE && matches!(video.codec_name.as_str(), "h264" | "hevc") && video.color_space.as_deref() == Some("bt709")
+}
+
+// The H.264 and HEVC inputs of an ffmpeg command read by the media engine too (ffmpeg reads what it cannot on the processor).
+fn decode_on_media_engine(args: &[String]) -> Vec<String> {
+    let mut all = Vec::new();
+    for (at, arg) in args.iter().enumerate() {
+        let own_format = at >= 2 && args[at - 2] == "-f";
+        if arg == "-i" && !own_format && args.get(at + 1).is_some_and(|input| video_facts(input).media_engine) {
+            all.extend(strings!["-hwaccel", "videotoolbox"]);
+        }
+        all.push(arg.clone());
+    }
+    all
 }
 
 const VIDEO_FILES: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
@@ -497,6 +583,7 @@ pub fn reading_alpha<S: AsRef<str>>(args: &[S]) -> Vec<String> {
 struct VideoFacts {
     hdr: bool,
     alpha_decoder: Option<&'static str>,
+    media_engine: bool, // Apple's media engine can read it
 }
 
 /// True if a file's (first) video is HDR (see `Stream::is_hdr`). Pictures, sounds and unreadable files are not.
@@ -509,7 +596,7 @@ fn video_facts(path: &str) -> VideoFacts {
     if !meta.is_file() || has_extension(path, &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "txt", "json", "srt", "vtt", "ass", "cube"]) {
         return VideoFacts::default();
     }
-    probe(path).ok().and_then(|p| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder() })).unwrap_or_default()
+    probe(path).ok().and_then(|p| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder(), media_engine: media_engine_reads(v) })).unwrap_or_default()
 }
 
 // Put HDR_TO_SDR in front of the picture of every HDR input of an ffmpeg command (see bt709). Inputs read with a
@@ -1121,10 +1208,13 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
         let fps = video.fps();
         if fps > 0.0 { fps } else { 30.0 }
     });
+    // swscale's exact settings: colors are spread smoothly over the pixels (by default each 2x2 block keeps one color,
+    // which leaves steps along red and blue edges) and rounded right.
+    let exact = ":flags=bicubic+accurate_rnd+full_chroma_int";
     let scale = if options.height.is_some() {
-        format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}")
+        format!("scale={width}:{height}:force_original_aspect_ratio=increase{exact},crop={width}:{height}")
     } else {
-        format!("scale={width}:{height}")
+        format!("scale={width}:{height}{exact}")
     };
     let mut filters = Vec::new();
     // The frames before `start` come along (from the key frame before it, at times below 0) until fps has used them.
@@ -1148,6 +1238,13 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     }
     if let Some(start) = options.start.filter(|s| *s != 0.0) {
         args.extend(strings!["-ss", start]);
+    }
+    // The media engine reads as fast and leaves the processor to the edit. Not for small frames of small or H.264 videos,
+    // which the processor reads up to three times as fast, nor for a few frames: it takes a tenth of a second to start.
+    let whole = (width, height) == (video.width, video.height);
+    let big_hevc = video.codec_name == "hevc" && video.width.max(video.height) > 1920;
+    if (whole || big_hevc) && options.count.is_none() && media_engine_reads(video) {
+        args.extend(strings!["-hwaccel", "videotoolbox"]);
     }
     args.extend(strings!["-i", input]);
     for file in &options.inputs {
@@ -1297,8 +1394,9 @@ pub fn grab_frame(input: &str, time: f64, width: Option<u32>) -> Result<Option<F
 }
 
 /// How `write_video` writes. audio: a sound file to mux in. Every frame is kept, however short the sound is.
-/// audio_end: where the sound stops, in seconds (None: it plays to its end). The encoder settings come from the
-/// output's extension (see `video_encoder`).
+/// audio_end: where the sound stops, in seconds (None: it plays to its end). drawn: the frames are drawings (titles,
+/// charts), which x264 writes in a third of the media engine's size and just as fast. The encoder settings come from
+/// the output's extension (see `video_encoder`).
 #[derive(Debug, Clone, Default)]
 pub struct VideoOptions {
     pub width: u32,
@@ -1308,6 +1406,7 @@ pub struct VideoOptions {
     pub audio_end: Option<f64>,
     pub transparent: bool,
     pub draft: bool,
+    pub drawn: bool,
 }
 
 /// Writes RGBA frames into a video: `write(pixels)` for every frame, then `finish()`.
@@ -1335,6 +1434,12 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     rest.extend(video_encoder(output, options.transparent, options.draft));
     rest.push(output.to_string());
     args.extend(bt709(&rest));
+    if !options.drawn
+        && options.width.max(options.height) <= 4096
+        && let Some(encoded) = on_media_engine(&args)
+    {
+        args = encoded;
+    }
     let (messages, stderr) = Messages::new()?;
     let mut command = Process::new(FFMPEG.as_str());
     command.args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(stderr);
