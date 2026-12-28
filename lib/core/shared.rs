@@ -3904,6 +3904,13 @@ const GPU_MODELS: &[(&str, &str)] = &[
     ("speakers", "onnx/model.onnx"),         // 68 → 31
 ];
 
+/// How every ONNX model is run. Its threads wait for more work by spinning for 20 millionths of a second, not for the
+/// usual thousand: as fast (measured with speech to text, voices, things and faces), for a third less processor time.
+pub fn onnx_builder(environment: &ort::environment::Environment) -> Result<ort::session::builder::SessionBuilder> {
+    let builder = ort::session::Session::builder(environment).map_err(|e| anyhow!("{e}"))?;
+    builder.with_config_entry("session.intra_op.spin_duration_us", "20").map_err(|e| anyhow!("{e}"))
+}
+
 /// One ONNX file of an installed model, ready to run with ONNX Runtime (lock it to run: `session.lock()`).
 /// file: e.g. "onnx/model.onnx". It runs on the GPU when it is one of GPU_MODELS and this computer can, else on the CPU
 /// (always there with JOEDIT_AI_CPU=1).
@@ -3911,17 +3918,16 @@ pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Sess
     let path = require_model(name)?.join(file);
     load_model(&format!("onnx:{}", path.display()), || {
         let environment = onnx_environment()?;
-        let builder = || ort::session::Session::builder(&environment).map_err(|e| anyhow!("{e}"));
         if GPU_MODELS.contains(&(name, file)) && onnx_gpu(&environment) {
             let gpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider")).take(1);
             // A GPU that cannot load it is no reason to stop: the CPU can.
-            if let Ok(session) = builder()?.with_devices(gpu, None).map_err(|e| anyhow!("{e}")).and_then(|mut b| b.commit_from_file(&path).map_err(|e| anyhow!("{e}"))) {
+            if let Ok(session) = onnx_builder(&environment)?.with_devices(gpu, None).map_err(|e| anyhow!("{e}")).and_then(|mut b| b.commit_from_file(&path).map_err(|e| anyhow!("{e}"))) {
                 return Ok(Mutex::new(session));
             }
         }
         // On the CPU, like Transformers.js did: ort's default hands models to CoreML on macOS, which can stall for minutes.
         let cpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "CPUExecutionProvider")).take(1);
-        let session = builder()?
+        let session = onnx_builder(&environment)?
             .with_devices(cpu, None)
             .map_err(|e| anyhow!("{e}"))?
             .commit_from_file(&path)
