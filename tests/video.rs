@@ -416,14 +416,18 @@ fn a_clip_with_two_sound_tracks_keeps_only_the_first() {
 fn edits_are_tagged_bt709_and_can_replace_their_input() {
     setup();
     fs::copy(file("in.mp4"), file("same.mp4")).unwrap();
-    ok(&["video", "flip", &file("same.mp4"), &file("same.mp4"), "--direction", "vertical"]);
-    let made = info(&file("same.mp4"));
-    assert_eq!((made.width, made.height, made.has_audio), (320, 240, true));
-    let output = std::process::Command::new(joedit::core::shared::FFPROBE.as_str())
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_space,color_primaries,color_transfer", "-of", "csv=p=0", &file("same.mp4")])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "bt709,bt709,bt709");
+    // One big enough for a graphics card's encoder too, where there is one.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=2", "-f", "lavfi", "-i", "sine=d=2", "-pix_fmt", "yuv420p", &file("same-big.mp4")]);
+    for (name, size) in [("same.mp4", (320, 240)), ("same-big.mp4", (1920, 1080))] {
+        ok(&["video", "flip", &file(name), &file(name), "--direction", "vertical"]);
+        let made = info(&file(name));
+        assert_eq!((made.width, made.height, made.has_audio), (size.0, size.1, true));
+        let output = std::process::Command::new(joedit::core::shared::FFPROBE.as_str())
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_space,color_primaries,color_transfer", "-of", "csv=p=0", &file(name)])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "bt709,bt709,bt709", "{name}");
+    }
 }
 
 #[test]

@@ -408,6 +408,11 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
     let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
     all.extend(bt709(args));
+    // NVIDIA's encoder takes 0.2 s longer to start than x264: too long for a few seconds of video.
+    let pixels: f64 = all.windows(2).filter(|pair| pair[0] == "-i").map(|pair| video_facts(&pair[1]).pixels).sum();
+    if pixels > 0.0 && pixels < 100e6 {
+        all = without_nvenc(&all).unwrap_or(all);
+    }
     let result = run_with("ffmpeg", &reading_alpha(&all), &[], cwd).map(|_| ());
     // NVIDIA's encoder is busy, or takes no video of this size (under 145x49, over 4096): x264 does it.
     if result.is_err() && let Some(args) = without_nvenc(&all) {
@@ -500,7 +505,7 @@ pub fn nvenc_takes(codec: &str, width: u32, height: u32) -> bool {
 fn without_nvenc(args: &[String]) -> Option<Vec<String>> {
     let start = args.windows(2).position(|pair| pair[0] == "-c:v" && pair[1] == "h264_nvenc")?;
     let mut all = args.to_vec();
-    all.splice(start..start + nvenc("h264", 0.0).len(), strings!["-c:v", "libx264", "-preset", FINAL_PRESET, "-crf", FINAL_CRF]);
+    all.splice(start..start + nvenc("h264", 0.0).len(), strings!["-c:v", "libx264", "-preset", FINAL_PRESET, "-crf", FINAL_CRF, "-x264-params", "colorprim=bt709:transfer=bt709"]);
     Some(all)
 }
 
@@ -584,6 +589,7 @@ pub fn reading_alpha<S: AsRef<str>>(args: &[S]) -> Vec<String> {
 struct VideoFacts {
     hdr: bool,
     alpha_decoder: Option<&'static str>,
+    pixels: f64, // of all its frames together
 }
 static VIDEO_FACTS: LazyLock<Mutex<HashMap<String, VideoFacts>>> = LazyLock::new(Default::default);
 
@@ -602,7 +608,8 @@ fn video_facts(path: &str) -> VideoFacts {
     if let Some(found) = VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return *found;
     }
-    let found = probe(path).ok().and_then(|p| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder() })).unwrap_or_default();
+    let facts = |p: Probe| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder(), pixels: f64::from(v.width) * f64::from(v.height) * v.avg_fps() * p.duration() });
+    let found = probe(path).ok().and_then(facts).unwrap_or_default();
     VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found);
     found
 }
@@ -1425,7 +1432,9 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     }
     rest.extend(video_encoder(output, options.transparent, options.draft));
     rest.push(output.to_string());
-    if !nvenc_takes("h264", options.width, options.height) {
+    // Short graphics (they compress easily: about 5 seconds of 1080p) are done sooner with x264 (see ffmpeg_in).
+    let short = options.audio_end.is_some_and(|end| f64::from(options.width) * f64::from(options.height) * options.fps * end < 300e6);
+    if short || !nvenc_takes("h264", options.width, options.height) {
         rest = without_nvenc(&rest).unwrap_or(rest);
     }
     args.extend(bt709(&rest));
