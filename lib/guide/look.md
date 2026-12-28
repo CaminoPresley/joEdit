@@ -10,9 +10,9 @@ watch <video> [--output folder] [--count 12] [--every N]   everything about one 
                                             text, objects and faces with times, a contact sheet and strips of the busiest moments
 review <film> [--shots shots.json] [--output folder]   what is wrong with a finished film, measured, and four pictures to look at
 take <clip> [--still still.png] [--output folder]      what is wrong with one generated clip, measured, and a strip to look at
-sheet <video> <out.png> [--count 12] [--width 320]   frames from the whole video, labelled with times
+sheet <video> <out.png> [--count 12] [--width 376]   frames from the whole video, labelled with times
 strip <video> <out.png> --start S --end S [--count 8] [--width 240]   close-up of one moment
-scenes <video> [--threshold 0.3]            → times of shot changes (0.1 sensitive … 0.6 hard cuts only)
+scenes <video> [--threshold 0.3]            → times of shot changes: cuts, dissolves, wipes, slides, whips (0.1 sensitive … 0.6 hard cuts only)
 compare <pic1> <pic2> <out.png>             → difference 0..1, plus a picture marking differences in red
 colors <picture|video> [--count 6] [--swatch out.png]   → main colors (hex) and their share of the picture
 find <video|picture|folder> --query "a dog on a beach" [--top 5] [--every 1] [--sheet out.png]   search by meaning
@@ -31,7 +31,8 @@ index <folder> [--output index.json] [--every 2] [--only cuts,colors,things,face
   Whether the action happened, and what the hands do, is for your eyes: open the strip.
 - `sheet`, `strip` and `colors` take frames from the picture's own length, so a video whose sound goes on after the picture ends still works (a moment with no frame shows the last one, labelled "held").
 - `find` (`install vision`) searches what footage shows, not what it is called: `"close-up of hands typing"`, `"crowd cheering"`, `"logo on a white background"`. Each match has the best `time` and the whole moment (`start`–`end`), ready for `video trim` or a movie scene's `from`/`to`. Scores only mean something relative to each other within one search (so one picture alone gives no useful score). Frames are cached in `.joedit-cache/`, so further searches of the same footage take seconds. In a folder, files that cannot be read are listed under `skipped` and the rest are searched.
-- `read` on a video reads a frame only when it differs from the last frame read (reading takes about 2 s a frame), so slides, titles and still shots are quick.
+- `sheet` without `--width` makes its frames as big as fits on one page you see at full size (376 px for 12 frames of a wide video). For smaller details take fewer frames, or a wider `--width` and a crop.
+- `read` knows 50 languages (Latin letters, Chinese and Japanese) and takes well under a second a frame. On a video it reads a frame only when it differs from the last frame read. It can miss a space between words, so compare words loosely.
 - `objects`/`faces --draw` keep labels from covering each other. `faces` counts a face from `--min 0.7` (lower finds faces turned away, and more hands and patterns that only look like faces).
 - `objects` and `track` need `install objects` (`--what face` needs `install faces`); `read` needs `install read`. `objects` knows the 80 everyday COCO kinds (person, car, dog, cup, laptop …); for anything else (a guitar pick, a logo, a character) use `find` with words, or `video reframe --follow` for the main subject.
 - `track` saves `{label, width, height, every, points: [{time, x, y, width, height}]}`: the main thing's box every `--every` seconds, smoothed. Use it in a movie layer's `track` to make text or a picture follow it, or to steer your own crops and effects.

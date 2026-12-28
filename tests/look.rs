@@ -37,6 +37,31 @@ fn sheet_makes_a_labelled_grid_of_frames() {
 }
 
 #[test]
+fn sheet_fills_a_page_and_no_more() {
+    setup();
+    for (name, shape) in [("wide", "1920x1080"), ("upright", "1080x1920")] {
+        let (video, sheet) = (file(&format!("{name}-page.mp4")), file(&format!("{name}-page.png")));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=s={shape}:r=10:d=2"), "-pix_fmt", "yuv420p", &video]);
+        ok(&["look", "sheet", &video, &sheet]);
+        let (width, height) = size(&sheet);
+        assert!(width.max(height) <= 1544 && width.max(height) > 1400, "{name}: {width}x{height}");
+    }
+}
+
+#[test]
+fn sheet_shows_the_frame_of_each_time() {
+    setup();
+    // A new grey every 0.5 s, at 24 frames a second.
+    let steps: Vec<String> = (0..8).map(|n| format!("color=c=0x{0:02x}{0:02x}{0:02x}:s=320x180:r=24:d=0.5[g{n}]", 20 + 30 * n)).collect();
+    let joined: String = (0..8).map(|n| format!("[g{n}]")).collect();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", &format!("{};{joined}concat=n=8:v=1:a=0,format=yuv420p[v]", steps.join(";")), "-map", "[v]", &file("greys.mp4")]);
+    ok(&["look", "strip", &file("greys.mp4"), &file("greys.png"), "--start", "0.02", "--end", "3.52", "--count", "8", "--width", "100"]);
+    let strip = image::open(file("greys.png")).unwrap().to_rgb8();
+    let seen: Vec<u8> = (0..8).map(|n| strip.get_pixel(8 + 108 * n + 50, strip.height() - 50).0[0]).collect();
+    assert!(seen.iter().enumerate().all(|(n, grey)| (i32::from(*grey) - 20 - 30 * n as i32).abs() < 8), "{seen:?}");
+}
+
+#[test]
 fn sheet_explains_that_sound_files_have_no_picture() {
     setup();
     let result = cli(&["look", "sheet", &file("sound.mp3"), &file("x.png")]);
@@ -152,6 +177,19 @@ fn scenes_finds_the_cut_between_two_clips() {
 }
 
 #[test]
+fn scenes_finds_a_dissolve_and_no_cut_in_a_flash() {
+    setup();
+    let film = |name: &str, graph: &str| {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", graph, "-map", "[v]", "-pix_fmt", "yuv420p", &file(name)]);
+        ok_json(&["look", "scenes", &file(name)])["cuts"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect::<Vec<f64>>()
+    };
+    let dissolve = film("dissolve.mp4", &format!("{MOVING},settb=1/24[a];{OTHER},settb=1/24[b];[a][b]xfade=transition=fade:duration=0.5:offset=2.5[v]"));
+    assert!(dissolve.len() == 1 && (2.4..3.1).contains(&dissolve[0]), "{dissolve:?}");
+    let flash = film("flash.mp4", &format!("{MOVING},drawbox=color=white:t=fill:enable='between(n,36,37)'[v]"));
+    assert!(flash.is_empty(), "{flash:?}");
+}
+
+#[test]
 fn compare_same_picture_scores_0_different_pictures_more() {
     setup();
     // A mirrored copy (made with ffmpeg here; `picture flip` belongs to the picture area).
@@ -235,6 +273,11 @@ fn read_finds_the_text_in_a_picture_and_when_text_shows_in_a_video() {
     let line = &result["lines"][0];
     assert!((line["x"].as_f64().unwrap() - 100.0).abs() < 15.0 && (line["y"].as_f64().unwrap() - 160.0).abs() < 30.0, "{}", result["lines"]);
     assert!(Path::new(&file("sign-boxes.png")).exists());
+    // Small letters and spaces come through, and a picture without text has none.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "mandelbrot=s=1280x720", "-frames:v", "1", &file("no-words.png")]);
+    assert_eq!(ok_json(&["look", "read", &file("no-words.png")])["text"], "");
+    write_text(&file("no-words.png"), &file("some-words.png"), "Open every day of the week", 80.0, 600.0, 36.0);
+    assert_eq!(ok_json(&["look", "read", &file("some-words.png")])["text"], "Open every day of the week");
     // A video: the sign for 2 s, then a second line joins it for 2 s.
     write_text(&file("sign.png"), &file("sign2.png"), "THANKS FOR COMING", 100.0, 450.0, 70.0);
     run_ffmpeg(&[
@@ -370,6 +413,9 @@ fn faces_finds_faces_and_blur_faces_hides_them_in_a_moving_video() {
     ]);
     let found = ok_json(&["look", "faces", &file("people.jpg")]);
     assert_eq!(found["count"], 2, "{found}");
+    // The same two, small in a big picture.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("people.jpg"), "-vf", "scale=480:-2,pad=3840:2160:2700:1500:gray", &file("far-people.png")]);
+    assert_eq!(ok_json(&["look", "faces", &file("far-people.png")])["count"], 2);
     run_ffmpeg(&[
         "-loglevel", "error", "-y", "-loop", "1", "-i", &file("people.jpg"), "-f", "lavfi", "-i", "sine=frequency=300:duration=2",
         "-filter_complex", "[0]scale=960:-2,crop=640:480:x='80*t':y=40,format=yuv420p[v]", "-map", "[v]", "-map", "1:a", "-t", "2", "-r", "25", &file("people.mp4"),

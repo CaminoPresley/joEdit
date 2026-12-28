@@ -3639,16 +3639,18 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
         ),
         (
             "read",
-            model(
-                "onnx-community/Florence-2-base-ft",
-                strings![
-                    "config.json", "generation_config.json", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json",
-                    "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt",
-                    "onnx/vision_encoder.onnx", "onnx/embed_tokens.onnx", "onnx/encoder_model_q4.onnx", "onnx/decoder_model_merged_q4.onnx"
-                ],
-                "look read, look index: read the text in pictures and video, with where it is (Florence-2). 620 MB",
-                "MIT",
-            ),
+            AiModel {
+                revision: "b8f84f0b80c529de40b4fbb3544b84fa7233a513",
+                with: Some("read-boxes"),
+                ..model("PaddlePaddle/PP-OCRv6_small_rec_onnx", strings!["inference.onnx", "inference.yml"], "look read, look watch, look index, look review: read the text in pictures and video, with where it is, in 50 languages (PP-OCRv6). 31 MB", "Apache-2.0")
+            },
+        ),
+        (
+            "read-boxes",
+            AiModel {
+                revision: "28fe5895c24fd108c19eb3e8479f4ab385fbfc62",
+                ..model("PaddlePaddle/PP-OCRv6_small_det_onnx", strings!["inference.onnx"], "look read: where the lines of text are (installed with read). 10 MB", "Apache-2.0")
+            },
         ),
         ("speakers", model("Xenova/wavlm-base-plus-sv", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "listen speakers: who speaks when, from voice fingerprints (WavLM). 400 MB", "MIT")),
         ("faces", model("opencv/face_detection_yunet", strings!["face_detection_yunet_2023mar.onnx"], "look faces, look track --what face, video blur-faces: find faces (YuNet). 0.2 MB", "MIT")),
@@ -3876,6 +3878,13 @@ pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Re
     kept.downcast::<T>().map_err(|_| anyhow!("The model \"{key}\" was loaded as another type."))
 }
 
+/// Let go of a model file that this run is done with, and of its memory.
+pub fn forget_model(name: &str, file: &str) {
+    if let Ok(folder) = require_model(name) {
+        LOADED_MODELS.lock().unwrap_or_else(|e| e.into_inner()).remove(&format!("onnx:{}", folder.join(file).display()));
+    }
+}
+
 /// The model files that run on the GPU: the ones that measured faster there with the same output (M5 Pro, ONNX Runtime
 /// 1.31 with its WebGPU plug-in 0.5.0; milliseconds per run on the CPU and on the GPU). Not here, also measured: vision
 /// and sounds (about 1.4x, but slower than the CPU when the GPU is busy), faces (no faster), stems (1.3x, but it needs
@@ -3883,8 +3892,7 @@ pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Re
 const GPU_MODELS: &[(&str, &str)] = &[
     ("depth", "onnx/model.onnx"),            // 127 → 59
     ("objects", "onnx/model.onnx"),          // 42 → 21
-    ("read", "onnx/vision_encoder.onnx"),    // 375 → 194
-    ("read", "onnx/encoder_model_q4.onnx"),  // 100 → 27
+    ("read-boxes", "inference.onnx"),
     ("whisper", "onnx/encoder_model.onnx"),  // 77 → 35
     ("speakers", "onnx/model.onnx"),         // 68 → 31
 ];
