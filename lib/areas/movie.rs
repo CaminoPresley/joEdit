@@ -3189,10 +3189,8 @@ fn mix_sound(movie: &Movie, tracks: &[Track], lengths: &[f64], scene_sound: &str
         sound::mix_clips(&clips, output, &MixOptions { length: Some(length), duck: Some(12.0) })?;
         return Ok(());
     }
-    let raw = ctx.temp_file("mix.wav");
-    sound::mix_clips(&clips, &raw, &MixOptions { length: Some(length), duck: None })?;
-    // Set to the online standard loudness (silent movies stay silent).
-    sound::normalize(&raw, output)?;
+    // At the online standard loudness (silent movies stay silent).
+    sound::mix_and_master(&clips, output, &MixOptions { length: Some(length), duck: None }, -14.0, -1.5)?;
     Ok(())
 }
 

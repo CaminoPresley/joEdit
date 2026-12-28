@@ -880,6 +880,9 @@ pub struct Stream {
     pub sample_rate: Option<String>, // audio only, e.g. "48000"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<u32>, // audio only
+    /// Audio only: bits in a sample (16, 24, 32), for formats that keep whole samples (None: MP3, AAC ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bits: Option<u32>,
     pub disposition: Disposition,
     /// The average frame rate, a fraction like "30000/1001" (phone video with a changing rate: lower than r_frame_rate).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1018,6 +1021,7 @@ pub fn probe(input: &str) -> Result<Probe> {
             r_frame_rate: text(&s["r_frame_rate"]).unwrap_or_else(|| "0/1".to_string()),
             sample_rate: text(&s["sample_rate"]),
             channels: s["channels"].as_u64().map(|c| c as u32),
+            bits: text(&s["bits_per_raw_sample"]).map(|b| js_number(&b) as u32).or(s["bits_per_sample"].as_u64().map(|b| b as u32)).filter(|b| *b > 0 && codec_type == "audio"),
             disposition: Disposition { attached_pic: s["disposition"]["attached_pic"].as_u64().unwrap_or(0) as u8 },
             avg_frame_rate: text(&s["avg_frame_rate"]).filter(|rate| rate != "0/0").unwrap_or_default(),
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
