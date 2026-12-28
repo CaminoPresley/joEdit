@@ -2671,11 +2671,17 @@ fn known_flags(usage: &str) -> Vec<String> {
 }
 
 // Run a command. When NVIDIA's video encoder fails (too many videos at once, a size it does not take), it runs again
-// with the processor's.
+// with the processor's; when an AI model fails on the GPU (out of memory), it runs again on the processor.
 fn run_command(command: &Command, args: &Args) -> Result<Answer> {
     let result = try_command(command, args);
     let by_nvenc = |error: &Error| format!("{error:#}").contains("_nvenc");
     if result.as_ref().is_err_and(by_nvenc) && !NVENC_OFF.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return try_command(command, args);
+    }
+    let by_model = |error: &Error| ONNX_GPU_USED.load(std::sync::atomic::Ordering::Relaxed) && format!("{error:#}").contains("Non-zero status code");
+    if result.as_ref().is_err_and(by_model) && !ONNX_GPU_OFF.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        ONNX_GPU_USED.store(false, std::sync::atomic::Ordering::Relaxed);
+        LOADED_MODELS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         return try_command(command, args);
     }
     result
@@ -3979,9 +3985,9 @@ pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Re
 }
 
 /// The model files that run on the GPU: the ones that measured faster there with the same output (M5 Pro, ONNX Runtime
-/// 1.31 with its WebGPU plug-in 0.5.0; milliseconds per run on the CPU and on the GPU). Not here, also measured: vision
-/// and sounds (about 1.4x, but slower than the CPU when the GPU is busy), faces (no faster), stems (1.3x, but it needs
-/// 8 GB) and cutout (the plug-in cannot run it).
+/// 1.31 with its WebGPU plug-in 0.5.0; milliseconds per run on the CPU and on the GPU), and on an RTX 4060. Not here,
+/// also measured: vision and sounds (about 1.4x, but slower than the CPU when the GPU is busy), faces (no faster), stems
+/// (1.3x, but it needs 8 GB) and cutout (the plug-in cannot run it).
 const GPU_MODELS: &[(&str, &str)] = &[
     ("depth", "onnx/model.onnx"),            // 127 → 59
     ("objects", "onnx/model.onnx"),          // 42 → 21
@@ -3991,18 +3997,42 @@ const GPU_MODELS: &[(&str, &str)] = &[
     ("speakers", "onnx/model.onnx"),         // 68 → 31
 ];
 
+/// What an NVIDIA card runs on top of that (RTX 4060 beside a 6-core Ryzen 5; whole commands, seconds on the CPU and on
+/// the GPU). Text models, faces and cutout are slower there or cannot run.
+const NVIDIA_GPU_MODELS: &[(&str, &str)] = &[
+    ("vision", "onnx/vision_model.onnx"),    // 100 pictures: 14.4 → 4.4
+    ("sounds", "onnx/audio_model.onnx"),     // 4.0 → 3.8, with a third of the processor's work
+    ("stems", "htdemucs_fp16weights.onnx"),  // 40 s of music: 23.2 → 11.5; takes 3.7 GB of the card's memory
+];
+
+// Set when a model runs on the GPU, and when one failed there: from then on this run keeps to the CPU.
+static ONNX_GPU_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ONNX_GPU_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where this run's AI models work: "gpu" once one of them does, else "cpu".
+pub fn ai_device() -> &'static str {
+    if ONNX_GPU_USED.load(std::sync::atomic::Ordering::Relaxed) { "gpu" } else { "cpu" }
+}
+
+// True when a model file is to run on the GPU, if ONNX Runtime can use it (onnx_gpu).
+fn for_gpu(name: &str, file: &str) -> bool {
+    let nvidia = || cfg!(windows) && NVIDIA_GPU_MODELS.contains(&(name, file)) && (name != "stems" || hardware().vram_gb >= 6.0);
+    !ONNX_GPU_OFF.load(std::sync::atomic::Ordering::Relaxed) && (GPU_MODELS.contains(&(name, file)) || nvidia())
+}
+
 /// One ONNX file of an installed model, ready to run with ONNX Runtime (lock it to run: `session.lock()`).
-/// file: e.g. "onnx/model.onnx". It runs on the GPU when it is one of GPU_MODELS and this computer can, else on the CPU
+/// file: e.g. "onnx/model.onnx". It runs on the GPU when it is for_gpu and this computer can, else on the CPU
 /// (always there with JOEDIT_AI_CPU=1).
 pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Session>>> {
     let path = require_model(name)?.join(file);
     load_model(&format!("onnx:{}", path.display()), || {
         let environment = onnx_environment()?;
         let builder = || ort::session::Session::builder(&environment).map_err(|e| anyhow!("{e}"));
-        if GPU_MODELS.contains(&(name, file)) && onnx_gpu(&environment) {
-            let gpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider")).take(1);
+        if for_gpu(name, file) && onnx_gpu(&environment) {
+            let gpu = environment.devices().filter(is_onnx_gpu).take(1);
             // A GPU that cannot load it is no reason to stop: the CPU can.
             if let Ok(session) = builder()?.with_devices(gpu, None).map_err(|e| anyhow!("{e}")).and_then(|mut b| b.commit_from_file(&path).map_err(|e| anyhow!("{e}"))) {
+                ONNX_GPU_USED.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Ok(Mutex::new(session));
             }
         }
@@ -4017,18 +4047,23 @@ pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Sess
     })
 }
 
+// The graphics chips AI models run on: on Windows only NVIDIA's cards, the ones measured there.
+fn is_onnx_gpu(device: &ort::device::Device) -> bool {
+    device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider") && (!cfg!(windows) || device.hardware_device().vendor().is_ok_and(|vendor| vendor.to_uppercase().contains("NVIDIA")))
+}
+
 // True when AI models can run on this computer's GPU: ONNX Runtime's GPU plug-in is there, loads (once per run) and
 // finds one.
 fn onnx_gpu(environment: &ort::environment::Environment) -> bool {
     static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *READY.get_or_init(|| {
-        let Some((_, _, library)) = onnx_gpu_build(std::env::consts::OS, std::env::consts::ARCH) else { return false };
-        let library = LIBS.join("onnxruntime").join(library);
+        let Some((_, _, libraries)) = onnx_gpu_build(std::env::consts::OS, std::env::consts::ARCH) else { return false };
+        let library = LIBS.join("onnxruntime").join(libraries[0]);
         if std::env::var("JOEDIT_AI_CPU").is_ok_and(|v| !v.is_empty()) || !library.exists() {
             return false;
         }
         without_stderr(|| environment.register_ep_library("webgpu", dunce::simplified(&library)).is_ok())
-            && environment.devices().any(|device| device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider"))
+            && environment.devices().any(|device| is_onnx_gpu(&device))
     })
 }
 

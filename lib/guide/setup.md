@@ -40,8 +40,8 @@ Everything works the same on all three; `doctor` gives each fix for this system.
   through CUDA when there is one. On GPUs under 20 GB, `picture generate` uses 4-bit weights (made from the full model in its first run) and keeps only the part at work on the GPU; about 5 GB waits in main memory. `song` uses ACE-Step's settings for the GPU's memory (what waits in main memory, which
   language model) and runs its language model on PyTorch. Both report `seconds` and `vramGb` (peak GPU memory). Blender and Chrome or Edge are found in their usual folders.
 - **Linux:** the picture of a film, looks, effects and `parallax` need a Vulkan driver and no display, so they run on a server too. Without a graphics card, Mesa's software driver draws the same pictures, slowly (`apt install mesa-vulkan-drivers`).
-- **Which chip does what:** films, looks and effects are drawn on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can, and the processor when they can't;
-  `JOEDIT_AI_CPU=1` keeps the first five on the processor. The other models run on the processor.
+- **Which chip does what:** films, looks and effects are drawn on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can (on Windows: an NVIDIA card, which also finds pictures and sounds by meaning and splits stems), and the processor when they can't;
+  `JOEDIT_AI_CPU=1` keeps the first five, searches and stems on the processor. The other models run on the processor.
 - **Encoding video:** on an NVIDIA card its own encoder makes the finished H.264 and HEVC (`movie render --codec hevc`), as sharp as the processor's, faster and with the processor free; if it can't, the processor does it. `JOEDIT_CPU_VIDEO=1` always uses the processor.
 
 ## Long work

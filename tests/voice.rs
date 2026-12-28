@@ -276,8 +276,18 @@ fn stems_gives_four_stems_that_follow_the_music_across_pieces() {
     ]);
     let result = ok_json(&["voice", "stems", &file("parts.wav"), &file("four")]);
     assert_eq!(result["stems"], serde_json::json!(["drums", "bass", "other", "vocals"]), "{result}");
-    assert_eq!(result["device"], "cpu");
+    // The processor alone makes the same stems as the graphics card (where there is one for it).
+    let on_cpu = cli_with(&["voice", "stems", &file("parts.wav"), &file("four-cpu")], &[("JOEDIT_AI_CPU", "1")]);
+    assert!(on_cpu.stdout.contains(r#""device":"cpu""#), "{} {}", on_cpu.stdout, on_cpu.stderr);
     for name in ["drums", "bass", "other", "vocals"] {
+        let samples = |folder: &str| -> Vec<f64> {
+            let bytes = std::fs::read(file(&format!("{folder}/{name}.wav"))).unwrap();
+            bytes[44..].chunks_exact(2).map(|s| f64::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0).collect()
+        };
+        let (here, cpu) = (samples("four"), samples("four-cpu"));
+        assert_eq!(here.len(), cpu.len());
+        let apart = (here.iter().zip(&cpu).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / here.len() as f64).sqrt();
+        assert!(apart < 0.001, "{name}: {apart} apart on the {}", result["device"]);
         let info = sound::info(&file(&format!("four/{name}.wav"))).unwrap();
         assert!((info.duration - 12.0).abs() < 0.05, "{name}: {}", info.duration);
     }
