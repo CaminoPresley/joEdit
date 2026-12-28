@@ -447,7 +447,7 @@ pub fn match_reference(input: &str, output: &str, reference: &str, strength: f64
     let gains: Vec<f64> = before.iter().zip(&target).map(|(level, goal)| round_to(((goal - level) * strength).clamp(-12.0, 12.0), 1)).collect();
     let filter: Vec<String> = BAND_CENTERS.iter().zip(&gains).map(|(center, gain)| format!("equalizer=f={center}:t=o:w=1:g={gain}")).collect();
     // A video keeps its picture as it is.
-    edit_sound(input, output, &[], &format!("{},alimiter=limit=0.95:latency=1", filter.join(",")), true, &[])?;
+    edit_sound(input, output, &[], &format!("{},{}", filter.join(","), limiter(input, output)?), true, &[])?;
     let after = band_levels_of(output)?;
     let named = |values: &[f64]| BAND_CENTERS.iter().zip(values).map(|(c, v)| (band_name(*c), json!(v))).collect::<Map<String, Value>>();
     answer(json!({ "before": named(&before), "reference": named(&target), "after": named(&after), "gains": named(&gains) }))
@@ -3331,14 +3331,15 @@ pub fn aac(rate: u32) -> Vec<String> {
 }
 
 // The sound encoder for an output, by its extension (ffmpeg's own choice for the rest). MP3 is LAME's best
-// variable rate (about 250 kbit/s): ffmpeg's default, a constant 128, is clearly worse and takes longer.
+// variable rate (about 250 kbit/s): ffmpeg's default, a constant 128, is clearly worse and takes longer. Level 5 measured
+// as good as LAME's own choice, in three quarters of its time (7 is clearly worse).
 // deep: the .wav keeps 24 bits.
 fn sound_codec(output: &str, rate: u32, deep: bool) -> Vec<String> {
     match extension(output).as_str() {
         "webm" => strings!["-c:a", "libopus", "-b:a", "160k"],
         "opus" => strings!["-b:a", "160k"],
         "mp4" | "m4v" | "mov" | "m4a" | "aac" => aac(rate),
-        "mp3" => strings!["-c:a", "libmp3lame", "-q:a", "0"],
+        "mp3" => strings!["-c:a", "libmp3lame", "-q:a", "0", "-compression_level", "5"],
         "ogg" => strings!["-c:a", "libvorbis", "-q:a", "6"],
         "wma" => strings!["-b:a", "192k"],
         "wav" => strings!["-c:a", if deep { "pcm_s24le" } else { "pcm_s16le" }],
@@ -3362,13 +3363,21 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
 }
 
 /// Change the loudness: 2 = twice as loud, 0.5 = half as loud. Louder sound never clips: a limiter holds the
-/// peaks just under the top (-0.3 dB) instead of cutting them flat.
+/// peaks just under the top instead of cutting them flat.
 pub fn volume(input: &str, output: &str, factor: f64) -> Result<()> {
     if !(0.0..=100.0).contains(&factor) {
         bail!("--factor must be 0 to 100.");
     }
-    let limiter = if factor > 1.0 { ",alimiter=limit=0.966:level=false:latency=1" } else { "" };
-    edit_sound(input, output, &[], &format!("volume={factor}{limiter}"), true, &[])
+    let filter = if factor > 1.0 { format!("volume={factor},{}", limiter(input, output)?) } else { format!("volume={factor}") };
+    edit_sound(input, output, &[], &filter, true, &[])
+}
+
+// An FFmpeg filter that holds true peaks under -0.5 dB, or -1.2 dB when the output is an encoded sound, whose peaks
+// come back a little higher. It works on 4x the samples, so it sees the wave between them too.
+fn limiter(input: &str, output: &str) -> Result<String> {
+    let rate = probe(&require_file(input)?)?.audio().and_then(|audio| audio.sample_rate.as_deref().map(js_number)).unwrap_or(f64::from(RATE));
+    let limit = if has_extension(output, &["wav", "flac", "aif", "aiff"]) { 0.944 } else { 0.871 };
+    Ok(format!("aresample={},alimiter=limit={limit}:level=false:latency=1,aresample={rate}", rate * 4.0))
 }
 
 /// The loudest sample of a sound in dB (0 = the top, where it clips).
@@ -3930,7 +3939,7 @@ pub fn eq(input: &str, output: &str, bass: f64, treble: f64) -> Result<()> {
     if !(-24.0..=24.0).contains(&bass) || !(-24.0..=24.0).contains(&treble) {
         bail!("--bass and --treble are -24 to 24 dB.");
     }
-    edit_sound(input, output, &[], &format!("bass=g={bass},treble=g={treble},alimiter=limit=0.966:level=false:latency=1"), true, &[])
+    edit_sound(input, output, &[], &format!("bass=g={bass},treble=g={treble},{}", limiter(input, output)?), true, &[])
 }
 
 /// Change format based on the output file extension (e.g. .wav → .mp3).

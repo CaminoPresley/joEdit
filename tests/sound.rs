@@ -576,6 +576,11 @@ fn volume_never_clips_and_says_the_peak() {
     let made = peak(&file("peaky-loud.wav"));
     assert!(made <= -0.2, "clipped: peak {made}");
     assert!((result["peak"].as_f64().unwrap() - made).abs() < 0.2, "{result}");
+    // Not between the samples either, nor after AAC.
+    ok(&["sound", "volume", &PEAKY, &file("peaky-loud.m4a"), "--factor", "10"]);
+    for output in ["peaky-loud.wav", "peaky-loud.m4a"] {
+        assert!(lufs_and_peak(&file(output)).1 <= -0.2, "{output}: {:?}", lufs_and_peak(&file(output)));
+    }
 }
 
 #[test]
