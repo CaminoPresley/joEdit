@@ -45,6 +45,12 @@ pub fn cli(args: &[&str]) -> Run {
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 
+/// Run joEdit with more environment variables.
+pub fn cli_with(args: &[&str], env: &[(&str, &str)]) -> Run {
+    let output = Command::new(env!("CARGO_BIN_EXE_joedit")).args(args).env("JOEDIT_HOME", lib()).env("JOEDIT_JOBS", jobs_folder()).envs(env.iter().copied()).output().expect("run joedit");
+    Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
+}
+
 /// Run joEdit and fail the test if it did not succeed; returns what it printed.
 pub fn ok(args: &[&str]) -> String {
     let run = cli(args);

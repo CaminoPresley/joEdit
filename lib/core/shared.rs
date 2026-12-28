@@ -408,7 +408,12 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
     let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
     all.extend(bt709(args));
-    run_with("ffmpeg", &reading_alpha(&all), &[], cwd).map(|_| ())
+    let result = run_with("ffmpeg", &reading_alpha(&all), &[], cwd).map(|_| ());
+    // NVIDIA's encoder is busy, or takes no video of this size (under 145x49, over 4096): x264 does it.
+    if result.is_err() && let Some(args) = without_nvenc(&all) {
+        return run_with("ffmpeg", &reading_alpha(&args), &[], cwd).map(|_| ());
+    }
+    result
 }
 
 const VIDEO_FILES: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
@@ -417,6 +422,87 @@ const VIDEO_FILES: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
 /// the same as "medium" at CRF 18 (SSIM and PSNR equal or better) and encodes 1.5 to 1.8 times faster, for 10% more bytes.
 pub const FINAL_PRESET: &str = "faster";
 pub const FINAL_CRF: &str = "17";
+
+// ---------- NVIDIA's video encoder (NVENC) ----------
+// A chip of its own on the graphics card, which leaves the processor free. Measured on an RTX 4060 with 1080p footage
+// (clean, grainy, dark), these settings at QP = CRF + 1 are as sharp as x264 "faster" or sharper (at 17: SSIM 0.9918 for
+// both and PSNR 0.6 dB better, with 12% fewer bytes; grain 0.9655 against 0.9521, with 25% more) in 40% of the time or
+// less, and as x265 "fast" in 10 to 20% of the time. B-frames get 3 more, not ffmpeg's 5 or so, which blurred grain.
+
+// Set when it failed in this run: from then on the processor encodes.
+static NVENC_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True when NVIDIA's encoder makes this codec ("h264" or "hevc") on this computer: its driver is there and has encoded
+/// a small test video (tried once, and remembered in .models/nvenc.json until the driver changes).
+/// JOEDIT_CPU_VIDEO=1 leaves all encoding to the processor.
+pub fn has_nvenc(codec: &str) -> bool {
+    static CPU_ONLY: LazyLock<bool> = LazyLock::new(|| std::env::var("JOEDIT_CPU_VIDEO").is_ok_and(|v| !v.is_empty()));
+    static READY: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    if *CPU_ONLY || NVENC_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, works)) = ready.iter().find(|(name, _)| name == codec) {
+        return *works;
+    }
+    let works = nvidia_driver().is_some_and(|driver| {
+        let file = MODELS.join("nvenc.json");
+        let mut tried = read_json_quietly(&file).filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let stamp = format!("{driver}, ffmpeg {FFMPEG_RELEASE}");
+        if tried[codec] == json!(stamp) {
+            return true;
+        }
+        let mut args = strings!["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=320x180:d=0.2"];
+        args.extend(nvenc(codec, 20.0));
+        args.extend(strings!["-f", "null", "-"]);
+        let works = run("ffmpeg", &args).is_ok();
+        if works {
+            tried[codec] = json!(stamp);
+            let _ = fs::create_dir_all(&*MODELS).map(|()| write_json_file(file, &tried));
+        }
+        works
+    });
+    ready.push((codec.to_string(), works));
+    works
+}
+
+// What tells one NVIDIA driver from the next (None: no driver with an encoder).
+fn nvidia_driver() -> Option<String> {
+    if cfg!(windows) {
+        let library = Path::new(&std::env::var_os("SystemRoot")?).join("System32").join("nvEncodeAPI64.dll");
+        let facts = fs::metadata(library).ok()?;
+        let changed = facts.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        return Some(format!("driver {} {}", facts.len(), changed.as_secs()));
+    }
+    let version = fs::read_to_string("/proc/driver/nvidia/version").ok()?;
+    version.lines().next().map(str::to_string)
+}
+
+/// ffmpeg's settings for NVIDIA's encoder. codec: "h264" or "hevc" (see has_nvenc); quality: like x264's and x265's CRF.
+/// The BT.709 tags go into the stream afterwards: this encoder takes them from the frames, which often have none.
+pub fn nvenc(codec: &str, quality: f64) -> Vec<String> {
+    let mut args = strings!["-c:v", format!("{codec}_nvenc"), "-preset", "p4", "-tune", "hq", "-rc", "constqp", "-qp", js_round(quality + 1.0).min(51.0)];
+    args.extend(strings!["-bf", "3", "-b_ref_mode", "middle", "-b_qfactor", "1", "-b_qoffset", "3"]);
+    args.extend(strings!["-bsf:v", format!("{codec}_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1")]);
+    if codec == "h264" {
+        args.extend(strings!["-profile:v", "high"]);
+    }
+    args
+}
+
+/// The picture sizes NVIDIA's encoder takes.
+pub fn nvenc_takes(codec: &str, width: u32, height: u32) -> bool {
+    let most = if codec == "h264" { 4096 } else { 8192 };
+    (146..=most).contains(&width) && (50..=most).contains(&height)
+}
+
+// The same ffmpeg command with x264 in place of NVIDIA's encoder (None: it does not use it).
+fn without_nvenc(args: &[String]) -> Option<Vec<String>> {
+    let start = args.windows(2).position(|pair| pair[0] == "-c:v" && pair[1] == "h264_nvenc")?;
+    let mut all = args.to_vec();
+    all.splice(start..start + nvenc("h264", 0.0).len(), strings!["-c:v", "libx264", "-preset", FINAL_PRESET, "-crf", FINAL_CRF]);
+    Some(all)
+}
 
 /// Every video joEdit writes is BT.709 SDR, the colors players assume for video, and says so in the file.
 /// Given these tags, ffmpeg converts whatever comes in (BT.601, full-range phone video, RGB pictures and frames)
@@ -1323,6 +1409,9 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     }
     rest.extend(video_encoder(output, options.transparent, options.draft));
     rest.push(output.to_string());
+    if !nvenc_takes("h264", options.width, options.height) {
+        rest = without_nvenc(&rest).unwrap_or(rest);
+    }
     args.extend(bt709(&rest));
     let (messages, stderr) = Messages::new()?;
     let mut command = Process::new(FFMPEG.as_str());
@@ -1453,7 +1542,8 @@ pub fn audio_encoder(output: &str) -> Vec<String> {
 }
 
 /// Encoder settings for an output file. Transparent .mov is ProRes 4444, transparent .webm is VP9 with alpha;
-/// .gif makes its own palette; everything else is H.264 (draft: fast and small; else high quality).
+/// .gif makes its own palette; everything else is H.264 (draft: fast and small; else high quality, made by NVIDIA's
+/// encoder where there is one: `ffmpeg` and `run_command` go back to x264 when that fails).
 /// .mkv is a working copy for more editing (movie render's scenes): near-lossless and about 6x faster to write.
 pub fn video_encoder(output: &str, transparent: bool, draft: bool) -> Vec<String> {
     let kind = output.rsplit('.').next().unwrap_or("").to_lowercase();
@@ -1469,7 +1559,8 @@ pub fn video_encoder(output: &str, transparent: bool, draft: bool) -> Vec<String
         _ => {}
     }
     let (preset, crf) = if draft { ("ultrafast", "28") } else if kind == "mkv" { ("ultrafast", "8") } else { (FINAL_PRESET, FINAL_CRF) };
-    let mut h264 = strings!["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", preset, "-crf", crf];
+    let mut h264 = if !draft && kind != "mkv" && has_nvenc("h264") { nvenc("h264", js_number(FINAL_CRF)) } else { strings!["-c:v", "libx264", "-preset", preset, "-crf", crf] };
+    h264.extend(strings!["-pix_fmt", "yuv420p"]);
     // faststart lets a video start playing on the web before it has fully downloaded.
     if matches!(kind.as_str(), "mp4" | "m4v" | "mov") {
         h264.extend(strings!["-movflags", "+faststart"]);
@@ -2579,8 +2670,19 @@ fn known_flags(usage: &str) -> Vec<String> {
     known
 }
 
-// Run a command; a crash inside it (a bug, or a part not written yet) becomes an ordinary error.
+// Run a command. When NVIDIA's video encoder fails (too many videos at once, a size it does not take), it runs again
+// with the processor's.
 fn run_command(command: &Command, args: &Args) -> Result<Answer> {
+    let result = try_command(command, args);
+    let by_nvenc = |error: &Error| format!("{error:#}").contains("_nvenc");
+    if result.as_ref().is_err_and(by_nvenc) && !NVENC_OFF.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return try_command(command, args);
+    }
+    result
+}
+
+// A crash inside a command (a bug, or a part not written yet) becomes an ordinary error.
+fn try_command(command: &Command, args: &Args) -> Result<Answer> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (command.run)(args))) {
         Ok(result) => result,
         Err(panic) => {

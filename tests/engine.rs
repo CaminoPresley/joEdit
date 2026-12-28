@@ -137,6 +137,20 @@ fn programs_are_found_on_the_path_like_the_shell_finds_them() {
 }
 
 #[test]
+fn videos_too_small_for_a_graphics_cards_encoder_are_made_too() {
+    // NVIDIA's encoder starts at 145x49 pixels: smaller videos are x264's, from ffmpeg commands and from frames.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=0.5", &file("before-small.mp4")]);
+    ok(&["video", "resize", &file("before-small.mp4"), &file("small.mp4"), "--width", "64"]);
+    assert_eq!(probe(&file("small.mp4")).unwrap().video().unwrap().width, 64);
+    let mut writer = write_video(&file("tiny.mp4"), &VideoOptions { width: 64, height: 36, fps: 10.0, ..Default::default() }).unwrap();
+    for _ in 0..3 {
+        writer.write(&[200; 64 * 36 * 4]).unwrap();
+    }
+    writer.finish().unwrap();
+    assert_eq!(probe(&file("tiny.mp4")).unwrap().video().unwrap().height, 36);
+}
+
+#[test]
 fn colours_survive_frame_passes_tagged_bt709_so_players_show_them_the_same() {
     // Six bars of strong colours, 64 pixels wide, written as a video and passed through frames once more.
     let colours: [[u8; 3]; 6] = [[230, 40, 40], [40, 200, 60], [40, 60, 220], [240, 220, 50], [200, 60, 200], [128, 128, 128]];
