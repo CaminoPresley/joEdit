@@ -967,6 +967,13 @@ impl Stream {
         }
     }
 
+    /// True when the file holds yuv420p in BT.709, as joEdit makes it and most cameras do: the graphics chip can take its
+    /// frames as they are (gpu's Format::video with Colour::VIDEO), and ffmpeg has no colours to convert.
+    pub fn is_plain_yuv(&self) -> bool {
+        let is = |value: &Option<String>, name: &str| value.as_deref() == Some(name);
+        is(&self.pix_fmt, "yuv420p") && is(&self.color_space, "bt709") && !is(&self.color_range, "pc") && !self.is_hdr()
+    }
+
     /// True for HDR video (PQ or HLG light): it needs `HDR_TO_SDR` before anything shows it as SDR.
     pub fn is_hdr(&self) -> bool {
         matches!(self.color_transfer.as_deref(), Some("smpte2084" | "arib-std-b67"))
@@ -1036,7 +1043,7 @@ pub fn probe(input: &str) -> Result<Probe> {
 // Skia drawing, GPU effects and AI models work on raw RGBA pixels:
 // 4 bytes per pixel (red, green, blue, alpha), row after row. ffmpeg turns video into those and back.
 
-/// One video frame: RGBA pixels, `width * height * 4` bytes.
+/// One video frame: RGBA pixels, `width * height * 4` bytes (or yuv: see FrameOptions).
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub time: f64,
@@ -1052,6 +1059,8 @@ pub struct Frame {
 /// on_screen (with start and fps): frame n is the one on screen at start + n / fps, also when it began before `start`
 /// (normally the first frame is the first one that begins there). So a clip read in two goes gives the frames it gives
 /// in one, and a clip shorter than a frame still gives its one picture.
+/// yuv: the frames as yuv420p, not RGBA (width * height * 3 / 2 bytes, both even), for the graphics chip to read. Only for
+/// video that is_plain_yuv.
 #[derive(Debug, Clone, Default)]
 pub struct FrameOptions {
     pub fps: Option<f64>,
@@ -1063,6 +1072,7 @@ pub struct FrameOptions {
     pub graph: Option<String>,
     pub inputs: Vec<String>,
     pub on_screen: bool,
+    pub yuv: bool,
 }
 
 /// A video's frames as RGBA pixels, one at a time (memory stays small for long videos).
@@ -1074,6 +1084,8 @@ pub struct FrameReader {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    // The bytes of one frame.
+    size: usize,
     start: f64,
     index: u64,
     // The most frames ffmpeg will give (FrameOptions.count): after the last one the reader stops by itself, without
@@ -1130,7 +1142,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
         filters.push(format!("fps={f}"));
     }
     filters.push(scale);
-    filters.push("format=rgba".to_string());
+    filters.push(if options.yuv { "format=yuv420p" } else { "format=rgba" }.to_string());
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
     if on_screen.is_some() {
         args.push("-noaccurate_seek".to_string());
@@ -1163,11 +1175,13 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     let mut child = spawn_safely(&mut command).map_err(|error| not_installed("ffmpeg", error))?;
     let stdout = child.stdout.take().context("ffmpeg gave no output")?;
     let limit = options.count.filter(|c| *c != 0).map(u64::from);
-    Ok(FrameReader { child, stdout, messages, width, height, fps, start: options.start.unwrap_or(0.0), index: 0, limit, finished: false })
+    let area = width as usize * height as usize;
+    let size = if options.yuv { area * 3 / 2 } else { area * 4 };
+    Ok(FrameReader { child, stdout, messages, width, height, fps, size, start: options.start.unwrap_or(0.0), index: 0, limit, finished: false })
 }
 
 impl FrameReader {
-    /// Read the next frame into `pixels` (resized to width * height * 4), reusing its memory: no new buffer per frame.
+    /// Read the next frame into `pixels` (resized to one frame), reusing its memory: no new buffer per frame.
     /// Returns the frame's time in seconds, or None after the last frame.
     pub fn read_into(&mut self, pixels: &mut Vec<u8>) -> Result<Option<f64>> {
         if self.finished {
@@ -1179,7 +1193,7 @@ impl FrameReader {
             let status = self.child.wait()?;
             return if status.success() { Ok(None) } else { Err(anyhow!("ffmpeg failed: {}", self.messages.read().trim())) };
         }
-        let size = self.width as usize * self.height as usize * 4;
+        let size = self.size;
         pixels.resize(size, 0);
         let mut filled = 0;
         while filled < size {
@@ -1297,6 +1311,9 @@ pub struct VideoOptions {
     pub audio_end: Option<f64>,
     pub transparent: bool,
     pub draft: bool,
+    /// The frames come as yuv420p in BT.709 (width * height * 3 / 2 bytes, both even), which the graphics chip makes
+    /// (gpu's Format::video): ffmpeg then has no colours to convert, and gets less than half the bytes.
+    pub yuv: bool,
 }
 
 /// Writes RGBA frames into a video: `write(pixels)` for every frame, then `finish()`.
@@ -1308,10 +1325,9 @@ pub struct VideoWriter {
 
 /// Start writing a video.
 pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> {
-    let mut args = strings![
-        "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "rawvideo", "-pix_fmt", "rgba", "-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"
-    ];
+    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo"];
+    args.extend(if options.yuv { strings!["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"] } else { strings!["-pix_fmt", "rgba"] });
+    args.extend(strings!["-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"]);
     let mut rest = Vec::new();
     if let Some(audio) = options.audio.as_ref().filter(|_| takes_audio(output)) {
         if let Some(end) = options.audio_end {
