@@ -20,6 +20,7 @@
 | searching footage, tracking, reframing, blurring faces, reading text in pictures | `vision`, `objects`, `faces`, `read` |
 | searching and naming sounds; who speaks when | `sounds`; `speakers` |
 | splitting music into vocals, drums, bass and other | `stems` |
+| a voice out of rain, traffic, a crowd or music | `denoise` (15 MB) |
 | bigger pictures and video; smoother or slower motion | `upscaler` (Real-ESRGAN); `interpolator` (RIFE) |
 | 3D | Blender (`doctor` says how to install it), and `3d`: a starter set of models, surfaces, skies and people (390 MB); one more by name, `3d:sofa_02,marble_01` (`joedit 3d assets <words>` finds them) |
 | HTML pages as video; 3D in those pages | Chrome, or `browser`; `three` |

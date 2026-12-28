@@ -167,8 +167,9 @@ impl SoundWriter {
         let mut deep = false;
         if let Some((input, probed)) = beside.from {
             deep = is_deep(probed);
-            args.extend(strings!["-i", input, "-map", "0:a", "-map_metadata", "1"]);
+            args.extend(strings!["-i", input, "-map_metadata", "1"]);
             args.extend(picture_beside(probed, 1, output, true));
+            args.extend(strings!["-map", "0:a"]);
         }
         args.extend(sound_codec(output, RATE, deep));
         if beside.shortest {
@@ -538,12 +539,12 @@ impl Weighting {
     fn power(&mut self, v: [f32; 2]) -> [f64; 2] {
         let mut out = v.map(f64::from);
         for (n, [b0, b1, b2, a1, a2]) in [Weighting::SHELF, Weighting::LOW_CUT].into_iter().enumerate() {
-            for c in 0..2 {
-                let x = out[c];
+            for (c, v) in out.iter_mut().enumerate() {
+                let x = *v;
                 let y = b0 * x + self.state[2 * n][c];
                 self.state[2 * n][c] = b1 * x - a1 * y + self.state[2 * n + 1][c];
                 self.state[2 * n + 1][c] = b2 * x - a2 * y;
-                out[c] = y;
+                *v = y;
             }
         }
         out.map(|v| v * v)
@@ -3267,8 +3268,8 @@ fn edit_sound(input: &str, output: &str, before_input: &[String], filter: &str, 
     let mut args: Vec<String> = before_input.to_vec();
     args.extend(strings!["-i", input]);
     args.extend(extra.iter().cloned());
-    args.extend(strings!["-map", "0:a:0"]);
     args.extend(picture_beside(&data, 0, output, copy));
+    args.extend(strings!["-map", "0:a:0"]);
     if !filter.is_empty() {
         args.extend(strings!["-filter:a", filter]);
     }
@@ -3819,7 +3820,7 @@ impl VoiceKeeper {
         let environment = onnx_environment()?;
         let cpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "CPUExecutionProvider")).take(1);
         let session = ort::session::Session::builder(&environment)
-            .and_then(|builder| Ok(builder.with_devices(cpu, None)?.with_intra_threads(1)?.commit_from_file(&path)?))
+            .and_then(|builder| builder.with_devices(cpu, None)?.with_intra_threads(1)?.commit_from_file(&path))
             .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
         // Its memory starts with the levels of a usual recording, which are written in the model file.
         let mut fresh = Vec::new();

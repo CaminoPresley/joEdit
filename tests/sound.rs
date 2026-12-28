@@ -1,4 +1,4 @@
-//! The sound area: edits with FFmpeg, mixing and effects with Web Audio, sound design scripts in QuickJS,
+//! The sound area: edits, mixing and effects, sound design scripts (Web Audio in QuickJS),
 //! sound effects made from scratch. Run with: cargo test --test sound
 
 mod common;
@@ -886,4 +886,97 @@ fn lengthen_fills_a_long_clip_without_a_gap() {
     // Shorter than the sound: only cut.
     sound::lengthen(&file("noise5.wav"), &file("noise3.wav"), 3.0).unwrap();
     near(duration(&file("noise3.wav")), 3.0, 0.01);
+}
+
+#[test]
+fn speed_and_pitch_keep_a_chord_clean() {
+    // Three notes. Played faster they stay where they are, played higher they all move; between them stays empty.
+    let chord = file("stretch-chord.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.2*sin(2*PI*220*t)+0.2*sin(2*PI*277*t)+0.2*sin(2*PI*330*t):s=48000:d=6", &chord]);
+    let (faster, higher) = (file("stretch-faster.wav"), file("stretch-higher.wav"));
+    ok(&["sound", "speed", &chord, &faster, "--factor", "1.5"]);
+    ok(&["sound", "pitch", &chord, &higher, "--semitones", "12"]);
+    near(duration(&faster), 4.0, 0.01);
+    near(duration(&higher), 6.0, 0.01);
+    for (path, times) in [(&faster, 1.0), (&higher, 2.0)] {
+        let note = tone_level(path, 277.0 * times, 1.0, 3.0);
+        assert!((note - tone_level(&chord, 277.0, 1.0, 3.0)).abs() < 1.0, "{path}: the note changed");
+        assert!(note - tone_level(path, 250.0 * times, 1.0, 3.0) > 40.0, "{path}: something sounds between the notes");
+    }
+}
+
+#[test]
+fn a_songs_cover_stays_and_a_24_bit_wav_stays_24_bit() {
+    setup();
+    let song = file("cover-song.mp3");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-i", &file("sound.mp3"), "-f", "lavfi", "-i", "color=red:s=64x64:d=1", "-map", "0:a", "-map", "1:v", "-frames:v", "1", "-c:v", "mjpeg",
+        "-disposition:v", "attached_pic", "-metadata", "title=Song", &song,
+    ]);
+    for (command, output) in [("convert", "cover-song.m4a"), ("normalize", "cover-song.flac")] {
+        ok(&["sound", command, &song, &file(output)]);
+        let made = probe(&file(output)).unwrap();
+        assert!(made.streams.iter().any(|stream| stream.disposition.attached_pic != 0), "{output} lost its cover");
+    }
+    let deep = file("deep.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=duration=2", "-c:a", "pcm_s24le", &deep]);
+    ok(&["sound", "normalize", &deep, &file("deep-normalized.wav")]);
+    assert_eq!(probe(&file("deep-normalized.wav")).unwrap().audio().unwrap().bits, Some(24));
+}
+
+#[test]
+fn m4a_works_at_every_sample_rate() {
+    for rate in ["8000", "22050", "44100", "96000"] {
+        let input = file(&format!("rate-{rate}.wav"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("sine=duration=1:sample_rate={rate}"), &input]);
+        let output = file(&format!("rate-{rate}.m4a"));
+        ok(&["sound", "volume", &input, &output, "--factor", "1.5"]);
+        near(duration(&output), 1.0, 0.1);
+    }
+}
+
+#[test]
+fn a_timeline_lasts_until_its_echo_has_rung_out() {
+    let clips = file("ringing.json");
+    fs::write(&clips, serde_json::json!([{ "file": *TONE, "reverb": "hall" }]).to_string()).unwrap();
+    ok(&["sound", "timeline", &clips, &file("ringing.wav")]);
+    assert!(duration(&file("ringing.wav")) > 3.0, "the echo is cut off");
+    ok(&["sound", "timeline", &clips, &file("ringing-short.wav"), "--length", "2"]);
+    near(duration(&file("ringing-short.wav")), 2.0, 0.01);
+}
+
+#[test]
+fn denoise_keeps_the_sound_where_it_was() {
+    // A click at 1 s, in hiss.
+    let input = file("click-in-hiss.wav");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=3:c=white:a=0.005:r=48000", "-f", "lavfi", "-i", "aevalsrc=if(between(t\\,1\\,1.002)\\,0.8\\,0):s=48000:d=3",
+        "-filter_complex", "[0][1]amix=inputs=2:normalize=0", &input,
+    ]);
+    let loudest = |path: &str| {
+        let sound = sound::mono_of(path).unwrap();
+        (0..sound.len()).max_by(|a, b| sound[*a].abs().total_cmp(&sound[*b].abs())).unwrap() as f64 / 48000.0
+    };
+    ok(&["sound", "denoise", &input, &file("click-denoised.wav")]);
+    near(loudest(&file("click-denoised.wav")), 1.0, 0.004);
+    near(duration(&file("click-denoised.wav")), 3.0, 0.001);
+}
+
+#[test]
+fn denoise_voice_takes_away_everything_but_the_voice() {
+    if !has_model("denoise") {
+        let refused = cli(&["sound", "denoise", &TONE, &file("x.wav"), "--voice"]);
+        assert_eq!(refused.code, 1);
+        assert!(refused.stderr.contains("install denoise"), "{}", refused.stderr);
+        return;
+    }
+    // No voice at all: a tone and hiss, with 25 s of it so that two parts meet.
+    let input = file("no-voice.wav");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=25:c=pink:a=0.1:r=48000", "-f", "lavfi", "-i", "anoisesrc=d=25:c=white:a=0.01:r=48000",
+        "-filter_complex", "[0][1]amix=inputs=2:normalize=0", "-ac", "2", &input,
+    ]);
+    ok(&["sound", "denoise", &input, &file("no-voice-clean.wav"), "--voice", "--amount", "20"]);
+    near(duration(&file("no-voice-clean.wav")), 25.0, 0.001);
+    near(level(&input, 5.0, 18.0, "anull") - level(&file("no-voice-clean.wav"), 5.0, 18.0, "anull"), 20.0, 3.0);
 }
