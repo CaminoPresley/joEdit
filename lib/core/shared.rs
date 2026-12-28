@@ -3657,6 +3657,13 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
         ("speakers", model("Xenova/wavlm-base-plus-sv", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "listen speakers: who speaks when, from voice fingerprints (WavLM). 400 MB", "MIT")),
         ("faces", model("opencv/face_detection_yunet", strings!["face_detection_yunet_2023mar.onnx"], "look faces, look track --what face, video blur-faces: find faces (YuNet). 0.2 MB", "MIT")),
         (
+            "denoise",
+            AiModel {
+                revision: "dd6818d00f50c836fed43a6243ebe49116de5964",
+                ..model("Ceva-IP/DPDFNet", strings!["onnx/dpdfnet8_48khz_hr.onnx"], "sound denoise --voice: keep only the voice, whatever else is heard (DPDFNet). 15 MB", "Apache-2.0")
+            },
+        ),
+        (
             "stems",
             // Demucs v4 (htdemucs) as one ONNX file, the spectrogram steps inside it; its weights stored as 16-bit.
             AiModel {

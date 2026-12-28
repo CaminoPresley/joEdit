@@ -168,21 +168,9 @@ impl SoundWriter {
         if let Some((input, probed)) = beside.from {
             deep = is_deep(probed);
             args.extend(strings!["-i", input, "-map", "0:a", "-map_metadata", "1"]);
-            let picture = probed.streams.iter().find(|s| s.codec_type == "video");
-            match picture {
-                Some(cover) if cover.disposition.attached_pic != 0 => {
-                    if has_extension(output, &["mp3", "m4a", "flac"]) {
-                        args.extend(strings!["-map", format!("1:{}", cover.index), "-c:v", "copy", "-disposition:v:0", "attached_pic"]);
-                    }
-                }
-                Some(picture) if !has_extension(output, SOUND_FILES) => {
-                    args.extend(strings!["-map", "1:v:0"]);
-                    args.extend(picture_args(picture, output, true));
-                }
-                _ => {}
-            }
+            args.extend(picture_beside(probed, 1, output, true));
         }
-        args.extend(sound_codec(output, deep));
+        args.extend(sound_codec(output, RATE, deep));
         if beside.shortest {
             args.push("-shortest".into());
         }
@@ -685,7 +673,7 @@ impl Smooth {
 
 /// How far the limiter looks ahead, and how long it takes to come back (seconds).
 const LOOK_AHEAD: f64 = 0.004;
-const COME_BACK: f64 = 0.08;
+const COME_BACK: f64 = 0.05;
 
 impl Ducker {
     fn new(steps_a_second: f64) -> Ducker {
@@ -979,20 +967,27 @@ impl Echo {
                 }
             }
         }
-        // Both real sounds go back together, as one complex one.
-        let i = Complex::new(0.0, 1.0);
-        for k in 0..=BLOCK {
-            both[k] = sums[0][k] + i * sums[1][k];
-            if k > 0 && k < BLOCK {
-                both[2 * BLOCK - k] = sums[0][k].conj() + i * sums[1][k].conj();
-            }
-        }
+        let mut both = join_spectra(&sums[0], &sums[1]);
         self.back.process(&mut both);
         for (frame, v) in out.chunks_exact_mut(2).zip(&both[BLOCK..]) {
             frame[0] += v.re * volume;
             frame[1] += v.im * volume;
         }
     }
+}
+
+// The other way: two real sounds go back together, as one complex one.
+fn join_spectra(left: &[Complex<f32>], right: &[Complex<f32>]) -> Vec<Complex<f32>> {
+    let half = left.len() - 1;
+    let i = Complex::new(0.0, 1.0);
+    let mut both = vec![Complex::default(); 2 * half];
+    for k in 0..=half {
+        both[k] = left[k] + i * right[k];
+        if k > 0 && k < half {
+            both[2 * half - k] = left[k].conj() + i * right[k].conj();
+        }
+    }
+    both
 }
 
 // The spectra of two real sounds that were transformed as one complex sound (left + i right), up to half the rate.
@@ -1002,6 +997,239 @@ fn split_spectrum(both: &[Complex<f32>]) -> [Vec<Complex<f32>>; 2] {
     let left = (0..=size / 2).map(|k| { let (a, b) = pair(k); (a + b) / 2.0 }).collect();
     let right = (0..=size / 2).map(|k| { let (a, b) = pair(k); (a - b) * Complex::new(0.0, -0.5) }).collect();
     [left, right]
+}
+
+// ---------- Longer or shorter without another pitch ----------
+
+/// Plays a sound faster or slower at its own pitch (a phase vocoder). Moments (85 ms of music, 43 ms of speech) are taken from the sound closer
+/// together or further apart than they are put down again, each turned so its notes go on where the last one left them:
+/// every note, with all that belongs to it, by one turn, the same in all channels. An attack (a drum, a plucked string)
+/// is copied as it is, not stretched, so it stays sharp.
+struct Stretcher {
+    size: usize, // a moment, in frames
+    hop: usize,  // how far apart they are put down: a quarter of it
+    speed: f64,
+    window: Vec<f32>,
+    forward: Arc<dyn rustfft::Fft<f32>>,
+    back: Arc<dyn rustfft::Fft<f32>>,
+    input: Vec<Vec<f32>>, // each channel, from frame `start` of the sound on (it begins half a moment early, with silence)
+    start: isize,
+    ended: Option<usize>, // the sound's length, once it is known
+    attacks: VecDeque<isize>, // where they are, in frames
+    steps: Vec<f32>,      // the energy of the last steps of 5 ms (for finding attacks)
+    at: f64,              // the middle of the next moment, in frames
+    moments: usize,       // moments put down
+    copying: bool,        // in an attack
+    last: Vec<Vec<Complex<f32>>>, // the last moment as it was put down, each channel's spectrum
+    out: Vec<Vec<f32>>,   // each channel's sum of moments that is not finished
+}
+
+impl Stretcher {
+    const STEP: usize = RATE as usize / 200;
+
+    // speech: its sounds change faster than notes do, and have no chords to keep apart: shorter moments suit it.
+    fn new(channels: usize, speed: f64, speech: bool) -> Stretcher {
+        let size = if speech { 2048 } else { 4096 };
+        let hop = size / 4;
+        let mut planner = FftPlanner::new();
+        Stretcher {
+            size,
+            hop,
+            speed,
+            window: (0..size).map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / size as f64).cos()) as f32).collect(),
+            forward: planner.plan_fft_forward(size),
+            back: planner.plan_fft_inverse(size),
+            input: vec![vec![0.0; size / 2 + hop]; channels],
+            start: -((size / 2 + hop) as isize),
+            ended: None,
+            attacks: VecDeque::new(),
+            steps: vec![0.0; 12],
+            at: 0.0,
+            moments: 0,
+            copying: true,
+            last: vec![vec![Complex::default(); size / 2 + 1]; channels],
+            out: vec![vec![0.0; size]; channels],
+        }
+    }
+
+    // The next block of the sound. What is ready is added to `ready` (left, right, left, right ...).
+    fn add(&mut self, block: &[f32], ready: &mut Vec<f32>) {
+        let count = self.input.len();
+        let old = self.input[0].len();
+        for (c, channel) in self.input.iter_mut().enumerate() {
+            channel.extend(block.chunks_exact(count).map(|frame| frame[c]));
+        }
+        // An attack: 5 ms with far more energy (mostly in the high sounds) than any 5 ms of the 50 before them.
+        // (BLOCK is a whole number of steps, so steps never reach over two blocks.)
+        for (k, step) in block.chunks(count * Stretcher::STEP).enumerate() {
+            let energy = (count..step.len()).map(|i| (step[i] - step[i - count]).powi(2)).sum::<f32>() / Stretcher::STEP as f32;
+            let before = self.steps.iter().fold(0.0f32, |most, e| most.max(*e));
+            let frame = self.start + (old + k * Stretcher::STEP) as isize;
+            if energy > 1e-7 && energy > 5.0 * before {
+                self.attacks.push_back(frame);
+            }
+            self.steps.remove(0);
+            self.steps.push(energy);
+        }
+        self.run(ready);
+    }
+
+    // The sound has ended after `frames` frames.
+    fn finish(&mut self, frames: usize, ready: &mut Vec<f32>) {
+        self.ended = Some(frames);
+        self.input.iter_mut().for_each(|channel| channel.extend(vec![0.0; 2 * self.size]));
+        self.run(ready);
+    }
+
+    // The spectra of the moment around `middle`.
+    fn moment(&self, middle: isize) -> Vec<Vec<Complex<f32>>> {
+        let from = (middle - self.start) as usize - self.size / 2;
+        let mut spectra = Vec::new();
+        for pair in self.input.chunks(2) {
+            let (left, right) = (&pair[0][from..], &pair[pair.len() - 1][from..]);
+            let mut both: Vec<Complex<f32>> = self.window.iter().zip(left.iter().zip(right)).map(|(w, (l, r))| Complex::new(l * w, r * w)).collect();
+            self.forward.process(&mut both);
+            spectra.extend(split_spectrum(&both));
+        }
+        spectra.truncate(self.input.len());
+        spectra
+    }
+
+    // Put down every moment whose sound is here.
+    fn run(&mut self, ready: &mut Vec<f32>) {
+        let (size, hop) = (self.size, self.hop);
+        let half = size as isize / 2;
+        // (An attack is looked for a little ahead.)
+        while (self.at as isize) + half + 1 < self.start + self.input[0].len() as isize {
+            if self.ended.is_some_and(|frames| self.moments as f64 * hop as f64 > frames as f64 / self.speed + half as f64) {
+                return;
+            }
+            let middle = self.at.round() as isize;
+            let mut now = self.moment(middle);
+            while self.attacks.front().is_some_and(|attack| *attack + Stretcher::lead(4) < middle) {
+                self.attacks.pop_front();
+            }
+            // How far behind (or before) the even pace this is.
+            let off = self.moments as f64 * hop as f64 * self.speed - self.at;
+            let attack = self.attacks.front().is_some_and(|attack| *attack - Stretcher::lead(1) <= middle) && off.abs() < 3000.0;
+            if !(attack && !self.copying) && self.moments > 0 {
+                self.turn(&mut now, middle - hop as isize);
+            }
+            self.copying = attack;
+            self.put_down(&now);
+            self.last = now;
+            for i in 0..hop {
+                ready.extend(self.out.iter().map(|channel| channel[i]));
+            }
+            for channel in &mut self.out {
+                channel.drain(..hop);
+                channel.resize(size, 0.0);
+            }
+            self.moments += 1;
+            let pace = hop as f64 * self.speed;
+            self.at += if attack { hop as f64 } else { pace + (off * 0.25).clamp(-0.4 * pace, 0.4 * pace) };
+            // What no later moment needs goes.
+            let past = ((self.at as isize - half - hop as isize - 1 - self.start).max(0) as usize).min(self.input[0].len());
+            if past > BLOCK {
+                self.input.iter_mut().for_each(|channel| _ = channel.drain(..past));
+                self.start += past as isize;
+            }
+        }
+    }
+
+    // Part of an attack's time, in quarters of 50 ms.
+    const fn lead(quarters: isize) -> isize {
+        quarters * RATE as isize / 80
+    }
+
+    // Turn every note of a moment so it goes on from the last one put down: by as much as that one was turned from the
+    // sound one hop before this moment.
+    fn turn(&self, now: &mut [Vec<Complex<f32>>], one_hop_before: isize) {
+        let before = self.moment(one_hop_before);
+        let bins = now[0].len();
+        let power: Vec<f32> = (0..bins).map(|k| now.iter().map(|spectrum| spectrum[k].norm_sqr()).sum()).collect();
+        let mut from = 0; // the first bin of this note
+        let mut note = 0; // its strongest bin
+        let mut turn = |note: usize, bins: std::ops::Range<usize>| {
+            let sum: Complex<f32> = self.last.iter().zip(&before).map(|(last, before)| last[note] * before[note].conj()).sum();
+            let size = sum.norm();
+            let turned = if size > 0.0 { sum / size } else { Complex::new(1.0, 0.0) };
+            now.iter_mut().for_each(|spectrum| spectrum[bins.clone()].iter_mut().for_each(|v| *v *= turned));
+        };
+        let is_note = |k: usize| k >= 2 && k + 2 < bins && power[k] > power[k - 1] && power[k] > power[k - 2] && power[k] >= power[k + 1] && power[k] >= power[k + 2];
+        for k in (0..bins).filter(|k| is_note(*k)) {
+            if note > 0 {
+                // Two notes part at the quietest bin between them.
+                let edge = (note..k).min_by(|a, b| power[*a].total_cmp(&power[*b])).unwrap_or(k);
+                turn(note, from..edge);
+                from = edge;
+            }
+            note = k;
+        }
+        turn(note, from..bins);
+    }
+
+    fn put_down(&mut self, spectra: &[Vec<Complex<f32>>]) {
+        // (Four windows, squared, add up to 1.5; rustfft does not scale back.)
+        let scale = 1.0 / (1.5 * self.size as f32);
+        for (pair, out) in spectra.chunks(2).zip(self.out.chunks_mut(2)) {
+            let mut both = join_spectra(&pair[0], pair.get(1).unwrap_or(&pair[0]));
+            self.back.process(&mut both);
+            for ((v, w), i) in both.iter().zip(&self.window).zip(0..) {
+                out[0][i] += v.re * w * scale;
+                if let Some(right) = out.get_mut(1) {
+                    right[i] += v.im * w * scale;
+                }
+            }
+        }
+    }
+}
+
+// Is this speech, by its first two minutes?
+fn is_speech(input: &str) -> Result<bool> {
+    let mut reader = SoundReader::open(input, 0.0, Some(120.0))?;
+    let (mut levels, mut block) = (Vec::new(), Vec::new());
+    while reader.read(&mut block)? {
+        let step = 2 * RATE as usize / 50;
+        levels.extend(block.chunks_exact(step).map(|step| (step.chunks_exact(2).map(|frame| (f64::from(frame[0] + frame[1]) / 2.0).powi(2)).sum::<f64>() / (step.len() / 2) as f64).sqrt()));
+    }
+    Ok(share_of(&levels).is_some_and(|share| share >= SPEECH_SHARE))
+}
+
+// Play a sound at `speed` (2 = twice as fast) and its pitch `pitch` times as high.
+fn stretch(input: &str, output: &str, speed: f64, pitch: f64) -> Result<()> {
+    let probed = probe(&require_file(input)?)?;
+    let Some(audio) = probed.audio() else { bail!("No audio in {input}.") };
+    let channels = audio.channels.unwrap_or(2).max(1) as usize;
+    let rate = audio.sample_rate.as_deref().map_or(f64::from(RATE), js_number);
+    // Played faster, a sound is higher too: the stretcher takes the rest of the speed.
+    let filter = if pitch == 1.0 { "anull".to_string() } else { format!("asetrate={},aresample={RATE}", js_round(rate * pitch)) };
+    let mut reader = SoundReader::start(input, 0.0, None, channels, &["-ac", &channels.to_string(), "-af", &filter])?;
+    let mut writer = SoundWriter::create(output, channels, Beside { from: Some((input, &probed)), shortest: false })?;
+    let mut stretcher = Stretcher::new(channels, speed / pitch, is_speech(input)?);
+    let (mut frames, mut written) = (0, 0);
+    let mut skip = stretcher.size / 2 * channels; // the first moment starts before the sound
+    let (mut block, mut ready) = (Vec::new(), Vec::new());
+    let mut more = true;
+    while more {
+        more = reader.read(&mut block)?;
+        if more {
+            frames += block.len() / channels;
+            stretcher.add(&block, &mut ready);
+        } else {
+            stretcher.finish(frames, &mut ready);
+        }
+        let early = skip.min(ready.len());
+        skip -= early;
+        ready.drain(..early);
+        if !more {
+            ready.resize((js_round(frames as f64 * pitch / speed) as usize * channels).saturating_sub(written), 0.0);
+        }
+        written += ready.len();
+        writer.write(&ready)?;
+        ready.clear();
+    }
+    writer.finish()
 }
 
 // ---------- Voice styles ----------
@@ -2996,25 +3224,33 @@ pub const SOUND_FILES: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "o
 // left out for a sound output. copy: false when the edit changes the timing (trim), so the picture is cut exactly too.
 fn edit_sound(input: &str, output: &str, before_input: &[String], filter: &str, copy: bool, extra: &[String]) -> Result<()> {
     let data = probe(&require_file(input)?)?;
-    if data.audio().is_none() {
-        bail!("No audio in {input}.");
-    }
-    let picture = data.streams.iter().find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0);
+    let Some(audio) = data.audio() else { bail!("No audio in {input}.") };
     let mut args: Vec<String> = before_input.to_vec();
     args.extend(strings!["-i", input]);
     args.extend(extra.iter().cloned());
-    if let Some(picture) = picture.filter(|_| !has_extension(output, SOUND_FILES)) {
-        args.extend(strings!["-map", "0:v:0", "-map", "0:a:0"]);
-        args.extend(picture_args(picture, output, copy));
-    } else if picture.is_some() {
-        args.extend(strings!["-map", "0:a:0", "-vn"]);
-    }
+    args.extend(strings!["-map", "0:a:0"]);
+    args.extend(picture_beside(&data, 0, output, copy));
     if !filter.is_empty() {
         args.extend(strings!["-filter:a", filter]);
     }
-    args.extend(sound_codec(output, is_deep(&data)));
+    args.extend(sound_codec(output, audio.sample_rate.as_deref().map_or(RATE, |rate| js_number(rate) as u32), is_deep(&data)));
     args.push(output.to_string());
     ffmpeg(&args)
+}
+
+// The picture of a file (ffmpeg's input number `input`) beside its new sound: a video's picture (see picture_args), the
+// cover of a song where the output can hold one, nothing for a plain sound.
+fn picture_beside(probed: &Probe, input: usize, output: &str, copy: bool) -> Vec<String> {
+    let Some(picture) = probed.streams.iter().find(|s| s.codec_type == "video") else { return Vec::new() };
+    let mut args = strings!["-map", format!("{input}:{}", picture.index)];
+    if picture.disposition.attached_pic != 0 && has_extension(output, &["mp3", "m4a", "flac"]) {
+        args.extend(strings!["-c:v", "copy", "-disposition:v:0", "attached_pic"]);
+    } else if picture.disposition.attached_pic == 0 && !has_extension(output, SOUND_FILES) {
+        args.extend(picture_args(picture, output, copy));
+    } else {
+        return Vec::new();
+    }
+    args
 }
 
 // How a video's picture goes into the output of a sound edit: copied when the container takes it as it is
@@ -3044,9 +3280,10 @@ fn is_deep(probed: &Probe) -> bool {
 }
 
 /// joEdit's AAC settings, at 192 kbit/s. FFmpeg's "fast" search measured closer to the original than its default
-/// ("twoloop") on music and speech, in half the time; Apple's own encoder is better still, and as quick.
-pub fn aac() -> Vec<String> {
-    if cfg!(target_os = "macos") {
+/// ("twoloop") on music and speech, in half the time; Apple's own encoder is better still, and as quick. rate: samples a
+/// second (Apple's takes 192 kbit/s from 44100 up).
+pub fn aac(rate: u32) -> Vec<String> {
+    if cfg!(target_os = "macos") && rate >= 44100 {
         strings!["-c:a", "aac_at", "-aac_at_mode", "cvbr", "-aac_at_quality", "1", "-b:a", "192k"]
     } else {
         strings!["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"]
@@ -3056,11 +3293,11 @@ pub fn aac() -> Vec<String> {
 // The sound encoder for an output, by its extension (ffmpeg's own choice for the rest). MP3 is LAME's best
 // variable rate (about 250 kbit/s): ffmpeg's default, a constant 128, is clearly worse and takes longer.
 // deep: the .wav keeps 24 bits.
-fn sound_codec(output: &str, deep: bool) -> Vec<String> {
+fn sound_codec(output: &str, rate: u32, deep: bool) -> Vec<String> {
     match extension(output).as_str() {
         "webm" => strings!["-c:a", "libopus", "-b:a", "160k"],
         "opus" => strings!["-b:a", "160k"],
-        "mp4" | "m4v" | "mov" | "m4a" | "aac" => aac(),
+        "mp4" | "m4v" | "mov" | "m4a" | "aac" => aac(rate),
         "mp3" => strings!["-c:a", "libmp3lame", "-q:a", "0"],
         "ogg" => strings!["-c:a", "libvorbis", "-q:a", "6"],
         "wma" => strings!["-b:a", "192k"],
@@ -3124,7 +3361,7 @@ pub fn speed(input: &str, output: &str, factor: f64) -> Result<()> {
     if !(0.5..=100.0).contains(&factor) {
         bail!("--factor must be between 0.5 and 100.");
     }
-    edit_sound(input, output, &[], &format!("atempo={factor}"), true, &[])
+    stretch(input, output, factor, 1.0)
 }
 
 /// Higher or lower by semitones, keeping the length. 12 semitones = one octave up, -12 = one octave down.
@@ -3132,11 +3369,8 @@ pub fn pitch(input: &str, output: &str, semitones: f64) -> Result<()> {
     if !(-12.0..=12.0).contains(&semitones) {
         bail!("--semitones must be between -12 and 12.");
     }
-    let rate = f64::from(info(input)?.sample_rate);
     let ratio = 2f64.powf(semitones / 12.0);
-    // Play faster/slower (changes pitch and length), then fix the length back with atempo.
-    let filter = format!("asetrate={},aresample={rate},atempo={}", js_round(rate * ratio), 1.0 / ratio);
-    edit_sound(input, output, &[], &filter, true, &[])
+    stretch(input, output, 1.0, ratio)
 }
 
 /// Play backwards.
@@ -3451,8 +3685,155 @@ pub fn denoise(input: &str, output: &str, amount: f64) -> Result<Answer> {
     // all the way (20 takes a pause's hiss down about 19 dB, 40 about 30) and speech keeps its level.
     // (With the floor at the measured level and tracking on, it stopped at about 4 dB whatever the amount.)
     let floor = round_to((noise_floor + 8.0).clamp(-80.0, -20.0), 1);
-    edit_sound(input, output, &[], &format!("afftdn=nr={amount}:nf={floor}:tn=0{notches}"), true, &[])?;
+    // afftdn gives the sound back 25 ms late (two of its steps, of 1/80 second each): that much is cut off its start.
+    let rate = probe(&require_file(input)?)?.audio().and_then(|audio| audio.sample_rate.as_deref().map(js_number)).unwrap_or(f64::from(RATE));
+    let late = rate as u32 / 80 * 2;
+    let filter = format!("apad=pad_len={late},afftdn=nr={amount}:nf={floor}:tn=0{notches},atrim=start_sample={late},asetpts=PTS-STARTPTS");
+    edit_sound(input, output, &[], &filter, true, &[])?;
     answer(json!({ "noiseFloor": noise_floor, "measuredAt": [round(start), round(end)], "hum": hum }))
+}
+
+/// Keep only the voice of a recording: an AI model (DPDFNet) takes away whatever else is heard, also what comes and goes
+/// (rain, traffic, a keyboard, music), by up to `amount` dB. A video input keeps its picture.
+pub fn denoise_voice(input: &str, output: &str, amount: f64) -> Result<Answer> {
+    if !(1.0..=40.0).contains(&amount) {
+        bail!("--amount is 1 (gentle) to 40 (strong), in dB.");
+    }
+    const HOP: usize = VoiceKeeper::HOP;
+    const PART: usize = 2000; // moments one thread cleans at a time (20 s)
+    let probed = probe(&require_file(input)?)?;
+    let Some(audio) = probed.audio() else { bail!("No audio in {input}.") };
+    let channels = audio.channels.unwrap_or(2).max(1) as usize;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(4);
+    let mut keepers = (0..threads).map(|_| VoiceKeeper::load(amount)).collect::<Result<Vec<_>>>()?;
+    let mut reader = SoundReader::open_as_is(input, channels)?;
+    let mut writer = SoundWriter::create(output, channels, Beside { from: Some((input, &probed)), shortest: false })?;
+    // Each channel, from moment `start` on, after half a moment of silence; and what the last moment left for the next.
+    let mut sound = vec![vec![0.0f32; HOP]; channels];
+    let mut left = vec![vec![0.0f32; HOP]; channels];
+    let (mut start, mut next, mut frames, mut ended) = (0, 0, 0, false);
+    let mut block = Vec::new();
+    while !ended {
+        let mut until = next + threads * PART;
+        while !ended && sound[0].len() < (until + VoiceKeeper::LATE + 1 - start) * HOP {
+            ended = !reader.read(&mut block)?;
+            frames += block.len() / channels;
+            for (c, channel) in sound.iter_mut().enumerate() {
+                channel.extend(block.iter().skip(c).step_by(channels));
+            }
+        }
+        if ended {
+            until = frames.div_ceil(HOP) + 1;
+            sound.iter_mut().for_each(|channel| channel.resize((until + VoiceKeeper::LATE + 1 - start) * HOP, 0.0));
+        }
+        // Every part of every channel, shared out over the threads.
+        let parts: Vec<(usize, usize, usize)> = (0..channels).flat_map(|c| (next..until).step_by(PART).map(move |from| (c, from, (from + PART).min(until)))).collect();
+        let mut cleaned = vec![vec![0.0f32; (until - next + 1) * HOP]; channels];
+        for (channel, left) in cleaned.iter_mut().zip(&left) {
+            channel[..HOP].copy_from_slice(left);
+        }
+        for parts in parts.chunks(threads) {
+            let done = std::thread::scope(|scope| {
+                let work: Vec<_> = keepers.iter_mut().zip(parts).map(|(keeper, &(c, from, to))| { let sound = &sound[c]; scope.spawn(move || keeper.clean(sound, start, from, to)) }).collect();
+                work.into_iter().map(|thread| thread.join().map_err(|_| anyhow!("Cleaning the voice stopped unexpectedly."))?).collect::<Result<Vec<_>>>()
+            })?;
+            // Neighbours meet in half a moment, where one fades into the other.
+            for (&(c, from, _), part) in parts.iter().zip(&done) {
+                cleaned[c][(from - next) * HOP..].iter_mut().zip(part).for_each(|(sum, v)| *sum += v);
+            }
+        }
+        let ready = (until - next) * HOP;
+        let skip = if next == 0 { HOP } else { 0 };
+        let end = if ended { frames + HOP - next * HOP } else { ready };
+        let mixed: Vec<f32> = (skip..end).flat_map(|i| cleaned.iter().map(move |channel| channel[i])).collect();
+        writer.write(&mixed)?;
+        for (left, channel) in left.iter_mut().zip(&cleaned) {
+            left.copy_from_slice(&channel[ready..]);
+        }
+        next = until;
+        let keep_from = next.saturating_sub(VoiceKeeper::WARM_UP).max(start);
+        sound.iter_mut().for_each(|channel| drop(channel.drain(..(keep_from - start) * HOP)));
+        start = keep_from;
+    }
+    writer.finish()?;
+    answer(json!({ "voice": true, "amount": amount }))
+}
+
+// The model that knows a voice from anything else. It hears moments of 20 ms, 10 ms apart, one after the other, and
+// answers LATE moments later with what is voice in them.
+struct VoiceKeeper {
+    session: ort::session::Session,
+    fresh: Vec<f32>, // the model's memory before it has heard anything
+    noise: f32,      // how much of what is not voice stays
+    window: Vec<f32>,
+    forward: Arc<dyn rustfft::Fft<f32>>,
+    back: Arc<dyn rustfft::Fft<f32>>,
+}
+
+impl VoiceKeeper {
+    const HOP: usize = 480;
+    const LATE: usize = 4;
+    const WARM_UP: usize = 300; // moments heard before a part, so the model knows the room by then (3 s)
+
+    fn load(amount: f64) -> Result<VoiceKeeper> {
+        let path = require_model("denoise")?.join("onnx/dpdfnet8_48khz_hr.onnx");
+        let environment = onnx_environment()?;
+        let cpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "CPUExecutionProvider")).take(1);
+        let session = ort::session::Session::builder(&environment)
+            .and_then(|builder| Ok(builder.with_devices(cpu, None)?.with_intra_threads(1)?.commit_from_file(&path)?))
+            .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
+        // Its memory starts with the levels of a usual recording, which are written in the model file.
+        let mut fresh = Vec::new();
+        let size = {
+            let notes = session.metadata().map_err(|e| anyhow!("{e}"))?;
+            let note = |key: &str| notes.custom(key).with_context(|| format!("{} has no \"{key}\".", path.display()));
+            for key in ["erb_norm_init", "spec_norm_init"] {
+                fresh.extend(note(key)?.split(',').map(|v| js_number(v) as f32));
+            }
+            js_number(&note("state_size")?) as usize
+        };
+        fresh.resize(size, 0.0);
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let window = (0..2 * VoiceKeeper::HOP).map(|i| (half_pi * (half_pi * (i as f64 + 0.5) / VoiceKeeper::HOP as f64).sin().powi(2)).sin() as f32).collect();
+        let mut planner = FftPlanner::new();
+        let (forward, back) = (planner.plan_fft_forward(2 * VoiceKeeper::HOP), planner.plan_fft_inverse(2 * VoiceKeeper::HOP));
+        Ok(VoiceKeeper { session, fresh, noise: 10f64.powf(-amount / 20.0) as f32, window, forward, back })
+    }
+
+    // The voice in moments `from` to `to` of a channel, whose first sample here belongs to moment `start`.
+    fn clean(&mut self, sound: &[f32], start: usize, from: usize, to: usize) -> Result<Vec<f32>> {
+        const SIZE: usize = 2 * VoiceKeeper::HOP;
+        let bins = SIZE / 2 + 1;
+        let mut state = crate::areas::listen::tensor(&[self.fresh.len()], self.fresh.clone())?;
+        let mut heard = VecDeque::new(); // the last moments, until the model has answered them
+        let mut voice = vec![0.0f32; (to - from + 1) * VoiceKeeper::HOP];
+        for moment in from.saturating_sub(VoiceKeeper::WARM_UP).max(start)..to + VoiceKeeper::LATE {
+            let samples = &sound[(moment - start) * VoiceKeeper::HOP..][..SIZE];
+            let mut spectrum: Vec<Complex<f32>> = samples.iter().zip(&self.window).map(|(v, w)| Complex::from(v * w)).collect();
+            self.forward.process(&mut spectrum);
+            spectrum.truncate(bins);
+            let numbers = crate::areas::listen::tensor(&[1, 1, bins, 2], spectrum.iter().flat_map(|v| [v.re, v.im]).collect())?;
+            heard.push_back(spectrum);
+            let mut answers = self.session.run(ort::inputs!["spec" => numbers, "state_in" => state]).map_err(|e| anyhow!("{e}"))?;
+            state = answers.remove("state_out").context("The model has no \"state_out\" output.")?;
+            if heard.len() <= VoiceKeeper::LATE {
+                continue;
+            }
+            let Some(noisy) = heard.pop_front() else { continue };
+            if moment < from + VoiceKeeper::LATE {
+                continue;
+            }
+            let (_, found) = answers["spec_e"].try_extract_tensor::<f32>().map_err(|e| anyhow!("{e}"))?;
+            let mut mixed: Vec<Complex<f32>> = found.chunks_exact(2).zip(&noisy).map(|(v, noisy)| Complex::new(v[0], v[1]) * (1.0 - self.noise) + noisy * self.noise).collect();
+            mixed.extend((1..bins - 1).rev().map(|k| mixed[k].conj()).collect::<Vec<_>>());
+            self.back.process(&mut mixed);
+            let place = &mut voice[(moment - VoiceKeeper::LATE - from) * VoiceKeeper::HOP..][..SIZE];
+            for ((sum, v), w) in place.iter_mut().zip(&mixed).zip(&self.window) {
+                *sum += v.re * w / SIZE as f32;
+            }
+        }
+        Ok(voice)
+    }
 }
 
 // The quietest `seconds` of 16 kHz sound (10 ms steps): its start, end and loudness (RMS).
@@ -3701,9 +4082,10 @@ pub fn commands() -> Commands {
         ),
         (
             "denoise",
-            Command::new("denoise <input> <output> [--amount 1..40]", |a| {
+            Command::new("denoise <input> <output> [--amount 1..40] [--voice]", |a| {
                 let (input, output) = in_out(a)?;
-                denoise(&input, &output, optional_number_flag(a, "amount", 20.0)?)
+                let amount = optional_number_flag(a, "amount", 20.0)?;
+                if a.is_true("voice") { denoise_voice(&input, &output, amount) } else { denoise(&input, &output, amount) }
             }),
         ),
         (
