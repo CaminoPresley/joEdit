@@ -349,3 +349,22 @@ fn an_agents_whole_shader_reads_and_writes_plain_values() {
     assert_eq!(run("finalColor = vec4(1.0, 1.0, 1.0, 0.5) + texture(photo, vec2(0.5)) * 0.0;", &hidden), [255, 255, 255, 128]);
     assert_eq!(run("finalColor = texture(photo, gl_FragCoord.xy / resolution);", &hidden), hidden[..4]);
 }
+
+#[test]
+fn a_video_keeps_its_colours_and_frames_whatever_its_yuv_is() {
+    // The same picture as BT.709 yuv420p (which the graphics chip takes as it is) and as kinds ffmpeg converts first.
+    // Changed by nothing (--amount 0), it comes out as it went in, frame by frame.
+    for (name, encoder) in [("plain", ["libx264", "yuv420p"]), ("deep", ["libx264", "yuv420p10le"]), ("whole", ["prores_ks", "yuv444p10le"])] {
+        let (clip, result) = (file(&format!("yuv-{name}.mov")), file(&format!("yuv-{name}-fx.mp4")));
+        run_ffmpeg(&[
+            "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=2", "-vf", "scale=out_color_matrix=bt709:out_range=tv", "-c:v", encoder[0], "-pix_fmt", encoder[1],
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", &clip,
+        ]);
+        ok(&["fx", "apply", &clip, &result, "--effect", "vignette", "--amount", "0"]);
+        let compared = std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-hide_banner", "-i", &clip, "-i", &result, "-lavfi", "[0]format=yuv420p,setpts=N[a];[1]setpts=N[b];[a][b]psnr", "-f", "null", "-"]).output().unwrap();
+        let text = String::from_utf8_lossy(&compared.stderr).into_owned();
+        let worst: f64 = text.split("min:").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|number| number.parse().ok()).unwrap_or(0.0);
+        assert!(worst > 34.0, "{name}: {worst} dB\n{text}");
+        assert_eq!(joedit::areas::video::info(&result).unwrap().duration, 2.0, "{name}");
+    }
+}
