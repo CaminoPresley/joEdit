@@ -492,14 +492,12 @@ pub fn reading_alpha<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     all
 }
 
-// What ffmpeg has to be told about an input, found by probing and remembered per file (and its size and time), so a
-// command that runs ffmpeg many times probes each input once.
+// What ffmpeg has to be told about an input, found by probing it (probe remembers every file it read).
 #[derive(Debug, Clone, Copy, Default)]
 struct VideoFacts {
     hdr: bool,
     alpha_decoder: Option<&'static str>,
 }
-static VIDEO_FACTS: LazyLock<Mutex<HashMap<String, VideoFacts>>> = LazyLock::new(Default::default);
 
 /// True if a file's (first) video is HDR (see `Stream::is_hdr`). Pictures, sounds and unreadable files are not.
 pub fn is_hdr_file(path: &str) -> bool {
@@ -511,14 +509,7 @@ fn video_facts(path: &str) -> VideoFacts {
     if !meta.is_file() || has_extension(path, &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "txt", "json", "srt", "vtt", "ass", "cube"]) {
         return VideoFacts::default();
     }
-    let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
-    let key = format!("{path}|{}|{modified}", meta.len());
-    if let Some(found) = VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return *found;
-    }
-    let found = probe(path).ok().and_then(|p| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder() })).unwrap_or_default();
-    VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found);
-    found
+    probe(path).ok().and_then(|p| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder() })).unwrap_or_default()
 }
 
 // Put HDR_TO_SDR in front of the picture of every HDR input of an ffmpeg command (see bt709). Inputs read with a
@@ -980,9 +971,29 @@ fn fraction(text: &str) -> f64 {
     if den != 0.0 && num.is_finite() && den.is_finite() { num / den } else { 0.0 }
 }
 
-/// Read a media file's streams and format.
+/// Read a media file's streams and format. Every file is read once per run (again when its size or time changed):
+/// one command asks about the same file up to 60 times, and each time a program had to be started for it.
 pub fn probe(input: &str) -> Result<Probe> {
+    static KNOWN: LazyLock<Mutex<HashMap<String, Probe>>> = LazyLock::new(Default::default);
     require_file(input)?;
+    let stamp = || -> Option<String> {
+        let meta = fs::metadata(input).ok()?;
+        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        Some(format!("{input}|{}|{modified}", meta.len()))
+    };
+    let before = stamp();
+    if let Some(known) = before.as_ref().and_then(|key| KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()) {
+        return Ok(known);
+    }
+    let found = probe_now(input)?;
+    // A file that changed while it was read (it is still being written) is read again the next time.
+    if let Some(key) = before.filter(|key| stamp().as_ref() == Some(key)) {
+        KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found.clone());
+    }
+    Ok(found)
+}
+
+fn probe_now(input: &str) -> Result<Probe> {
     let mut command = Process::new(FFPROBE.as_str());
     command.args(["-v", "error", "-print_format", "json", "-show_streams", "-show_format", input]).stdin(Stdio::null());
     let output = output_safely(&mut command).map_err(|error| not_installed("ffprobe", error))?;
@@ -2272,20 +2283,24 @@ pub fn describe_made(file: &str) -> Option<Answer> {
     if !has_extension(file, MADE_FILES) || !Path::new(file).is_file() {
         return None;
     }
-    let Probe { streams, format } = probe(file).ok()?;
-    let picture = streams.iter().find(|s| s.codec_type == "video");
-    let sound = streams.iter().any(|s| s.codec_type == "audio");
-    let still = has_extension(file, STILL_FILES);
     let mut made = Answer::new();
-    if let Some(duration) = format.duration.filter(|_| !still) {
-        made.insert("duration".into(), json!(round(duration)));
-    }
-    if let Some(picture) = picture {
-        made.insert("width".into(), json!(picture.width));
-        made.insert("height".into(), json!(picture.height));
-    }
-    if !still {
-        made.insert("hasAudio".into(), json!(sound));
+    // A still's size is in its first bytes (.avif: ffprobe reads it).
+    let still = has_extension(file, STILL_FILES);
+    if let Some((width, height)) = image::image_dimensions(file).ok().filter(|_| still) {
+        made.insert("width".into(), json!(width));
+        made.insert("height".into(), json!(height));
+    } else {
+        let probed = probe(file).ok()?;
+        if let Some(duration) = probed.format.duration.filter(|_| !still) {
+            made.insert("duration".into(), json!(round(duration)));
+        }
+        if let Some(picture) = probed.video() {
+            made.insert("width".into(), json!(picture.width));
+            made.insert("height".into(), json!(picture.height));
+        }
+        if !still {
+            made.insert("hasAudio".into(), json!(probed.audio().is_some()));
+        }
     }
     let bytes = fs::metadata(file).ok()?.len() as f64;
     let size = if bytes < 1024.0 * 1024.0 { format!("{} KB", (bytes / 1024.0).ceil()) } else { format!("{} MB", round_to(bytes / 1024.0 / 1024.0, 1)) };
