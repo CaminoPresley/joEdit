@@ -1247,6 +1247,7 @@ struct Ctx {
     shutter: f64,          // how long the shutter is open, as a part of a frame (motion blur of moving layers)
     codec: Codec,
     quality: Option<f64>, // the finished picture's CRF (default: the codec's own)
+    nvenc: bool,          // NVIDIA's encoder makes the picture
     as_given: bool,       // "master": "none": the mix is not made -14 LUFS or limited
     kbps: f64,            // the finished sound's bitrate (AAC, MP3)
     making: Vec<Mutex<()>>, // one for each scene: what it needs made first (a page, a depth map) is made once
@@ -1306,13 +1307,14 @@ impl Codec {
         })
     }
 
-    // How frames are handed to the encoder.
-    fn packing(self) -> Packing {
-        match self {
-            Codec::H264 | Codec::Hevc => Packing::Yuv420p,
-            Codec::Hevc10 => Packing::Yuv420p10,
-            Codec::ProRes => Packing::Yuv422p10,
-        }
+    // Does NVIDIA's encoder make it? Not a draft (x264 "ultrafast" starts sooner), nor --quality 0 (lossless).
+    fn on_nvenc(self, options: &RenderOptions, width: u32, height: u32) -> bool {
+        let name = match self {
+            Codec::H264 => "h264",
+            Codec::Hevc | Codec::Hevc10 => "hevc",
+            Codec::ProRes => return false,
+        };
+        !options.draft && options.quality != Some(0.0) && nvenc_takes(name, width, height) && has_nvenc(name)
     }
 
     // The file a part and the finished picture are kept in.
@@ -1321,14 +1323,34 @@ impl Codec {
     }
 }
 
+// How frames are handed to the encoder.
+fn packing(ctx: &Ctx) -> Packing {
+    match ctx.codec {
+        Codec::H264 | Codec::Hevc => Packing::Yuv420p,
+        Codec::Hevc10 if ctx.nvenc => Packing::P010,
+        Codec::Hevc10 => Packing::Yuv420p10,
+        Codec::ProRes => Packing::Yuv422p10,
+    }
+}
+
 // The encoder's settings. Every part starts with a whole frame and stands on its own, so parts can be joined as they are.
 // x264 "faster" at CRF 17 measured as sharp as "medium" at CRF 18 (SSIM 0.9905 vs 0.9895 on 1080p footage) in 57% of the
 // time, with files about 10% bigger. HEVC is x265 "fast" at CRF 22, tagged hvc1 so Apple's players open it. ProRes is
-// 422 HQ, for finishing in another program.
+// 422 HQ, for finishing in another program. On an NVIDIA card its own encoder makes H.264 and HEVC (see shared's nvenc).
 fn encoder(ctx: &Ctx) -> Vec<String> {
-    let format = ctx.codec.packing().ffmpeg();
+    let format = packing(ctx).ffmpeg();
     let crf = |normal: &str, draft: &str| if ctx.draft { draft.to_string() } else { ctx.quality.map_or_else(|| normal.to_string(), num) };
     match ctx.codec {
+        Codec::H264 if ctx.nvenc => {
+            let mut args = nvenc("h264", ctx.quality.unwrap_or(js_number(FINAL_CRF)));
+            args.extend(strings!["-pix_fmt", format]);
+            args
+        }
+        Codec::Hevc | Codec::Hevc10 if ctx.nvenc => {
+            let mut args = nvenc("hevc", ctx.quality.unwrap_or(22.0));
+            args.extend(strings!["-pix_fmt", format, "-tag:v", "hvc1"]);
+            args
+        }
         Codec::H264 => {
             let preset = if ctx.draft { "ultrafast" } else { FINAL_PRESET };
             strings!["-c:v", "libx264", "-preset", preset, "-crf", crf(FINAL_CRF, "28"), "-pix_fmt", format]
@@ -1606,11 +1628,12 @@ fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, sp
 
 // ffmpeg's arguments to encode `count` composed frames from its input pipe.
 fn writer_args(output: &str, count: i64, ctx: &Ctx) -> Vec<String> {
-    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", ctx.codec.packing().ffmpeg()];
+    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", packing(ctx).ffmpeg()];
     args.extend(strings!["-s", format!("{}x{}", ctx.width, ctx.height), "-r", num(ctx.fps), "-color_range", "tv", "-colorspace", "bt709", "-i", "-"]);
     let mut rest = strings!["-an"];
     rest.extend(encoder(ctx));
-    rest.extend(strings!["-frames:v", count, output]);
+    // Lengths in the file are exact: in ffmpeg's milliseconds, a part after one of 3.4167 s began a little early.
+    rest.extend(strings!["-movie_timescale", "120000", "-frames:v", count, output]);
     args.extend(bt709(&rest));
     args
 }
@@ -2578,7 +2601,7 @@ fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, outpu
         let failed = &failed;
         let encoder = threads.spawn(move || write_frames(&args, count, to_encode, spare_out, failed));
         let drawn = (|| -> Result<()> {
-            let mut reader = Reader::new(ctx.width, ctx.height, &Format::video(ctx.codec.packing(), Colour::VIDEO), ahead)?;
+            let mut reader = Reader::new(ctx.width, ctx.height, &Format::video(packing(ctx), Colour::VIDEO), ahead)?;
             let film_length = plan.total as f64 / ctx.fps;
             let mut stages: HashMap<usize, Stage> = HashMap::new();
             let mut crossings: HashMap<usize, Crossing> = HashMap::new();
@@ -3407,6 +3430,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
             shutter: movie.motion_blur.unwrap_or(0.5),
             codec,
             quality: options.quality,
+            nvenc: !sound_only && codec.on_nvenc(options, width, height),
             as_given: movie.master.as_deref() == Some("none"),
             kbps: options.audio_bitrate.unwrap_or(192.0),
             making: movie.scenes.iter().map(|_| Mutex::new(())).collect(),

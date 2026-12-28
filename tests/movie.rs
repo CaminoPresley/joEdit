@@ -834,6 +834,27 @@ fn render_options_choose_codec_size_fps_quality_and_sound_only_outputs() {
 // ---------- 3.2 review fixes ----------
 
 #[test]
+fn every_frame_keeps_its_time_where_parts_join() {
+    // Scenes whose length is no whole number of milliseconds (11 and 7 frames at 24 a second), in both encoders.
+    let dir = folder("movie-joined-times", &[]);
+    let scene = |color: &str, frames: f64| json!({ "color": color, "duration": frames / 24.0 });
+    let film = json!({ "size": "320x180", "fps": 24, "scenes": [scene("navy", 11.0), scene("gold", 7.0), scene("green", 11.0), scene("gray", 7.0)] });
+    let movie = write(&dir, "times.json", &film);
+    for (codec, on_processor) in [("h264", ""), ("h264", "1"), ("hevc", "")] {
+        let output = at(&dir, &format!("times-{codec}{on_processor}.mp4"));
+        let run = cli_with(&["movie", "render", &movie, &output, "--codec", codec], &[("JOEDIT_CPU_VIDEO", on_processor)]);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        let packets = std::process::Command::new(joedit::core::shared::FFPROBE.as_str()).args(["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts_time", "-of", "csv=p=0", &output]).output().unwrap();
+        let mut times: Vec<f64> = String::from_utf8_lossy(&packets.stdout).lines().filter_map(|line| line.trim_end_matches(',').parse().ok()).collect();
+        times.sort_by(f64::total_cmp);
+        assert_eq!(times.len(), 36);
+        for (n, time) in times.iter().enumerate() {
+            assert!((time - n as f64 / 24.0).abs() < 0.0001, "{codec}: frame {n} is at {time}");
+        }
+    }
+}
+
+#[test]
 fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
     let dir = folder("movie-cache-keys", &[]);
     let film = json!({
@@ -846,9 +867,12 @@ fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
         ],
     });
     let movie = write(&dir, "keys.json", &film);
-    // The names joEdit 4.0 (CACHE_VERSION 11) gives this movie's cached parts and picture (a final and a draft).
-    ok_json(&["movie", "render", &movie, &at(&dir, "keys.mp4")]);
-    ok_json(&["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]);
+    // The names joEdit 4.0 (CACHE_VERSION 11) gives this movie's cached parts and picture (a final and a draft), encoded
+    // by the processor: a part made by NVIDIA's encoder has a name of its own.
+    for args in [&["movie", "render", &movie, &at(&dir, "keys.mp4")][..], &["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]] {
+        let run = cli_with(args, &[("JOEDIT_CPU_VIDEO", "1")]);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+    }
     for name in ["part-e72dc6fe48236163.mp4", "part-4680fbda5b016544.mp4", "picture-9f1f4f0e18d16337.mp4", "part-4af826e0debd878b.mp4", "part-79f577532c9795b3.mp4", "picture-49da23c1cbfc6432.mp4"] {
         assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 11");
     }
