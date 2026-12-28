@@ -3892,7 +3892,7 @@ pub fn forget_model(name: &str, file: &str) {
 const GPU_MODELS: &[(&str, &str)] = &[
     ("depth", "onnx/model.onnx"),            // 127 → 59
     ("objects", "onnx/model.onnx"),          // 42 → 21
-    ("read-boxes", "inference.onnx"),
+    ("read-boxes", "inference.onnx"),        // reading a whole 16 s film: 1510 → 1000
     ("whisper", "onnx/encoder_model.onnx"),  // 77 → 35
     ("speakers", "onnx/model.onnx"),         // 68 → 31
 ];

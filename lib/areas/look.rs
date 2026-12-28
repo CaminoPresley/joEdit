@@ -3721,6 +3721,7 @@ fn see_faults(shots: &[ReviewShot], vectors: &[Vec<f32>], clear: &[[f64; 2]]) ->
     if described.len() < 3 {
         return Ok(Vec::new());
     }
+    forget_model("vision", "onnx/vision_model.onnx");
     let words = words_vectors(&described.iter().map(|n| shots[*n].see.as_str()).collect::<Vec<_>>())?;
     let fits = |picture: usize, see: usize| vectors[described[picture]].iter().zip(&words[see]).map(|(a, b)| f64::from(a * b)).sum::<f64>();
     let mut faults = Vec::new();
@@ -3776,21 +3777,26 @@ pub fn review_cut(video: &str, shots: &[ReviewShot], folder: &str) -> Result<Val
         .collect();
     let upright = f64::from(details.height) > 1.5 * f64::from(details.width);
     let mut unseen: Vec<String> = Vec::new();
-    // The sound and the words on screen are read at the same time (each keeps other parts of the computer busy).
     let has_text = shots.iter().any(|s| s.text.as_ref().is_some_and(|t| !t.trim().is_empty()));
-    let (heard, texts) = std::thread::scope(|scope| {
-        let sound = details.has_audio.then(|| scope.spawn(|| hear_film(video, folder)));
-        let texts = if has_text && is_model_installed("read") { read_texts(video, &details, shots, &clear, rate) } else { Ok(Vec::new()) };
-        (sound.map(|s| s.join().unwrap_or_else(|_| Err(anyhow!("The sound check stopped.")))).transpose(), texts)
-    });
-    let (heard, mut texts) = (heard?, texts?);
     let plan = Plan::new(shots, &clear, rate, (length * rate).round().max(1.0) as usize, upright);
-    let mut followed: Vec<Followed> = texts.iter_mut().filter_map(|t| t.followed.take()).collect();
-    let reel = Reel::read(video, &details, fps, &plan.keep(), &mut followed)?;
-    let mut followed = followed.into_iter();
-    for text in texts.iter_mut().filter(|t| t.read > 0.0) {
-        text.followed = followed.next();
-    }
+    // The sound is heard while the picture is looked at: first the words on screen, then every frame (where the words are
+    // followed).
+    let (heard, looked) = std::thread::scope(|scope| {
+        let sound = details.has_audio.then(|| scope.spawn(|| hear_film(video, folder)));
+        let look = || -> Result<(Vec<ReadText>, Reel)> {
+            let mut texts = if has_text && is_model_installed("read") { read_texts(video, &details, shots, &clear, rate)? } else { Vec::new() };
+            let mut followed: Vec<Followed> = texts.iter_mut().filter_map(|t| t.followed.take()).collect();
+            let reel = Reel::read(video, &details, fps, &plan.keep(), &mut followed)?;
+            let mut followed = followed.into_iter();
+            for text in texts.iter_mut().filter(|t| t.read > 0.0) {
+                text.followed = followed.next();
+            }
+            Ok((texts, reel))
+        };
+        let looked = look();
+        (sound.map(|s| s.join().unwrap_or_else(|_| Err(anyhow!("The sound check stopped.")))).transpose(), looked)
+    });
+    let (heard, (texts, reel)) = (heard?, looked?);
 
     let mut faults = picture_faults(&reel, shots, &clear, plan_end, &texts);
     faults.extend(text_faults(&reel, shots, &texts, upright));
