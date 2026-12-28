@@ -454,6 +454,30 @@ fn interpolate_raises_the_frame_rate() {
 }
 
 #[test]
+fn slow_filters_in_parts_make_what_one_run_makes() {
+    // 9 s at a broken rate, with sound: long enough for both commands to work on several parts at once.
+    let clip = file("parts-in.mp4");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=400x300:r=30000/1001:d=9,format=yuv420p,crop=320:240:x='40+8*sin(n/3)':y='30+6*cos(n/4)'", "-f", "lavfi", "-i", "sine=d=9",
+        "-c:v", "libx264", "-crf", "8", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", &clip,
+    ]);
+    let interpolated = "tpad=stop_mode=clone:stop=4,minterpolate=fps=50:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,trim=end_frame=450";
+    for (command, flags, filter) in [("stabilize", vec!["--zoom", "0"], "deshake=rx=32:ry=32:edge=mirror"), ("interpolate", vec!["--fps", "50", "--method", "motion"], interpolated)] {
+        let (made, whole) = (file(&format!("parts-{command}.mp4")), file(&format!("whole-{command}.mp4")));
+        ok(&[&["video", command, &clip, &made], flags.as_slice()].concat());
+        run_ffmpeg(&["-loglevel", "error", "-y", "-i", &clip, "-vf", filter, "-c:v", "libx264", "-crf", "8", "-an", &whole]);
+        let run = std::process::Command::new(joedit::core::shared::FFMPEG.as_str())
+            .args(["-hide_banner", "-i", &made, "-i", &whole, "-lavfi", "[0]setpts=N[a];[1]setpts=N[b];[a][b]psnr=eof_action=endall", "-f", "null", "-"]).output().unwrap();
+        let text = String::from_utf8_lossy(&run.stderr).into_owned();
+        let worst: f64 = text.split("min:").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|number| number.parse().ok()).unwrap_or(0.0);
+        assert!(worst > 32.0, "{command}: {worst} dB\n{text}");
+        let (made, whole) = (info(&made), info(&whole));
+        assert!(made.has_audio);
+        assert_eq!((made.rate, made.picture_duration), (whole.rate, whole.picture_duration), "{command}");
+    }
+}
+
+#[test]
 fn interpolate_keeps_the_whole_clip_to_its_last_frame() {
     // As the 14B video model makes them: 81 frames at 16 a second, here grey with a white last one.
     run_ffmpeg(&[

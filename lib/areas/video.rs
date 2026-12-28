@@ -12,6 +12,7 @@ use crate::core::shared::*;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
+use std::process::{Command as Process, Stdio};
 use std::sync::LazyLock;
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -231,6 +232,74 @@ fn edit_picture(input: &str, output: &str, filters: &str) -> Result<()> {
     args.extend(sound_args(&source, output, false));
     args.push(output.to_string());
     ffmpeg(&args)
+}
+
+// edit_picture for a slow filter that works on one thread: parts of the video are made at the same time, and encoded as
+// one video at `rate`. Every part begins `before` seconds early, so the filter is in its stride by the part's own first
+// frame, and the result is that of one run (nearly every frame bit for bit).
+fn edit_in_parts(input: &str, output: &str, filters: &str, rate: &str, before: f64) -> Result<()> {
+    let source = require_picture(input)?;
+    let (length, fps) = (source.picture_duration, fraction(rate));
+    // Half as many as the processor has threads (more gained nothing), in at most a quarter of the memory: at 1080p
+    // each takes about 600 MB.
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get()) / 2;
+    let memory = 0.6 * f64::from(source.width) * f64::from(source.height) / (1920.0 * 1080.0);
+    let workers = cores.min((hardware().ram_gb / 4.0 / memory) as usize).min(8);
+    // At most 8 seconds each (they wait on the disk without loss), and never shorter than the early start.
+    let parts = (length / before.max(1.0)).min((length / 8.0).max(workers as f64)).floor() as usize;
+    // A changing frame rate, or a picture that is not there from the sound's start to its end: in one go.
+    if workers < 2 || parts < 2 || source.vfr || (source.duration - length).abs() > 0.1 || has_extension(output, PICTURE_TYPES) {
+        return edit_picture(input, output, filters);
+    }
+    // The first frame of a part (0 = the first part).
+    let first_frame = |part: usize| (length * fps * part as f64 / parts as f64).round();
+    with_temp_dir(|folder| {
+        let make = |part: usize| -> Result<String> {
+            let start = (first_frame(part) / fps - before).max(0.0);
+            let mut chain = format!("setpts=PTS+{start}/TB,{}{filters},trim=start={}", first_filters(&source), if part > 0 { (first_frame(part) - 0.5) / fps } else { 0.0 });
+            if part + 1 < parts {
+                chain += &format!(":end={}", (first_frame(part + 1) - 0.5) / fps);
+            }
+            chain += ",crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
+            let file = file_in(folder, &format!("{part}.h264"));
+            let mut args = strings!["-threads", "2", "-ss", start, "-i", input, "-map", "0:v:0", "-vf", chain, "-fps_mode", "passthrough"];
+            args.extend(strings!["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "2", "-f", "h264", file]);
+            ffmpeg(&args)?;
+            Ok(file)
+        };
+        let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "h264", "-framerate", rate, "-i", "-", "-i", input, "-map", "0:v"];
+        args.extend(if takes_audio(output) { strings!["-map", "1:a:0?"] } else { strings!["-an"] });
+        args.extend(strings!["-vf", last_filters(output)]);
+        args.extend(encoder_args(output));
+        args.extend(sound_args(&source, output, false));
+        args.push(output.to_string());
+        let (messages, stderr) = Messages::new()?;
+        let mut command = Process::new(FFMPEG.as_str());
+        command.args(bt709(&args)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(stderr);
+        let mut encoder = spawn_safely(&mut command)?;
+        let mut pipe = encoder.stdin.take().context("ffmpeg takes no input")?;
+        let fed = std::thread::scope(|scope| -> Result<()> {
+            let mut running = std::collections::VecDeque::new();
+            for part in 0..parts + workers {
+                if part < parts {
+                    running.push_back(scope.spawn(move || make(part)));
+                }
+                // The oldest part is encoded while the others are made. It fails if ffmpeg stopped (its error says why).
+                if part + 1 >= workers && let Some(oldest) = running.pop_front() {
+                    let file = oldest.join().map_err(|_| anyhow!("A part of the video failed."))??;
+                    std::io::copy(&mut fs::File::open(&file)?, &mut pipe)?;
+                    fs::remove_file(&file)?;
+                    job_progress(&format!("part {} of {parts}", part + 2 - workers));
+                }
+            }
+            Ok(())
+        });
+        drop(pipe);
+        if !encoder.wait()?.success() {
+            bail!("ffmpeg failed: {}", messages.read().trim());
+        }
+        fed
+    })
 }
 
 /// Resize. Give width, height, or both (0 = not given). With one, the aspect ratio is kept.
@@ -535,7 +604,9 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: f64) -> Result<
     // on one thread, so a bigger search costs a lot (64 px took 2.5x as long as 32 px) for shakes rarely that big.
     let search = 16.0 * js_round(1.0 + strength * 2.0);
     let crop = if zoom > 0.0 { format!(",crop=iw/{0}:ih/{0},scale={1}:{2}", 1.0 + zoom, even(f64::from(width)), even(f64::from(height))) } else { String::new() };
-    edit_picture(input, output, &format!("deshake=rx={search}:ry={search}:edge=mirror{crop},setsar=1"))
+    // It smooths the camera's path over the frames before: after 120 of them a part follows the same path.
+    let source = require_picture(input)?;
+    edit_in_parts(input, output, &format!("deshake=rx={search}:ry={search}:edge=mirror{crop},setsar=1"), &source.rate, 120.0 / source.fps.max(1.0))
 }
 
 /// Where and when a layer shows in `overlay` (x, y: its centre as fractions of the frame; width: fraction of the frame width).
@@ -2486,8 +2557,8 @@ pub fn interpolate(input: &str, output: &str, fps: f64, method: &str) -> Result<
         // follow, and the result is cut to the clip's own length.
         let length = if source.picture_duration > 0.0 { source.picture_duration } else { source.duration };
         let frames = js_round(length * fps).max(1.0);
-        let filter = format!("tpad=stop_mode=clone:stop=4,minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,trim=end_frame={frames}");
-        edit_picture(input, output, &filter)?;
+        let filter = format!("tpad=stop_mode=clone:stop=4,minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,trim=end={}", (frames - 0.5) / fps);
+        edit_in_parts(input, output, &filter, &fps.to_string(), 6.0 / source.fps.max(1.0))?;
         return answer(json!({ "method": "motion", "fps": fps }));
     }
     let program = asset_program("interpolator", "rife-ncnn-vulkan", "AI interpolation")?;
