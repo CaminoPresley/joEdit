@@ -1069,17 +1069,90 @@ pub fn write_json_file(path: impl AsRef<Path>, data: &impl Serialize) -> Result<
 // Give a file written under a temporary name its real one. Windows refuses while another program (a virus scanner, say)
 // reads either of them: try again for a second.
 fn put_in_place(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    rename_when_free(temporary, path).inspect_err(|_| {
+        let _ = fs::remove_file(temporary);
+    })
+}
+
+fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
-        let Err(error) = fs::rename(temporary, path) else { return Ok(()) };
+        let Err(error) = fs::rename(from, to) else { return Ok(()) };
         let in_use = error.kind() == std::io::ErrorKind::PermissionDenied || cfg!(windows) && error.raw_os_error() == Some(32);
         if !in_use || tries == 50 {
-            let _ = fs::remove_file(temporary);
             return Err(error);
         }
         tries += 1;
         sleep_ms(20);
     }
+}
+
+/// Write a command's output with `write`, then give it and `others` (new file, its real name) their names together: all
+/// of them or none, with the old files as they were when one can't be replaced (locked, or open in another program on
+/// Windows).
+pub fn replace_together(output: &str, write: impl FnOnce(&str) -> Result<()>, others: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let named = final_output(output);
+    let real = link_target(&named);
+    // run_cli already gave the command a temporary name for its output; called from Rust it gets one here.
+    let new = if named == output { temporary_sibling(&real) } else { output.to_string() };
+    let clean_up = |error: anyhow::Error| {
+        let _ = fs::remove_file(&new);
+        error
+    };
+    write(&new).map_err(clean_up)?;
+    // Whoever stops the program now waits for this lock (see stop_now), so it never ends halfway.
+    let _whole = TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = vec![(PathBuf::from(&new), PathBuf::from(&real))];
+    all.extend_from_slice(others);
+    swap_in(&all).map_err(clean_up)?;
+    forget_probe(Path::new(&real));
+    Ok(())
+}
+
+// First every old file is moved aside, which shows that it can be replaced; then the new ones get their names.
+fn swap_in(files: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let mut aside: Vec<(PathBuf, &PathBuf)> = Vec::new();
+    let mut placed: Vec<&PathBuf> = Vec::new();
+    let mut swap = || -> Result<()> {
+        for (_, real) in files.iter().filter(|(_, real)| fs::symlink_metadata(real).is_ok()) {
+            if real.is_dir() {
+                bail!("Could not write {}: a folder has that name.", real.display());
+            }
+            let old = PathBuf::from(temporary_sibling(&path_string(real)));
+            rename_when_free(real, &old).with_context(|| format!("Could not replace {} (is it locked, or open in another program?)", real.display()))?;
+            aside.push((old, real));
+        }
+        for (new, real) in files {
+            rename_when_free(new, real).with_context(|| format!("Could not write {}", real.display()))?;
+            placed.push(real);
+        }
+        Ok(())
+    };
+    let Err(mut error) = swap() else {
+        for (old, _) in &aside {
+            let _ = fs::remove_file(old);
+        }
+        return Ok(());
+    };
+    for real in placed {
+        let _ = fs::remove_file(real);
+    }
+    for (old, real) in &aside {
+        if rename_when_free(old, real).is_err() {
+            error = error.context(format!("The old {} could not get its name back: it is {}", real.display(), old.display()));
+        }
+    }
+    Err(error)
+}
+
+/// Whether two paths, there or not, name the same file (upper and lower case count as the same: most disks see them so).
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    let place = |path: &Path| {
+        let folder = std::path::absolute(path).ok()?.parent().map(Path::to_path_buf)?;
+        let folder = dunce::canonicalize(&folder).unwrap_or(folder);
+        Some(path_string(folder.join(path.file_name()?)).to_lowercase())
+    };
+    place(a).is_some_and(|a| Some(a) == place(b)) || same_file(&path_string(a), &path_string(b))
 }
 
 fn read_json_quietly(path: impl AsRef<Path>) -> Option<Value> {
@@ -1094,7 +1167,12 @@ pub fn concat_line(path: &str) -> String {
 
 /// Create a temporary folder, give it to `work`, and always delete it afterwards.
 pub fn with_temp_dir<T>(work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-    let folder = make_temp_dir("joedit-")?;
+    with_temp_dir_in(&std::env::temp_dir(), "joedit-", work)
+}
+
+/// The same in a folder of your choice, so files made there get their real place in it without being copied.
+pub fn with_temp_dir_in<T>(parent: &Path, prefix: &str, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let folder = make_temp_dir_in(parent, prefix)?;
     let result = work(&folder);
     remove_folder(&folder);
     result
@@ -1106,8 +1184,12 @@ static TEMP_FOLDERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// A new empty folder in the system's temporary folder (mkdtemp). The caller deletes it (with `remove_folder`);
 /// if the program is stopped first, it is deleted then.
 pub fn make_temp_dir(prefix: &str) -> Result<PathBuf> {
+    make_temp_dir_in(&std::env::temp_dir(), prefix)
+}
+
+fn make_temp_dir_in(parent: &Path, prefix: &str) -> Result<PathBuf> {
     for _ in 0..20 {
-        let folder = std::env::temp_dir().join(format!("{prefix}{}", random_id(6)));
+        let folder = parent.join(format!("{prefix}{}", random_id(6)));
         match fs::create_dir(&folder) {
             Ok(()) => {
                 TEMP_FOLDERS.lock().unwrap_or_else(|e| e.into_inner()).push(folder.clone());

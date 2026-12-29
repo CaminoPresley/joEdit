@@ -44,3 +44,8 @@ skia-safe = { version = "0.158.0", features = ["textlayout"] }
 flate2 = "1.1.11"
 tar = { version = "0.4.46", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
+
+# joEdit and its crates are optimized in the tests too: drawing, sound and music are loops over millions of samples,
+# 20 to 40 times slower without it (the music tests took over 20 minutes). Overflow checks and debug assertions stay on.
+[profile.dev.package."*"]
+opt-level = 3

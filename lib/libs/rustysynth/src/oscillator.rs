@@ -26,6 +26,7 @@ pub(crate) struct Oscillator {
     sample_rate_ratio: f32,
 
     looping: bool,
+    looped: bool, // joEdit: the loop has gone round at least once
 
     position_fp: i64,
 }
@@ -33,7 +34,6 @@ pub(crate) struct Oscillator {
 impl Oscillator {
     const FRAC_BITS: i32 = 24;
     const FRAC_UNIT: i64 = 1_i64 << Oscillator::FRAC_BITS;
-    const FP_TO_SAMPLE: f32 = 1_f32 / (32768 * Oscillator::FRAC_UNIT) as f32;
 
     pub(crate) fn new(settings: &SynthesizerSettings) -> Self {
         Self {
@@ -49,6 +49,7 @@ impl Oscillator {
             pitch_change_scale: 0_f32,
             sample_rate_ratio: 0_f32,
             looping: false,
+            looped: false,
             position_fp: 0,
         }
     }
@@ -81,6 +82,7 @@ impl Oscillator {
         // Looping is disabled when the loop range is invalid (start >= end),
         // so the region plays once instead of reading past the loop (#55).
         self.looping = self.loop_mode != LoopMode::NoLoop && self.start_loop < self.end_loop;
+        self.looped = false;
         self.position_fp = (start as i64) << Oscillator::FRAC_BITS;
     }
 
@@ -106,10 +108,15 @@ impl Oscillator {
         }
     }
 
+    // joEdit: samples are read with a windowed sinc (16 points) instead of a straight line between two of them, which
+    // dulled the highs and added tones that are not in the sound. A sample played faster than it was recorded is
+    // also kept under the highest frequency that fits, so high notes do not fold back as whistles.
     fn fill_block_no_loop(&mut self, data: &[i16], block: &mut [f32], pitch_ratio_fp: i64) -> bool {
+        let table = sinc::table(pitch_ratio_fp);
+        let (start, end) = (self.start as i64, self.end as i64);
         for t in 0..block.len() {
-            let index = (self.position_fp >> Oscillator::FRAC_BITS) as usize;
-            if index >= self.end as usize {
+            let index = self.position_fp >> Oscillator::FRAC_BITS;
+            if index >= end {
                 if t > 0 {
                     let len = block.len();
                     block[t..len].fill(0_f32);
@@ -119,11 +126,19 @@ impl Oscillator {
                 }
             }
 
-            let x1 = data[index] as i64;
-            let x2 = data[index + 1] as i64;
-            let a_fp = self.position_fp & (Oscillator::FRAC_UNIT - 1);
-            block[t] = Oscillator::FP_TO_SAMPLE
-                * ((x1 << Oscillator::FRAC_BITS) + a_fp * (x2 - x1)) as f32;
+            let first = index - sinc::BEFORE;
+            let last = first + sinc::POINTS as i64;
+            let row = table.row(self.position_fp);
+            block[t] = if first >= start && last <= end {
+                sinc::read(row, data[first as usize..last as usize].try_into().unwrap())
+            } else {
+                // Silence around the sample.
+                let around = std::array::from_fn(|k| {
+                    let at = first + k as i64;
+                    if (start..end).contains(&at) { data[at as usize] } else { 0 }
+                });
+                sinc::read(row, &around)
+            };
 
             self.position_fp += pitch_ratio_fp;
         }
@@ -137,30 +152,103 @@ impl Oscillator {
         block: &mut [f32],
         pitch_ratio_fp: i64,
     ) -> bool {
+        let table = sinc::table(pitch_ratio_fp);
         let end_loop_fp = (self.end_loop as i64) << Oscillator::FRAC_BITS;
-        let loop_length = (self.end_loop - self.start_loop) as i64;
+        let (start, start_loop, end_loop) = (self.start as i64, self.start_loop as i64, self.end_loop as i64);
+        let loop_length = end_loop - start_loop;
         let loop_length_fp = loop_length << Oscillator::FRAC_BITS;
 
         for sample in block.iter_mut() {
-            if self.position_fp >= end_loop_fp {
+            while self.position_fp >= end_loop_fp {
                 self.position_fp -= loop_length_fp;
+                self.looped = true;
             }
 
-            let index1 = (self.position_fp >> Oscillator::FRAC_BITS) as usize;
-            let mut index2 = index1 + 1;
-            if index2 >= self.end_loop as usize {
-                index2 -= loop_length as usize;
-            }
-
-            let x1 = data[index1] as i64;
-            let x2 = data[index2] as i64;
-            let a_fp = self.position_fp & (Oscillator::FRAC_UNIT - 1);
-            *sample = Oscillator::FP_TO_SAMPLE
-                * ((x1 << Oscillator::FRAC_BITS) + a_fp * (x2 - x1)) as f32;
+            let first = (self.position_fp >> Oscillator::FRAC_BITS) - sinc::BEFORE;
+            let last = first + sinc::POINTS as i64;
+            let row = table.row(self.position_fp);
+            // Before the loop has gone round, the sound before it is what was played into it.
+            let from = if self.looped { start_loop } else { start };
+            *sample = if first >= from && last <= end_loop {
+                sinc::read(row, data[first as usize..last as usize].try_into().unwrap())
+            } else {
+                // Across the loop's ends: what plays next is the loop's start, what played before is its end.
+                let around = std::array::from_fn(|k| {
+                    let at = first + k as i64;
+                    if at >= end_loop || (self.looped && at < start_loop) {
+                        data[(start_loop + (at - start_loop).rem_euclid(loop_length)) as usize]
+                    } else if at >= start {
+                        data[at as usize]
+                    } else {
+                        0
+                    }
+                });
+                sinc::read(row, &around)
+            };
 
             self.position_fp += pitch_ratio_fp;
         }
 
         true
+    }
+}
+
+// joEdit: windowed sinc tables: one per step of playing speed, each with a row of weights for every fraction between
+// two samples.
+mod sinc {
+    use super::Oscillator;
+    use std::sync::OnceLock;
+
+    pub(super) const POINTS: usize = 16;
+    pub(super) const BEFORE: i64 = 7; // points before the position's own sample
+    const ROW_BITS: i32 = 11;
+    const ROWS: usize = 1 << ROW_BITS;
+    // Speeds 1x and slower share the first table; then one for every third of an octave, up to 4x.
+    const TABLES: usize = 7;
+    static ALL: [OnceLock<Table>; TABLES] = [const { OnceLock::new() }; TABLES];
+
+    pub(super) struct Table(Vec<[f32; POINTS]>);
+
+    impl Table {
+        fn new(cutoff: f64) -> Table {
+            let pi = std::f64::consts::PI;
+            // A Kaiser window (beta 7): what should not be heard is 70 dB down.
+            let bessel = |x: f64| (1..30).fold((1.0, 1.0), |(sum, term), k| { let t = term * (x / 2.0 / k as f64).powi(2); (sum + t, t) }).0;
+            let half = POINTS as f64 / 2.0;
+            let rows = (0..ROWS).map(|r| {
+                let fraction = r as f64 / ROWS as f64;
+                let weights: [f64; POINTS] = std::array::from_fn(|k| {
+                    let x = k as f64 - BEFORE as f64 - fraction;
+                    let sinc = if x == 0.0 { 1.0 } else { (pi * cutoff * x).sin() / (pi * cutoff * x) };
+                    sinc * bessel(7.0 * (1.0 - (x / half).powi(2)).max(0.0).sqrt())
+                });
+                let sum: f64 = weights.iter().sum(); // every row passes a steady level unchanged
+                weights.map(|w| (w / sum / 32768.0) as f32)
+            });
+            Table(rows.collect())
+        }
+
+        #[inline(always)]
+        pub(super) fn row(&self, position_fp: i64) -> &[f32; POINTS] {
+            &self.0[(position_fp >> (Oscillator::FRAC_BITS - ROW_BITS)) as usize & (ROWS - 1)]
+        }
+    }
+
+    pub(super) fn table(speed_fp: i64) -> &'static Table {
+        let speed = speed_fp as f64 / Oscillator::FRAC_UNIT as f64;
+        let step = (speed.log2() * 3.0 - 0.1).ceil().clamp(0.0, (TABLES - 1) as f64);
+        ALL[step as usize].get_or_init(|| Table::new(2f64.powf(-step / 3.0)))
+    }
+
+    #[inline(always)]
+    pub(super) fn read(row: &[f32; POINTS], samples: &[i16; POINTS]) -> f32 {
+        // Four sums side by side, so the compiler can use the processor's vector instructions.
+        let mut sums = [0_f32; 4];
+        for k in 0..POINTS / 4 {
+            for lane in 0..4 {
+                sums[lane] += row[k * 4 + lane] * samples[k * 4 + lane] as f32;
+            }
+        }
+        (sums[0] + sums[1]) + (sums[2] + sums[3])
     }
 }

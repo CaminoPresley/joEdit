@@ -68,12 +68,11 @@ impl RegionEx {
         envelope: &mut ModulationEnvelope,
         region: &RegionPair,
         key: i32,
-        velocity: i32,
+        _velocity: i32,
     ) {
-        // According to the implementation of TinySoundFont, the attack time should be adjusted by the velocity.
-
+        // joEdit: how the velocity changes the attack time is the SoundFont's to say (its modulators).
         let delay = region.get_delay_modulation_envelope();
-        let attack = region.get_attack_modulation_envelope() * ((145 - velocity) as f32 / 144_f32);
+        let attack = region.get_attack_modulation_envelope();
         let hold = region.get_hold_modulation_envelope()
             * SoundFontMath::key_number_to_multiplying_factor(
                 region.get_key_number_to_modulation_envelope_hold(),
