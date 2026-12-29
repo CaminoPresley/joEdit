@@ -1840,7 +1840,7 @@ fn cuts_keep_the_end_of_a_recording_without_a_length() {
 
 #[test]
 fn fillers_are_those_of_the_language_and_words_said_twice_on_purpose_stay() {
-    let cases: [(&str, &[&str], &[&str]); 7] = [
+    let cases: [(&str, &[&str], &[&str]); 13] = [
         ("de", &["Er", "kommt", "um", "acht,", "ähm,", "um", "zu", "essen."], &["ähm,"]),
         ("pt", &["Um", "carro", "e", "um", "um", "dia."], &["um"]),
         ("en", &["I", "know", "that", "that", "man", "had", "had", "um,", "a", "a", "dog."], &["um,", "a"]),
@@ -1848,12 +1848,59 @@ fn fillers_are_those_of_the_language_and_words_said_twice_on_purpose_stay() {
         ("hu", &["Er", "um", "uhm,", "jó", "jó", "hmm,", "igen."], &["uhm,", "hmm,"]),
         ("", &["Er", "ging", "um", "acht", "nach", "Hause."], &[]),
         ("", &["So", "um,", "that", "is", "the", "plan."], &["um,"]),
+        ("", &["Er", "is", "hier", "een", "bakker."], &[]),
+        ("", &["Well", "um", "maybe", "tomorrow."], &["um"]),
+        ("", &["Warum", "ist", "er", "um", "Mitternacht", "noch", "wach?"], &[]),
+        ("", &["Um", "carro", "e", "uhm,", "uma", "casa."], &["uhm,"]),
+        ("", &["Það", "er", "gott", "um", "kvöldið."], &[]),
+        ("", &["Um", "maybe."], &[]),
     ];
     for (language, words, gone) in cases {
         let (sound, transcript) = tones("said", words, language);
         let result = ok_json(&["video", "remove-fillers", &sound, &file("said-cut.wav"), "--transcript", &transcript]);
         let removed: Vec<&str> = result["removed"].as_array().unwrap().iter().map(|word| word["word"].as_str().unwrap()).collect();
         assert_eq!(removed, gone, "{language}: {words:?}");
+    }
+    // Too few words to tell: the answer says so, and --language decides.
+    let (sound, transcript) = tones("said", &["Um", "maybe."], "");
+    let result = ok_json(&["video", "remove-fillers", &sound, &file("said-cut.wav"), "--transcript", &transcript]);
+    assert!(result["note"].as_str().unwrap().contains("--language"), "{result}");
+    let result = ok_json(&["video", "remove-fillers", &sound, &file("said-cut.wav"), "--transcript", &transcript, "--language", "english"]);
+    assert_eq!((&result["count"], &result["note"]), (&json!(1), &json!(null)), "{result}");
+}
+
+#[test]
+fn a_live_recording_fits_its_own_transcript() {
+    // Its times start at 15 s, and the track that is heard (the second, the default) is longer than the picture and the first.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=25:d=5", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=5", "-f", "lavfi", "-i", "aevalsrc='0.4*sin(2*PI*300*t)*not(between(t,2,3.5)+between(t,4,4.4))':s=16000:d=8",
+        "-map", "0", "-map", "1", "-map", "2", "-disposition:a:0", "0", "-disposition:a:1", "default", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-output_ts_offset", "15", "-live", "1", &file("late-live.mkv"),
+    ]);
+    near(joedit::areas::listen::length_of(&file("late-live.mkv")).unwrap(), 8.0, 0.1);
+    near(video::info(&file("late-live.mkv")).unwrap().duration, 8.0, 0.1);
+    let words = r#"{"language":"en","duration":8,"words":[{"word":"Hello","start":0.1,"end":2},{"word":"um","start":3.5,"end":4},{"word":"back.","start":4.4,"end":8}]}"#;
+    fs::write(file("late-live.json"), words).unwrap();
+    for (command, length) in [("remove-fillers", 7.1), ("remove-silence", 6.7)] {
+        ok(&["video", command, &file("late-live.mkv"), &file("late-live.mp4"), "--transcript", &file("late-live.json"), "--transcript-out", &file("late-live-cut.json")]);
+        near(probe(&file("late-live.mp4")).unwrap().duration(), length, 0.15);
+        let kept: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("late-live-cut.json")).unwrap()).unwrap();
+        near(kept["words"].as_array().unwrap().last().unwrap()["end"].as_f64().unwrap(), length, 0.15);
+    }
+}
+
+#[test]
+fn moving_a_cut_to_a_frame_never_takes_from_a_word_that_stays() {
+    // At 24 frames a second neither end of the "um" is on a frame, and the nearest frame is inside the word next to it.
+    let (from, to) = (1.02, 1.69);
+    let sound = "aevalsrc='0.4*sin(2*PI*300*t)*not(between(t,1.91,3))':s=16000:d=4";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=24:d=4", "-f", "lavfi", "-i", sound, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", &file("grid.mkv")]);
+    let words = json!({ "language": "en", "words": [{ "word": "Well", "start": 0, "end": from }, { "word": "um", "start": from, "end": to }, { "word": "go", "start": to, "end": 1.91 }, { "word": "home", "start": 3, "end": 4 }] });
+    fs::write(file("grid.json"), words.to_string()).unwrap();
+    let result = ok_json(&["video", "remove-fillers", &file("grid.mkv"), &file("grid.mp4"), "--transcript", &file("grid.json"), "--transcript-out", &file("grid-cut.json")]);
+    assert_eq!(result["count"], 1, "{result}");
+    let kept: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("grid-cut.json")).unwrap()).unwrap();
+    for (n, length) in [(0, from), (1, 0.22), (2, 1.0)] {
+        near(kept["words"][n]["end"].as_f64().unwrap() - kept["words"][n]["start"].as_f64().unwrap(), length, 0.0015);
     }
 }
 

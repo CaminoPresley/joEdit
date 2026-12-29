@@ -1411,19 +1411,16 @@ pub fn transcribe(input: &str, output: &str, model: &str, language: &str) -> Res
     Ok(Transcribed { language: transcript.language, words: transcript.words.len(), text: preview, note })
 }
 
-/// How long a file is, in seconds: what it says, or (a live recording or a piped file does not say) when its last packet
-/// ends. 0 when its packets have no times either, as in raw video.
+/// How long a file is, in seconds: what it says, or (a live recording or a piped file does not say) when its picture or
+/// the track that is heard ends, whichever is later, counted from the file's own start.
 pub fn length_of(input: &str) -> Result<f64> {
-    let said = probe(input)?.duration();
-    if said > 0.0 {
-        return Ok(said);
+    let data = probe(input)?;
+    if data.duration() > 0.0 || has_extension(input, crate::areas::video::PICTURE_TYPES) {
+        return Ok(data.duration());
     }
-    let packets = run("ffprobe", &["-v", "error", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", input])?;
-    let end = |line: &str| {
-        let mut numbers = line.split(',').map(|number| number.trim().parse::<f64>());
-        Some(numbers.next()?.ok()? + numbers.next().and_then(|length| length.ok()).unwrap_or(0.0))
-    };
-    Ok(packets.lines().filter_map(end).fold(0.0, f64::max))
+    let held = held(input, &data)?;
+    let sound = heard_track(input)?.and_then(|track| held.ends.get(&track.index).copied()).map_or(0.0, |end| end - held.start);
+    Ok(held.picture.max(sound))
 }
 
 // When the sound of a file ends, in seconds, by listening to it.
@@ -1868,7 +1865,8 @@ const LANGUAGE_ALIASES: &[(&str, &str)] = &[
 ];
 
 // A language name or code ("french", "fr", "<|fr|>") as Whisper's code ("fr").
-fn whisper_language_code(language: &str) -> Result<String> {
+/// The code of a language ("nl") from its code or its English name.
+pub fn whisper_language_code(language: &str) -> Result<String> {
     let mut language = language.to_lowercase();
     let by_name = WHISPER_LANGUAGES.iter().map(|(code, name)| (*name, *code)).chain(LANGUAGE_ALIASES.iter().copied()).find(|(name, _)| *name == language);
     if let Some((_, code)) = by_name {
