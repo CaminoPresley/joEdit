@@ -855,6 +855,25 @@ fn every_frame_keeps_its_time_where_parts_join() {
 }
 
 #[test]
+fn every_quality_is_a_step_of_its_own() {
+    // NVIDIA's encoder has whole steps up to 51 and is asked for one more than the CRF: 50 and 51 were the same to it, and
+    // 17 and 17.4.
+    let dir = folder("movie-quality-steps", &["in.mp4"]);
+    let movie = write(&dir, "steps.json", &json!({ "size": "320x180", "fps": 24, "scenes": [{ "video": "in.mp4", "duration": 1 }] }));
+    for codec in ["h264", "hevc"] {
+        let picture = |quality: &str| {
+            let output = at(&dir, &format!("{codec}-{quality}.mp4"));
+            ok(&["movie", "render", &movie, &output, "--codec", codec, "--quality", quality]);
+            let hash = std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-v", "error", "-i", &output, "-map", "0:v", "-c", "copy", "-f", "md5", "-"]).output().unwrap();
+            String::from_utf8_lossy(&hash.stdout).into_owned()
+        };
+        for (one, other) in [("50", "51"), ("17", "17.4")] {
+            assert_ne!(picture(one), picture(other), "{codec}: --quality {one} and {other} are the same");
+        }
+    }
+}
+
+#[test]
 fn footage_that_changes_size_keeps_every_frame() {
     // A second of red in full HD, one of green in a small size and one of blue in full HD, in one stream. An NVIDIA card's
     // decoder gave 50 red frames and no green one, without an error; ffmpeg's filters, started again, repeat some.

@@ -1307,14 +1307,16 @@ impl Codec {
         })
     }
 
-    // Does NVIDIA's encoder make it? Not a draft (x264 "ultrafast" starts sooner), nor --quality 0 (lossless).
+    // Does NVIDIA's encoder make it? Not a draft (x264 "ultrafast" starts sooner), nor a --quality it has no step for: 0
+    // (lossless), 51, and numbers that are not whole.
     fn on_nvenc(self, options: &RenderOptions, width: u32, height: u32) -> bool {
         let name = match self {
             Codec::H264 => "h264",
             Codec::Hevc | Codec::Hevc10 => "hevc",
             Codec::ProRes => return false,
         };
-        !options.draft && options.quality != Some(0.0) && nvenc_takes(name, width, height) && has_nvenc(name)
+        let step = options.quality.is_none_or(|quality| quality.fract() == 0.0 && (1.0..=50.0).contains(&quality));
+        !options.draft && step && nvenc_takes(name, width, height) && has_nvenc(name)
     }
 
     // The file a part and the finished picture are kept in.
