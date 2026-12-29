@@ -550,6 +550,28 @@ fn find_locates_the_moment_that_matches_a_description() {
 }
 
 #[test]
+fn a_blurred_shop_window_is_no_face() {
+    if !has_model("faces") {
+        return skip("faces model not installed");
+    }
+    // Blurred colors in a big picture. Up close the faces model takes them for a face; in the whole picture it sees none.
+    let boxed = |x: u32, y: u32, wide: f64, from: f64, to: f64| (f64::from(x) - 1200.0).abs() < wide && (from..to).contains(&(f64::from(y) - 500.0));
+    paint(&file("window-sharp.png"), 1920, 1080, |x, y| {
+        let (across, down) = ((f64::from(x) - 1200.0) / 31.05, (f64::from(y) - 459.3) / 24.4);
+        match () {
+            () if boxed(x, y, 34.5, 23.25, 69.75) => [104, 204, 50, 255],
+            () if boxed(x, y, 17.25, -23.25, 23.25) => [171, 101, 36, 255],
+            () if across * across + down * down < 1.0 => [11, 126, 14, 255],
+            () if boxed(x, y, 105.0, -105.0, 105.0) => [211, 162, 145, 255],
+            () => [40, 40, 46, 255],
+        }
+    });
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("window-sharp.png"), "-vf", "format=gbrp,gblur=sigma=10", &file("window.png")]);
+    let found = ok_json(&["look", "faces", &file("window.png")]);
+    assert_eq!(found["count"], 0, "{found}");
+}
+
+#[test]
 fn objects_finds_and_boxes_things_in_a_photo() {
     if !has_model("objects") || !Path::new(ZEBRA).exists() {
         return skip("objects model or macOS sample photo missing");

@@ -1560,12 +1560,41 @@ pub fn object_labels() -> Result<Vec<String>> {
     Ok(labels.as_ref().clone())
 }
 
+// RGB pixels as the 640x640 picture D-FINE looks at: made smaller smoothly until the short side is 640 (a video's frames
+// come like that), then stretched, every new pixel from its four neighbours. Of the ways tried on 229 pictures judged by
+// eye this one found the most real things with the fewest that are not there.
+fn squared(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    const SIZE: usize = 640;
+    let picture = image::RgbImage::from_raw(width, height, rgb.to_vec()).context("Wrong pixel count for the objects model.")?;
+    let shrink = SIZE as f64 / f64::from(width.min(height));
+    let side = |v: u32| (f64::from(v) * shrink).round() as u32;
+    let small = if shrink < 1.0 { image::imageops::resize(&picture, side(width), side(height), FilterType::CatmullRom) } else { picture };
+    let (w, h) = (small.width() as usize, small.height() as usize);
+    let mut out = Vec::with_capacity(SIZE * SIZE * 3);
+    for row in 0..SIZE {
+        let y = row as f64 * h as f64 / SIZE as f64;
+        let (top, down) = (y as usize, y.fract());
+        for column in 0..SIZE {
+            let x = column as f64 * w as f64 / SIZE as f64;
+            let (left, across) = (x as usize, x.fract());
+            for c in 0..3 {
+                let at = |y: usize, x: usize| f64::from(small.as_raw()[(y.min(h - 1) * w + x.min(w - 1)) * 3 + c]);
+                let mixed = |y: usize| at(y, left) * (1.0 - across) + at(y, left + 1) * across;
+                out.push((mixed(top) * (1.0 - down) + mixed(top + 1) * down).round() as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+const THING: f64 = 0.505; // how sure the objects model must be
+
 // Things in a picture (RGB pixels), at least `min` sure, with D-FINE. what: only these kinds.
 fn detect_objects(rgb: &[u8], width: u32, height: u32, min: f64, what: Option<&[String]>) -> Result<Vec<Thing>> {
     let labels = object_labels()?;
     let model = onnx_model("objects", "onnx/model.onnx")?;
     // D-FINE looks at a 640x640 picture, values 0..1.
-    let data = planes(&resized(rgb, width, height, 640, 640)?, [0.0; 3], [1.0; 3]);
+    let data = planes(&squared(rgb, width, height)?, [0.0; 3], [1.0; 3]);
     let mut session = lock(&model);
     let outputs = session.run(ort::inputs!["pixel_values" => Tensor::from_array(([1usize, 3, 640, 640], data))?])?;
     let (shape, logits) = output_numbers(&outputs, "logits")?;
@@ -1615,14 +1644,20 @@ fn overlap(a: &Thing, b: &Thing) -> f64 {
 
 // Faces in a picture (RGB pixels), with YuNet (OpenCV's face finder). min: how sure, 0..1.
 // The model looks at 640x640 pixels: the whole picture made small first, then closer and closer, piece by piece, so small
-// faces in a big picture are found too.
+// faces in a big picture are found too. Up close a blurred shop window can look like a face, so a face that is large enough
+// to show in the smaller picture before must be seen there as well: how sure the model is of both sights counts.
 fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64) -> Result<Vec<Thing>> {
     const SIZE: u32 = 640;
     const SHARED: u32 = 160; // how much of a piece its neighbour shows too: a face on the seam is whole in one of them
     let picture = image::ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(width, height, rgb).context("Wrong pixel count for the faces model.")?;
     let mut scale = f64::from(SIZE) / f64::from(width.max(height));
+    let smallest = 8.0; // the model's finest grid: smaller than this it sees no face
+    let both = min + 0.05; // how sure two sights of one face must be on average
+    let faint = (2.0 * both - 1.0).max(0.1).min(min); // fainter than this, no other sight makes up for it
     let mut faces = Vec::new();
+    let mut before: Option<(f64, Vec<Thing>)> = None; // the smaller picture's scale, and all it shows
     loop {
+        let mut seen = Vec::new();
         let side = |v: u32| (f64::from(v) * scale).round().max(1.0) as u32;
         let (w, h) = (side(width), side(height));
         let small = image::imageops::resize(&picture, w, h, if scale > 0.5 { FilterType::Lanczos3 } else { FilterType::Triangle });
@@ -1633,7 +1668,7 @@ fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64) -> Result<Vec<Thi
         };
         for top in starts(h) {
             for left in starts(w) {
-                for face in faces_in(&small, left, top, min)? {
+                for face in faces_in(&small, left, top, faint)? {
                     // A face that a seam cuts through is found whole in the next piece (or in the smaller picture).
                     let edge = 4.0;
                     let cut = (left > 0 && face.x < edge)
@@ -1641,14 +1676,23 @@ fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64) -> Result<Vec<Thi
                         || (left + SIZE < w && face.x + face.width > f64::from(SIZE) - edge)
                         || (top + SIZE < h && face.y + face.height > f64::from(SIZE) - edge);
                     if !cut {
-                        faces.push(scale_thing(&Thing { x: face.x + f64::from(left), y: face.y + f64::from(top), ..face }, 1.0 / scale));
+                        seen.push(scale_thing(&Thing { x: face.x + f64::from(left), y: face.y + f64::from(top), ..face }, 1.0 / scale));
                     }
                 }
             }
         }
+        let sure = |face: &&Thing| match &before {
+            Some((scale, others)) if face.width.max(face.height) * scale >= smallest => {
+                let other = others.iter().filter(|other| overlap(other, face) >= 0.3).map(|other| other.score).fold(0.0, f64::max);
+                (face.score + other) / 2.0 >= both
+            }
+            _ => true,
+        };
+        faces.extend(seen.iter().filter(|face| face.score >= min).filter(sure).cloned());
         if scale > 0.6 {
             break;
         }
+        before = Some((scale, seen));
         scale = (scale * 2.0).min(1.0);
     }
     // Many cells see the same face, and each size again: keep the surest box and drop the ones on it.
@@ -1713,7 +1757,7 @@ fn detect(rgb: &[u8], width: u32, height: u32, what: &[String], min: Option<f64>
     if what.iter().any(|w| w == "face") {
         return detect_faces(rgb, width, height, min.unwrap_or(0.6));
     }
-    detect_objects(rgb, width, height, min.unwrap_or(0.5), (!what.is_empty()).then_some(what))
+    detect_objects(rgb, width, height, min.unwrap_or(THING), (!what.is_empty()).then_some(what))
 }
 
 // The model's old-style COCO names ("diningtable", "tvmonitor") as people write them ("dining table", "tv").
@@ -2603,7 +2647,7 @@ pub fn same_picture(a: &[u8], b: &[u8], width: u32, height: u32) -> bool {
 pub const INDEX_PARTS: &[&str] = &["cuts", "colors", "things", "faces", "text", "speech", "sounds"];
 
 // How the index looks at files. Make it one higher whenever its answers for an unchanged file change.
-const ANALYSIS: &str = "look 2";
+const ANALYSIS: &str = "look 3";
 
 // The AI model a part needs (None: it needs none).
 fn part_model(part: &str) -> Option<&'static str> {
@@ -4309,7 +4353,7 @@ pub fn commands() -> Commands {
     Commands::from([
         (
             "objects",
-            Command::new("objects <picture|video> [--what person,car] [--min 0.5] [--every 1] [--draw boxes.png]  (needs: install objects)", |a| {
+            Command::new("objects <picture|video> [--what person,car] [--min 0.505] [--every 1] [--draw boxes.png]  (needs: install objects)", |a| {
                 let options = ObjectsOptions {
                     what: a.flag("what").map(|w| w.split(',').map(|w| w.trim().to_string()).collect()),
                     min: a.number("min")?,
@@ -4378,7 +4422,7 @@ pub fn commands() -> Commands {
         ),
         (
             "track",
-            Command::new("track <video> <track.json> [--what person|face|car|dog|...] [--every 0.2] [--min 0.5] [--draw track.png]  (needs: install objects or faces)", |a| {
+            Command::new("track <video> <track.json> [--what person|face|car|dog|...] [--every 0.2] [--min 0.505] [--draw track.png]  (needs: install objects or faces)", |a| {
                 let (input, output) = in_out(a)?;
                 let options = TrackOptions { every: Some(seconds_between(optional_number_flag(a, "every", 0.2)?)?), min: a.number("min")?, draw: a.flag_string("draw") };
                 track(&input, &output, a.flag("what").unwrap_or("person"), &options)
