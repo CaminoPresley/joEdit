@@ -178,9 +178,11 @@ class Engine:
             torch.cuda.empty_cache()
 
     def rest(self):
-        """Leave the card between the parts of the work. The video model stays only where there is room for everything."""
+        """Leave the card between the parts of the work. Only what there is room for beside everything else stays."""
         self.turns.clear()
-        self._drop(*(["network"] if self.memory != "full" and self.ram < 48 else []))
+        if self.memory != "full" and self.ram < 48:
+            self._drop("network")
+        self._drop(*(["vae"] if self.memory in ("small", "offload") else []))
 
     def words(self, prompt):
         """The prompt as the numbers the video model reads (umT5): (512, 4096), zeros after the words."""

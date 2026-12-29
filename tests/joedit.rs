@@ -1094,7 +1094,7 @@ class Decoder:
     def decode(self, latents): yield state()
 wan_torch.TinyDecoder = Decoder
 def begin(memory, ram):
-    engine.memory, engine.ram, engine.loaded = memory, ram, {"network": ("wan-5b", "14 GB")}
+    engine.memory, engine.ram, engine.loaded = memory, ram, {"network": ("wan-5b", "14 GB"), "vae": ("wan-5b", "1 GB")}
     engine.turns.parts, engine.turns.there = {"wan-5b": []}, ["wan-5b"]
 # Before it is turned into pictures, the video model goes, except where there is room for everything.
 for plan in (("gpu", 32), ("gpu", 64), ("full", 32)):
@@ -1122,9 +1122,9 @@ for run.TINY_FILE in (__file__, "nowhere"):
 "#;
     let Some(said) = pack_helpers("videogen", script) else { return };
     let expected = [
-        "gpu 32 while decoding: nothing",
-        "gpu 64 while decoding: network",
-        "full 32 while decoding: network",
+        "gpu 32 while decoding: vae",
+        "gpu 64 while decoding: network vae",
+        "full 32 while decoding: network vae",
         "after NoneType nothing",
         "after Cancelled nothing",
         "after RuntimeError nothing",
