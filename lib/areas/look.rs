@@ -2121,8 +2121,9 @@ fn read_lines(rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextLine>> {
             }
         }
         let (text, sure) = read;
-        if text.is_empty() || sure < 0.6 {
-            continue; // a pattern that only looks like letters
+        // Real lines come out at 0.93 and more; patterns that only look like letters at up to 0.87.
+        if text.is_empty() || sure < 0.88 {
+            continue;
         }
         // The model's box has air around the letters: a tenth of the line's height on each side.
         let air = 0.2 * place.width.min(place.height);
@@ -2298,7 +2299,7 @@ fn looks_like_text(text: &str) -> bool {
 }
 
 // What the AI models see in a video, every `every` seconds: each wanted part ("things", "faces", "text") in the shape of
-// the index, or why it failed. Guesses on weak evidence (seen in one check only) are left out. The video is read once:
+// the index, or why it failed. Things and faces seen in one check only are guesses, and left out. The video is read once:
 // the frames at `also` (rising times), `wide` or more, go to `each` with their number.
 fn look_at_video(
     input: &str,
@@ -2350,7 +2351,7 @@ fn look_at_video(
             return (part, Err(error));
         }
         if part == "text" {
-            let kept = shown_texts(&texts, every, details.duration).into_iter().filter(|t| looks_like_text(&t.text) && t.end - t.start > every * 1.5);
+            let kept = shown_texts(&texts, every, details.duration).into_iter().filter(|t| looks_like_text(&t.text));
             return (part, Ok(json!(kept.map(|t| json!({ "text": t.text, "start": t.start, "end": t.end })).collect::<Vec<_>>())));
         }
         let kinds = seen_moments(seen.get(part).map_or(&[], Vec::as_slice), every);
@@ -2364,8 +2365,8 @@ fn look_at_video(
 }
 
 // Everything joEdit can tell about one file, using the AI models that are installed.
-// Guesses the models make on weak evidence are left out: text seen in only one check of a video, things seen
-// in only one check, and speech in sound that is too quiet (or, with the sounds model, does not sound like speech).
+// Guesses the models make on weak evidence are left out: things seen in only one check of a video, and speech in sound
+// that is too quiet (or, with the sounds model, does not sound like speech).
 // kind: "picture", "video" or "sound".
 fn index_file(file: &str, kind: &str, every: f64, cache: &Path, parts: &[String]) -> Result<Map<String, Value>> {
     let want = |part: &str| parts.iter().any(|p| p == part) && part_model(part).is_none_or(is_model_installed);
