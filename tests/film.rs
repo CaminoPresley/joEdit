@@ -254,7 +254,8 @@ fn talking_studio() -> Engines {
         can_talk: || ready("talk"),
         talk: |photo, sound, output, consent| {
             fs::write(format!("{output}.consent"), consent)?;
-            run_ffmpeg(&["-loglevel", "error", "-y", "-loop", "1", "-framerate", "24", "-i", photo, "-i", sound, "-shortest", "-pix_fmt", "yuv420p", output]);
+            let length = joedit::areas::video::info(sound)?.duration.to_string(); // "-shortest" runs on now and then when the machine is busy
+            run_ffmpeg(&["-loglevel", "error", "-y", "-loop", "1", "-framerate", "24", "-i", photo, "-i", sound, "-t", &length, "-pix_fmt", "yuv420p", output]);
             Ok(Answer::new())
         },
         ..studio()

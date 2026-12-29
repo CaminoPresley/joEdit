@@ -75,7 +75,12 @@ impl BadFfmpeg {
 
     /// Run joEdit with it. what: BAD_FFMPEG (see fake_program.rs).
     pub fn cli(&self, what: &str, args: &[&str]) -> Run {
-        cli_with(args, &[("JOEDIT_HOME", &self.home.to_string_lossy()), ("GOOD_FFMPEG", FFMPEG.as_str()), ("BAD_FFMPEG", what)])
+        self.cli_with(what, args, &[])
+    }
+
+    /// The same with more environment variables.
+    pub fn cli_with(&self, what: &str, args: &[&str], env: &[(&str, &str)]) -> Run {
+        cli_with(args, &[&[("JOEDIT_HOME", &*self.home.to_string_lossy()), ("GOOD_FFMPEG", FFMPEG.as_str()), ("BAD_FFMPEG", what)], env].concat())
     }
 }
 
