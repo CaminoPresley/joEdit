@@ -1262,3 +1262,20 @@ fn cuts_keep_the_channels_of_the_track_that_is_heard() {
     let cut = probe(&file("mono-stereo-cut.mp4")).unwrap();
     assert_eq!(cut.streams.iter().find(|stream| stream.codec_type == "audio").unwrap().channels, Some(2));
 }
+
+#[test]
+fn a_filler_cut_leaves_the_rest_of_a_long_pause() {
+    // An "um", then ten seconds in which only somebody murmurs very quietly.
+    let sound = "aevalsrc='sin(2*PI*300*t)*if(between(t,1.2,11.2),0.001,0.3)':s=16000:d=13";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", sound, &file("long-pause.wav")]);
+    fs::write(file("long-pause.json"), r#"{"language":"en","words":[{"word":"So","start":0.2,"end":0.7},{"word":"um,","start":0.8,"end":1.2},{"word":"yes.","start":11.2,"end":12}]}"#).unwrap();
+    let result = ok_json(&["video", "remove-fillers", &file("long-pause.wav"), &file("long-pause-cut.wav"), "--transcript", &file("long-pause.json")]);
+    let gone = result["before"].as_f64().unwrap() - result["after"].as_f64().unwrap();
+    assert!((2.2..=2.7).contains(&gone), "{result}");
+    // Or somebody goes on talking right away, and the transcript misses it: that stays.
+    let sound = "aevalsrc='sin(2*PI*300*t)*if(between(t,7,7.2),0.05,0.3)':s=16000:d=13";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", sound, &file("talks-on.wav")]);
+    let result = ok_json(&["video", "remove-fillers", &file("talks-on.wav"), &file("talks-on-cut.wav"), "--transcript", &file("long-pause.json")]);
+    let gone = result["before"].as_f64().unwrap() - result["after"].as_f64().unwrap();
+    assert!((0.3..=1.0).contains(&gone), "{result}");
+}

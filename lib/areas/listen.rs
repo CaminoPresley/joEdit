@@ -986,9 +986,11 @@ pub fn speech_pauses(audio: &[f32]) -> Vec<[f64; 2]> {
                 return f32::NEG_INFINITY;
             }
             let (tenth, ninetieth) = (around.len() / 10, around.len() * 9 / 10);
-            // (One short word in a long silence is less than a tenth of it.)
             let loudest = around.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let loud = around.select_nth_unstable_by(ninetieth, f32::total_cmp).1.max(loudest - 15.0);
+            let mut loud = *around.select_nth_unstable_by(ninetieth, f32::total_cmp).1;
+            if loud < -54.0 {
+                loud = loud.max(loudest - 15.0); // one short word in a long silence: it is less than a tenth of it
+            }
             let quiet = around.select_nth_unstable_by(tenth, f32::total_cmp).1.max(loud - 40.0);
             quiet + 0.3 * (loud - quiet)
         })
@@ -1409,7 +1411,8 @@ pub fn transcribe(input: &str, output: &str, model: &str, language: &str) -> Res
     Ok(Transcribed { language: transcript.language, words: transcript.words.len(), text: preview, note })
 }
 
-/// How long a file is, in seconds: what it says, or (a live recording or a piped file does not say) when its last packet ends.
+/// How long a file is, in seconds: what it says, or (a live recording or a piped file does not say) when its last packet
+/// ends. 0 when its packets have no times either, as in raw video.
 pub fn length_of(input: &str) -> Result<f64> {
     let said = probe(input)?.duration();
     if said > 0.0 {
@@ -1417,10 +1420,10 @@ pub fn length_of(input: &str) -> Result<f64> {
     }
     let packets = run("ffprobe", &["-v", "error", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", input])?;
     let end = |line: &str| {
-        let mut numbers = line.split(',').map(|number| number.trim().parse::<f64>().unwrap_or(0.0));
-        numbers.next().unwrap_or(0.0) + numbers.next().unwrap_or(0.0)
+        let mut numbers = line.split(',').map(|number| number.trim().parse::<f64>());
+        Some(numbers.next()?.ok()? + numbers.next().and_then(|length| length.ok()).unwrap_or(0.0))
     };
-    Ok(packets.lines().map(end).fold(0.0, f64::max))
+    Ok(packets.lines().filter_map(end).fold(0.0, f64::max))
 }
 
 // When the sound of a file ends, in seconds, by listening to it.

@@ -1753,7 +1753,9 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
     let goes = |n: usize| -> Result<bool> { Ok((is_filler(n) || is_stumble(n)) && !listen::is_talked_over(&audio, [words[n].start, words[n].end])?) };
     // The cut starts at the quietest moment just before the word and runs to the end of the pause after it (word times
     // can be a little off; pauses are exact), or, when the speaker runs straight on, to the quietest moment before the
-    // next word. It never reaches into a word that stays: a filler left in is better than a word lost.
+    // next word. It never reaches into a word that stays: a filler left in is better than a word lost. Of a long pause the
+    // rest stays (remove-silence takes those): somebody may murmur in it what the transcript does not have.
+    const LONGEST_PAUSE: f64 = 2.0; // seconds
     let mut removed = Vec::new();
     let mut gaps: Vec<[f64; 2]> = Vec::new();
     for (n, word) in words.iter().enumerate() {
@@ -1766,8 +1768,11 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
         let from = quietest(&audio, before.max(word.start - 0.25), word.start + 0.03, word.start).clamp(before, word.start);
         let pause = pauses.iter().find(|[start, _]| *start >= word.start + 0.05 && *start <= next.min(word.end + 0.3));
         let to = match pause {
-            Some([start, end]) => start.max(end - 0.03),
-            None if next.is_finite() => quietest(&audio, word.end.min(next) - 0.03, next, next - 0.01),
+            Some([start, end]) => start.max((end - 0.03).min(start + LONGEST_PAUSE)),
+            None if next.is_finite() => {
+                let near = next.min(word.end + 0.5); // (what comes later is somebody the transcript does not have)
+                quietest(&audio, word.end.min(next) - 0.03, near, near - 0.01)
+            }
             None => word.end,
         };
         gaps.push([from, to.clamp(from, next)]);
