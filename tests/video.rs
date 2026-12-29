@@ -320,6 +320,15 @@ fn every_track_of_a_damaged_file_counts() {
         assert!(fs::read(&cut).unwrap() == before, "{name} changed the file");
         ok(&["video", "reverse", &whole, &file("track-back.mp4")]);
     }
+    // No edit replaces such a file, also not one that needs only the picture. Under another name it is made.
+    let cut = file("second-cut.mp4");
+    let before = fs::read(&cut).unwrap();
+    for edit in [["resize", "--width", "80"], ["flip", "--direction", "vertical"], ["mute", "", ""], ["trim", "--end", "0.5"]] {
+        let flags: Vec<&str> = edit[1..].iter().copied().filter(|flag| !flag.is_empty()).chain(if edit[0] == "trim" { vec!["--start", "0"] } else { vec![] }).collect();
+        let run = cli(&[&["video", edit[0], &cut, &cut][..], &flags].concat());
+        assert!(run.code == 1 && run.stderr.contains("not replaced") && fs::read(&cut).unwrap() == before, "{edit:?}: {} {}", run.stdout, run.stderr);
+        ok(&[&["video", edit[0], &cut, &file("second-edited.mp4")][..], &flags].concat());
+    }
     // Cut exactly between two packets nothing complains: that is said, and the edit is made.
     let (whole, cut) = (file("second-whole.mp4"), file("between-packets.mp4"));
     let packets = std::process::Command::new(joedit::core::shared::FFPROBE.as_str()).args(["-v", "error", "-select_streams", "a:1", "-show_entries", "packet=pos", "-of", "csv=p=0", &whole]).output().unwrap().stdout;

@@ -528,8 +528,23 @@ pub struct Held {
     pub complaint: String,
 }
 
-/// Read a file packet by packet, without decoding: about a second for an hour of video.
+/// What a file holds: read packet by packet, without decoding (about a second for an hour of video), unless its pictures do
+/// not say when they are shown.
 pub fn held(input: &str, data: &Probe) -> Result<Held> {
+    let mut held = packets_of(input, data)?;
+    if !held.timed {
+        // (ffprobe takes raw H.264 for 25 frames a second, whatever it is.) Where the last frame ends when it is decoded.
+        // (The times would start again where the picture changes its size: see steady_size.)
+        let (before, same_size) = data.video().and_then(steady_size).unwrap_or_default();
+        let filters = [same_size, "setpts=PTS-STARTPTS".to_string()].into_iter().filter(|filter| !filter.is_empty()).collect::<Vec<_>>().join(",");
+        let args = [counted_ffmpeg(), before, strings!["-i", input, "-map", "0:v:0", "-vf", filters, "-fps_mode", "passthrough", "-f", "null", "-"]].concat();
+        held.picture = run("ffmpeg", &args)?.lines().rev().find_map(|line| line.strip_prefix("out_time_us=")).map_or(0.0, js_number) / 1e6;
+    }
+    Ok(held)
+}
+
+// `held`, without decoding anything: `picture` is right only when `timed` is true.
+fn packets_of(input: &str, data: &Probe) -> Result<Held> {
     let entries = "packet=codec_type,stream_index,pts_time,dts_time,duration_time,flags:format=start_time";
     let output = output_safely(Process::new(FFPROBE.as_str()).args(["-v", "error", "-show_entries", entries, "-of", "csv", input]).stdin(Stdio::null()))?;
     let [video, audio] = [data.video(), data.audio()].map(|stream| stream.map(|s| s.index));
@@ -552,23 +567,24 @@ pub fn held(input: &str, data: &Probe) -> Result<Held> {
         let end = ends.entry(track.unwrap_or(0)).or_insert(0.0f64);
         *end = end.max(time + number(5).unwrap_or(0.0));
     }
-    let [mut picture, sound] = [video, audio].map(|track| track.and_then(|track| ends.get(&track)).map_or(0.0, |end| (end - start).max(0.0)));
-    if !timed {
-        // (ffprobe takes raw H.264 for 25 frames a second, whatever it is.) Where the last frame ends when it is decoded.
-        let mut args = counted_ffmpeg();
-        args.extend(strings!["-i", input, "-map", "0:v:0", "-vf", "setpts=PTS-STARTPTS", "-fps_mode", "passthrough", "-f", "null", "-"]);
-        picture = run("ffmpeg", &args)?.lines().rev().find_map(|line| line.strip_prefix("out_time_us=")).map_or(0.0, js_number) / 1e6;
-    }
+    let [picture, sound] = [video, audio].map(|track| track.and_then(|track| ends.get(&track)).map_or(0.0, |end| (end - start).max(0.0)));
     let begins = if begins.is_finite() { (begins - start).max(0.0) } else { 0.0 };
     Ok(Held { begins, picture, sound, ends, start, timed, complaint: String::from_utf8_lossy(&output.stderr).trim().to_string() })
 }
 
-/// `held`, of a file that an edit puts together again: it is refused when it is cut off, before any work. The one rule for
-/// all of them: ffmpeg finds fault with it, and one of its pictures or sounds is clearly shorter than the file says. Either
-/// alone is true of files with nothing wrong, and only told.
+/// `held`, of a file that an edit puts together again: it is refused when it is cut off, before any work.
 pub fn held_whole(input: &str) -> Result<Held> {
     let data = probe(input)?;
     let held = held(input, &data)?;
+    if let Some(cut) = cut_off(input, &data, &held) {
+        bail!("\"{input}\" is damaged: {cut}. {CLI} video convert <file> <new.mp4> keeps what can be read.");
+    }
+    Ok(held)
+}
+
+// How a file is cut off, or None. The one rule for all: ffmpeg finds fault with it, and one of its pictures or sounds is
+// clearly shorter than the file says. Either alone is true of files with nothing wrong, and only told.
+fn cut_off(input: &str, data: &Probe, held: &Held) -> Option<String> {
     // How long each track is, and says it is, from its own start (a sound can begin later than the picture).
     let mut tracks: Vec<(&str, f64, f64)> = Vec::new();
     for track in data.streams.iter().filter(|track| track.disposition.attached_pic == 0) {
@@ -585,15 +601,22 @@ pub fn held_whole(input: &str) -> Result<Held> {
     let short = tracks.into_iter().find(|(_, there, says)| there + 0.25 < *says);
     let complaint = held.complaint.lines().last().map(|line| line.rsplit("] ").next().unwrap_or(line));
     match (short, complaint) {
-        (Some((track, there, says)), Some(complaint)) => bail!(
-            "\"{input}\" is damaged: its {track} is cut off after {} of {} seconds ({complaint}). {CLI} video convert <file> <new.mp4> keeps what can be read.",
-            round(there), round(says)
-        ),
+        (Some((track, there, says)), Some(complaint)) => return Some(format!("its {track} is cut off after {} of {} seconds ({complaint})", round(there), round(says))),
         (Some((track, there, says)), None) => warn(&format!("\"{input}\" says that its {track} lasts {} seconds, and only {} are there: it may be cut off.", round(says), round(there))),
         (None, Some(complaint)) => warn(&format!("ffmpeg finds fault with \"{input}\", but all of its length is there ({complaint}).")),
         (None, None) => {}
     }
-    Ok(held)
+    None
+}
+
+// Fails when a video or sound that is about to be edited in place is cut off: the edit would take the place of what can
+// perhaps still be saved.
+fn may_be_replaced(file: &str) -> Result<()> {
+    let Some(data) = probe(file).ok().filter(|data| data.duration() > 0.0 && (data.video().is_some() || data.audio().is_some())) else { return Ok(()) };
+    if let Some(cut) = cut_off(file, &data, &packets_of(file, &data)?) {
+        bail!("\"{file}\" is damaged: {cut}, so it is not replaced. {CLI} video convert <file> <new.mp4> keeps what can be read.");
+    }
+    Ok(())
 }
 
 /// The settings an ffmpeg command starts with that says only errors, and on its standard output how many frames it has
@@ -694,6 +717,9 @@ fn picture_of(args: &[String]) -> ToEncode {
     let inputs: Vec<VideoFacts> = args.windows(2).filter(|pair| pair[0] == "-i").map(|pair| video_facts(&pair[1])).collect();
     let made = SIZE.captures_iter(filters).last().map(|size| (size[1].parse().unwrap_or(0), size[2].parse().unwrap_or(0)));
     let (width, height) = made.or_else(|| inputs.iter().map(|input| (input.width, input.height)).find(|size| size.0 > 0)).unwrap_or_default();
+    // A turned video gets its size before it is turned (see steady_size).
+    let turned = SIZE.find_iter(filters).last().is_some_and(|size| filters[size.end()..].contains("transpose="));
+    let (width, height) = if turned { (height, width) } else { (width, height) };
     ToEncode { width, height, pixels: inputs.iter().map(|input| input.pixels).sum(), ..Default::default() }
 }
 
@@ -3140,6 +3166,9 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
             // (the output is one of the inputs, by any name or link) never reads a half-written input.
             let inputs = &args.positional[..args.positional.len() - 1];
             in_place = inputs.iter().any(|input| same_file(input, output));
+            if in_place {
+                may_be_replaced(output)?;
+            }
             if in_place || writes_one_file(output) {
                 let path = temporary_sibling(target);
                 // A folder joEdit may not write in fails now, naming the folder (not after the work).

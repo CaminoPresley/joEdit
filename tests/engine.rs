@@ -220,6 +220,40 @@ fn every_edit_keeps_all_frames_of_a_video_that_changes_its_size() {
 }
 
 #[test]
+fn raw_video_that_changes_its_size_keeps_all_frames() {
+    let sizes = [("red", "320x180"), ("lime", "640x360"), ("blue", "320x180")];
+    let made = file("raw-sizes-out.mp4");
+    let (all, back) = ("25 red, 25 green, 25 blue", "25 blue, 25 green, 25 red");
+    for codec in ["libx264", "libx265"] {
+        changing_size("raw-sizes", codec, &sizes);
+        let raw = file(if codec == "libx265" { "raw-sizes.hevc" } else { "raw-sizes.h264" });
+        let edits = [
+            (vec!["video", "reverse", &raw, &made], back.to_string()),
+            (vec!["video", "trim", &raw, &made, "--start", "0", "--end", "3"], all.to_string()),
+            (vec!["video", "concat", &raw, &raw, &made], format!("{all}, {all}")),
+            (vec!["video", "interpolate", &raw, &made, "--fps", "50", "--method", "motion"], all.replace("25", "50")),
+        ];
+        for (edit, expected) in edits {
+            let run = cli_within(120, &edit);
+            assert_eq!(run.code, 0, "{codec} {}: {}", edit[1], run.stderr);
+            assert_eq!(colours(&made), expected, "{codec} {}", edit[1]);
+        }
+    }
+}
+
+#[test]
+fn small_turned_clips_are_left_to_x264() {
+    // Shown 480 wide and 720 high; and 720 wide, which the media engine takes where there is one.
+    for (size, small) in [("720x480", true), ("480x720", false)] {
+        let (flat, turned, made) = (file("turn-flat.mp4"), file("turn-small.mp4"), file("turn-made.mp4"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=s={size}:r=30:d=1"), "-pix_fmt", "yuv420p", &flat]);
+        run_ffmpeg(&["-loglevel", "error", "-y", "-display_rotation", "90", "-i", &flat, "-c", "copy", &turned]);
+        ok(&["video", "trim", &turned, &made, "--start", "0", "--end", "1"]);
+        assert_eq!(written_by_x264(&made), small || !has_media_engine(), "{size}");
+    }
+}
+
+#[test]
 fn joins_of_unlike_files_never_wait_for_ever() {
     // ffmpeg waits for itself when a picture changes its size in a command that joins several files.
     let (sizes, silent) = (changing_size_with_sound("join-sizes"), file("join-sizes-silent.mp4"));
