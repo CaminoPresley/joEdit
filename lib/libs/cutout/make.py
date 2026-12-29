@@ -1,8 +1,8 @@
 """How cutout.onnx.gz was made: the cutout model (BiRefNet lite, MIT) with the same arithmetic in fewer, smaller steps.
 The published file spells its deformable convolutions out in thousands of steps that need 9 GB; written as ONNX's own
-DeformConv, and without joining big values it only adds up, it needs 1.8 GB and a fifteenth of the time, for the same mask
+DeformConv, and without joining big values it only adds up, it needs 1.9 GB and a third of the time, for the same mask
 (within 0.001 of 255). The weights stay in the published model.onnx: cutout.onnx only says where in it they are, so it
-goes with exactly that file (picture.rs checks its size). joEdit never runs this script; it is here to make the file again:
+goes with exactly that file (picture.rs checks its SHA-256). joEdit never runs this script; it is here to make the file again:
 
   uv run --with onnx==1.24.0 --with onnxruntime==1.32.0 --with numpy make.py <model.onnx> cutout.onnx.gz
 """

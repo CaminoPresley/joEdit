@@ -3910,15 +3910,17 @@ pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Sess
                 return Ok(Mutex::new(session));
             }
         }
-        // On the CPU, like Transformers.js did: ort's default hands models to CoreML on macOS, which can stall for minutes.
-        let cpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "CPUExecutionProvider")).take(1);
-        let session = builder()?
-            .with_devices(cpu, None)
-            .map_err(|e| anyhow!("{e}"))?
-            .commit_from_file(&path)
-            .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
+        let session = cpu_session()?.commit_from_file(&path).map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
         Ok(Mutex::new(session))
     })
+}
+
+/// The start of an ONNX Runtime session on the CPU, like Transformers.js did: ort's default hands models to CoreML on
+/// macOS, which can stall for minutes.
+pub fn cpu_session() -> Result<ort::session::builder::SessionBuilder> {
+    let environment = onnx_environment()?;
+    let cpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "CPUExecutionProvider")).take(1);
+    ort::session::Session::builder(&environment).and_then(|builder| Ok(builder.with_devices(cpu, None)?)).map_err(|e| anyhow!("{e}"))
 }
 
 // True when AI models can run on this computer's GPU: ONNX Runtime's GPU plug-in is there, loads (once per run) and

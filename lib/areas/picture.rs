@@ -10,9 +10,11 @@ use crate::core::gpu::{self, Picture, Shader};
 use crate::core::shared::*;
 use image::imageops::{self, FilterType};
 use image::RgbaImage;
+use ort::session::Session;
 use rayon::prelude::*;
 use skia_safe::{BlendMode, Canvas, ClipOp, Color, Paint, Point, RRect, Rect, SamplingOptions, TileMode, color_filters, image_filters};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// Width, height and format of a picture.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -110,43 +112,43 @@ fn check_timing(fps: f64, duration: f64) -> Result<()> {
 // ---------- Helpers: resizing and drawing through Skia ----------
 
 /// Resize to exactly width x height with Lanczos3 (as sharp does). See-through pictures are resized with their colors
-/// multiplied by alpha, so edges don't pick up the color of invisible pixels (dark fringes). A strip of the new picture at
-/// a time on every processor core, so besides the two pictures it needs only the strips at work, however big the photo.
+/// multiplied by alpha, so edges don't pick up the color of invisible pixels (dark fringes). Every new row is made on its
+/// own, on every processor core: first its height (one row as wide as the old picture), then its width. So besides the two
+/// pictures it needs one row for each core, however big or narrow they are.
 pub fn scale_picture(picture: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     let (width, height) = (width.max(1), height.max(1));
     if picture.dimensions() == (width, height) {
         return picture.clone();
     }
     let (columns, rows) = (lanczos_weights(picture.width(), width), lanczos_weights(picture.height(), height));
-    let (wide, source_row) = (width as usize, picture.width() as usize * 4);
+    let old_row = picture.width() as usize * 4;
     let mut resized = RgbaImage::new(width, height);
-    const STRIP: usize = 32;
-    resized.par_chunks_mut(wide * 4 * STRIP).enumerate().for_each(|(strip, pixels)| {
-        let strip_rows = &rows[strip * STRIP..(strip * STRIP + pixels.len() / (wide * 4))];
-        // The picture's rows this strip looks at, each already as wide as the new picture.
-        let first = strip_rows.iter().map(|(start, _)| *start).min().unwrap_or(0);
-        let end = strip_rows.iter().map(|(start, weights)| start + weights.len()).max().unwrap_or(0);
-        let mut line = vec![[0f32; 4]; picture.width() as usize];
-        let mut narrowed = vec![[0f32; 4]; wide * (end - first)];
-        for (source, narrow) in picture.as_raw()[first * source_row..end * source_row].chunks_exact(source_row).zip(narrowed.chunks_exact_mut(wide)) {
-            for (to, from) in line.iter_mut().zip(source.chunks_exact(4)) {
-                let [r, g, b, a] = [from[0], from[1], from[2], from[3]].map(|c| f32::from(c) / 255.0);
-                *to = [r * a, g * a, b * a, a];
-            }
-            for (to, (start, weights)) in narrow.iter_mut().zip(&columns) {
-                *to = weighted(line[*start..].iter(), weights);
+    let new_row = |line: &mut Vec<[f32; 4]>, ((first, weights), out): (&(usize, Vec<f32>), &mut [u8])| {
+        line.fill([0.0; 4]);
+        for (old, weight) in picture.as_raw()[first * old_row..].chunks_exact(old_row).zip(weights) {
+            for (sum, pixel) in line.iter_mut().zip(old.chunks_exact(4)) {
+                let alpha = f32::from(pixel[3]) / 255.0 * weight;
+                let color = alpha / 255.0;
+                sum[0] += f32::from(pixel[0]) * color;
+                sum[1] += f32::from(pixel[1]) * color;
+                sum[2] += f32::from(pixel[2]) * color;
+                sum[3] += alpha;
             }
         }
-        for ((start, weights), out) in strip_rows.iter().zip(pixels.chunks_exact_mut(wide * 4)) {
-            for (x, out) in out.chunks_exact_mut(4).enumerate() {
-                let [r, g, b, a] = weighted(narrowed[(start - first) * wide + x..].iter().step_by(wide), weights);
-                if a > 0.0 {
-                    let a = a.min(1.0);
-                    out.copy_from_slice(&[byte(r / a), byte(g / a), byte(b / a), byte(a)]);
-                }
+        for (out, (first, weights)) in out.chunks_exact_mut(4).zip(&columns) {
+            let mut sum = [0f32; 4];
+            for (pixel, weight) in line[*first..].iter().zip(weights) {
+                (0..4).for_each(|c| sum[c] += pixel[c] * weight);
+            }
+            let [r, g, b, a] = sum;
+            if a > 0.0 {
+                let a = a.min(1.0);
+                out.copy_from_slice(&[byte(r / a), byte(g / a), byte(b / a), byte(a)]);
             }
         }
-    });
+    };
+    let empty_line = || vec![[0f32; 4]; picture.width() as usize];
+    rows.par_iter().zip(resized.par_chunks_mut(width as usize * 4)).for_each_init(empty_line, new_row);
     resized
 }
 
@@ -164,17 +166,6 @@ fn lanczos_weights(from: u32, to: u32) -> Vec<(usize, Vec<f32>)> {
         (start, weights.iter().map(|w| (w / sum) as f32).collect())
     };
     (0..to).map(one).collect()
-}
-
-// The sum of pixels, each times its weight.
-fn weighted<'a>(pixels: impl Iterator<Item = &'a [f32; 4]>, weights: &[f32]) -> [f32; 4] {
-    let mut sum = [0f32; 4];
-    for (pixel, weight) in pixels.zip(weights) {
-        for c in 0..4 {
-            sum[c] += pixel[c] * weight;
-        }
-    }
-    sum
 }
 
 // A color value 0..1 as a byte.
@@ -584,6 +575,11 @@ fn resolve(folder: &str, path: &str) -> String {
     path_string(Path::new(folder).join(path))
 }
 
+/// Load a picture file (any format `open_picture` reads, turned upright) as a Skia image for drawing on a canvas.
+pub fn load_picture(path: &str) -> Result<skia_safe::Image> {
+    load_image(&require_file(path)?)
+}
+
 // Paint that draws a soft canvas-style shadow (canvas blur ≈ 2 × sigma) under what it draws, or with `only` the
 // shadow alone: for shadows and glows under a picture drawn once on top (so its see-through parts stay see-through).
 fn shadow_paint(color: Color, blur: f64, offset_y: f64, only: bool) -> Paint {
@@ -672,7 +668,7 @@ fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Optio
         area = (left, y, size.width, size.height);
     } else if let Some(image) = layer.image.as_deref().filter(|image| !image.is_empty()) {
         let path = resolve(folder, image);
-        let found = open_picture(&require_file(&path)?)?;
+        let found = load_picture(&path)?;
         let (pw, ph) = (f64::from(found.width()), f64::from(found.height()));
         // A missing width or height keeps the picture's shape.
         let width = layer.width.unwrap_or(match layer.height {
@@ -686,7 +682,7 @@ fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Optio
         picture = Some(if has_extension(&path, &["svg", "svgz"]) && grow > 1.0 && grow.is_finite() {
             let scale = grow.min(16384.0 / pw.max(ph));
             let size = ((pw * scale).round().max(1.0) as u32, (ph * scale).round().max(1.0) as u32);
-            svg_picture_sized(&std::fs::read(&path)?, Path::new(&path).parent(), Some(size))?
+            skia_image(&svg_picture_sized(&std::fs::read(&path)?, Path::new(&path).parent(), Some(size))?)?
         } else {
             found
         });
@@ -699,7 +695,7 @@ fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Optio
     if let Some(text) = &layer.text {
         draw_text(canvas, text, anchor_x, y, &style)?;
     } else if let Some(picture) = picture {
-        draw_picture_layer(canvas, layer, picture, area, brand)?;
+        draw_picture_layer(canvas, layer, &picture, area, brand)?;
     } else if style.color.is_some() || layer.gradient.is_some() {
         draw_shape(canvas, layer, &style, area, brand)?;
     } else {
@@ -763,36 +759,25 @@ fn draw_shape(canvas: &Canvas, layer: &Layer, style: &TextStyle, (x, y, width, h
 
 // A picture layer: the fitted picture is drawn once on its own canvas (the sprite), which is then used for the
 // shadow, glow, outline and the picture itself, so all of them follow the picture's own shape.
-fn draw_picture_layer(canvas: &Canvas, layer: &Layer, picture: RgbaImage, (x, y, width, height): (f64, f64, f64, f64), brand: Option<&Brand>) -> Result<()> {
-    let (pw, ph) = (f64::from(picture.width()), f64::from(picture.height()));
-    // cover: crop the picture to the box's shape. contain: show all of it inside the box. fill: stretch.
-    let fit_mode = layer.fit.as_deref().unwrap_or("cover");
-    let scale = if fit_mode == "contain" { (width / pw).min(height / ph) } else { (width / pw).max(height / ph) };
-    let (shown_w, shown_h) = if fit_mode == "fill" { (width, height) } else { (pw * scale, ph * scale) };
-    // Where much of it sticks out of the box, that is cut off first: only what is seen is resized.
-    let cut_off = |shown: f64, room: f64, side: f64| ((side - side * room / shown) / 2.0).floor().max(0.0) as u32; // on each side
-    let (left, top) = if shown_w * shown_h > 2.0 * width * height { (cut_off(shown_w, width, pw), cut_off(shown_h, height, ph)) } else { (0, 0) };
-    let (part_w, part_h) = (picture.width() - 2 * left, picture.height() - 2 * top);
-    let (scale_x, scale_y) = (shown_w / pw, shown_h / ph);
-    let (new_w, new_h) = check_size((f64::from(part_w) * scale_x).max(1.0), (f64::from(part_h) * scale_y).max(1.0))?;
-    let cut = if (part_w, part_h) == picture.dimensions() { picture } else { imageops::crop_imm(&picture, left, top, part_w, part_h).to_image() };
-    let shown = skia_image(&scale_picture(&cut, new_w, new_h))?;
-    drop(cut);
+fn draw_picture_layer(canvas: &Canvas, layer: &Layer, picture: &skia_safe::Image, (x, y, width, height): (f64, f64, f64, f64), brand: Option<&Brand>) -> Result<()> {
     let mut sprite = new_surface((width.ceil() as u32).max(1), (height.ceil() as u32).max(1))?;
     {
         let s = sprite.canvas();
         let radius = layer.radius.unwrap_or(0.0) as f32;
         s.clip_rrect(RRect::new_rect_xy(Rect::from_xywh(0.0, 0.0, width as f32, height as f32), radius, radius), ClipOp::Intersect, true);
-        // On whole pixels: half a pixel off would blur all of it.
-        s.draw_image(&shown, (((width - f64::from(new_w)) / 2.0).round() as f32, ((height - f64::from(new_h)) / 2.0).round() as f32), None);
+        let (pw, ph) = (f64::from(picture.width()), f64::from(picture.height()));
+        // cover: crop the picture to the box's shape. contain: show all of it inside the box. fill: stretch.
+        let fit_mode = layer.fit.as_deref().unwrap_or("cover");
+        let scale = if fit_mode == "contain" { (width / pw).min(height / ph) } else { (width / pw).max(height / ph) };
+        let place = if fit_mode == "fill" {
+            Rect::from_xywh(0.0, 0.0, width as f32, height as f32)
+        } else {
+            Rect::from_xywh(((width - pw * scale) / 2.0) as f32, ((height - ph * scale) / 2.0) as f32, (pw * scale) as f32, (ph * scale) as f32)
+        };
+        s.draw_image_rect_with_sampling_options(picture, None, place, smooth(), &Paint::default());
     }
-    drop(shown);
     let sprite = sprite.image_snapshot();
-    // A turned layer falls between the canvas' pixels: smooth inside and along its edge. A straight one sits on them.
-    let turned = layer.rotate.is_some_and(|degrees| degrees % 90.0 != 0.0);
-    let at = if turned { (x as f32, y as f32) } else { (x.round() as f32, y.round() as f32) };
-    let mut own = Paint::default();
-    own.set_anti_alias(true);
+    let at = (x as f32, y as f32);
     let color_of = |value: &Option<String>, fallback: &str| parse_color(&branded(value.as_deref(), brand).unwrap_or(fallback.to_string()));
     if let Some(shadow) = layer.style.shadow.filter(|s| *s > 0.0) {
         canvas.draw_image(&sprite, at, Some(&shadow_paint(color_of(&layer.style.shadow_color, "rgba(0,0,0,0.5)")?, shadow, shadow / 4.0, true)));
@@ -813,7 +798,11 @@ fn draw_picture_layer(canvas: &Canvas, layer: &Layer, picture: RgbaImage, (x, y,
             canvas.draw_image(&sprite, ((x + angle.cos() * outline) as f32, (y + angle.sin() * outline) as f32), Some(&paint));
         }
     }
-    // Turned pixels fall between those of the canvas: a cubic mix keeps them sharp and their edges free of stair-steps.
+    // Turned pixels fall between those of the canvas: a cubic mix and soft edges keep them free of stair-steps. In a
+    // quarter turn they fall on them, and are copied.
+    let mut own = Paint::default();
+    let turned = layer.rotate.is_some_and(|degrees| degrees % 90.0 != 0.0);
+    own.set_anti_alias(turned);
     let sampling = if turned { SamplingOptions::from(skia_safe::CubicResampler::catmull_rom()) } else { SamplingOptions::default() };
     canvas.draw_image_with_sampling_options(&sprite, at, sampling, Some(&own));
     Ok(())
@@ -834,11 +823,12 @@ pub fn compose(design_file: &str, output: &str, brand_file: Option<&str>) -> Res
     // The size comes from the design, else from a background picture, else 1920x1080.
     let background_picture = if has_extension(&background, PICTURE_FILES) { Some(resolve(&folder, &background)) } else { None };
     let background_size = match &background_picture {
-        Some(path) => Some(info(path)?),
+        // From the file's header where that is enough: the picture itself is opened when it is drawn.
+        Some(path) => Some(header_info(path).map_or_else(|| Ok(open_picture(path)?.dimensions()), |info| anyhow::Ok((info.width, info.height)))?),
         None => None,
     };
-    let width = design.width.or(background_size.as_ref().map(|size| f64::from(size.width))).unwrap_or(1920.0);
-    let height = design.height.or(background_size.as_ref().map(|size| f64::from(size.height))).unwrap_or(1080.0);
+    let width = design.width.or(background_size.map(|(width, _)| f64::from(width))).unwrap_or(1920.0);
+    let height = design.height.or(background_size.map(|(_, height)| f64::from(height))).unwrap_or(1080.0);
     let (width, height) = check_size(width, height).map_err(|error| anyhow!("{design_file}: {error}"))?;
     let mut surface = new_surface(width, height)?;
     let (width, height) = (f64::from(width), f64::from(height));
@@ -1410,8 +1400,7 @@ fn upscale_esrgan(input: &str, output: &str, scale: f64, style: &str) -> Result<
 }
 
 // Run an ONNX model with one picture-shaped input (1 x 3 x height x width); answers its first output's numbers.
-fn run_model(name: &str, file: &str, pixels: Vec<f32>, width: u32, height: u32) -> Result<Vec<f32>> {
-    let model = onnx_model(name, file)?;
+fn run_model(name: &str, model: &Mutex<Session>, pixels: Vec<f32>, width: u32, height: u32) -> Result<Vec<f32>> {
     let mut session = model.lock().unwrap_or_else(|e| e.into_inner());
     let tensor = ort::value::Tensor::from_array((vec![1i64, 3, i64::from(height), i64::from(width)], pixels)).map_err(|e| anyhow!("{e}"))?;
     let input = session.inputs()[0].name().to_string();
@@ -1424,24 +1413,46 @@ fn run_model(name: &str, file: &str, pixels: Vec<f32>, width: u32, height: u32) 
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const SPREAD: [f32; 3] = [0.229, 0.224, 0.225];
 
-/// About how much memory (GB) the cutout model takes while it runs, for any picture size.
-pub const CUTOUT_RAM_GB: f64 = 2.0;
-
 // The cutout model with the same arithmetic in fewer, smaller steps: a third of the time and a fifth of the memory of
-// the published file, for the same mask (libs/cutout/make.py made it). It reads its weights from the published file, so it
-// goes with a file of exactly this size.
+// the published file, for the same mask (libs/cutout/make.py made it). Its weights are places in the published file, so it
+// goes with exactly this one (its SHA-256).
 const CUTOUT_STEPS: &[u8] = include_bytes!("../libs/cutout/cutout.onnx.gz");
-const CUTOUT_WEIGHTS: u64 = 224_005_088;
+const CUTOUT_FILE: &str = "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333";
 
-// The file of the cutout model to run: joEdit's own steps, written beside the weights, or the published file when that is
-// another one or the folder cannot be written to.
-fn cutout_file() -> Result<&'static str> {
+// About how much memory (GB) the cutout model takes while it runs, for any picture size: with joEdit's own steps, and as
+// it was published.
+const CUTOUT_RAM_GB: f64 = 2.0;
+const PUBLISHED_CUTOUT_RAM_GB: f64 = 9.0;
+
+// The cutout model, ready to run: joEdit's own steps, or the published file when that is another one or they do not load.
+fn cutout_model() -> Result<Arc<Mutex<Session>>> {
     use std::io::Read;
     let folder = require_model("cutout")?.join("onnx");
-    let mut steps = Vec::new();
-    flate2::read::GzDecoder::new(CUTOUT_STEPS).read_to_end(&mut steps)?;
-    let fits = std::fs::metadata(folder.join("model.onnx"))?.len() == CUTOUT_WEIGHTS;
-    Ok(if fits && write_if_changed(&folder.join("cutout.onnx"), &steps).is_ok() { "onnx/cutout.onnx" } else { "onnx/model.onnx" })
+    let own_steps = || -> Result<Session> {
+        let mut steps = Vec::new();
+        flate2::read::GzDecoder::new(CUTOUT_STEPS).read_to_end(&mut steps)?;
+        let builder = cpu_session()?.with_config_entry("session.model_external_initializers_file_folder_path", path_string(&folder));
+        builder.map_err(|e| anyhow!("{e}"))?.commit_from_memory(&steps).map_err(|e| anyhow!("{e}"))
+    };
+    let own = load_model("cutout with joEdit's steps", || {
+        // The file is checked every time, while the model loads from it: that costs no waiting.
+        let (sum, session) = rayon::join(|| sha256_of(&folder.join("model.onnx")), own_steps);
+        if sum? != CUTOUT_FILE {
+            bail!("This is another cutout model.");
+        }
+        Ok(Mutex::new(session?))
+    });
+    let needs = if own.is_ok() { CUTOUT_RAM_GB } else { PUBLISHED_CUTOUT_RAM_GB };
+    if let Some(warning) = cutout_warning(needs, hardware().ram_gb) {
+        warn(&warning);
+    }
+    own.or_else(|_| onnx_model("cutout", "onnx/model.onnx"))
+}
+
+/// What to say on a computer with so little memory (GB, 0 = not known) that a cutout may be slow.
+pub fn cutout_warning(needs: f64, ram: f64) -> Option<String> {
+    (ram > 0.0 && ram < needs + 3.0)
+        .then(|| format!("The cutout model needs about {needs} GB of memory while it runs and this computer has {ram} GB, so it may be slow; close other programs, and run one cutout at a time."))
 }
 
 // The cutout model sees every picture at this size, and its mask has it too.
@@ -1456,11 +1467,7 @@ struct Subject {
 
 // Find the subject with BiRefNet (the cutout model), prepared the same way rembg does it.
 fn find_subject(picture: &RgbaImage) -> Result<Subject> {
-    let file = cutout_file()?;
-    let ram = hardware().ram_gb;
-    if ram > 0.0 && ram < CUTOUT_RAM_GB + 3.0 {
-        warn(&format!("The cutout model needs about {CUTOUT_RAM_GB} GB of memory while it runs and this computer has {ram} GB, so it may be slow; close other programs, and run one cutout at a time."));
-    }
+    let model = cutout_model()?;
     // Scaled by the brightest value, minus the ImageNet averages, as planes of R, G and B.
     let side = MASK_SIDE as u32;
     let small = scale_picture(picture, side, side);
@@ -1472,7 +1479,7 @@ fn find_subject(picture: &RgbaImage) -> Result<Subject> {
             pixels[c * plane + i] = (f32::from(pixel.0[c]) / brightest - MEAN[c]) / SPREAD[c];
         }
     }
-    let scores = run_model("cutout", file, pixels, side, side)?;
+    let scores = run_model("cutout", &model, pixels, side, side)?;
     if scores.len() < plane {
         bail!("The cutout model gave a wrong-sized mask.");
     }
@@ -1706,7 +1713,7 @@ pub fn depth(input: &str, output: &str) -> Result<Answer> {
             pixels[c * plane + i] = (f32::from(pixel.0[c]) / 255.0 - MEAN[c]) / SPREAD[c];
         }
     }
-    let mut predicted = run_model("depth", "onnx/model.onnx", pixels, model_w, model_h)?;
+    let mut predicted = run_model("depth", &*onnx_model("depth", "onnx/model.onnx")?, pixels, model_w, model_h)?;
     if predicted.len() < plane {
         bail!("The depth model gave a wrong-sized answer.");
     }

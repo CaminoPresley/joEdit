@@ -10,7 +10,6 @@
 # Runs as a joEdit worker too (see ../joedit_pack.py): one model stays loaded between pictures.
 import argparse
 import gc
-import glob
 import os
 import platform
 import random
@@ -18,6 +17,7 @@ import shutil
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import joedit_pack
@@ -198,12 +198,12 @@ class TextReader:
     are pointed at their files again, and MLX reads them from there when the next prompt needs them."""
 
     def __init__(self, model, folder):
-        self.model, self.files = model, glob.glob(os.path.join(folder, "*.safetensors"))
+        self.model, self.files = model, list(Path(folder).glob("*.safetensors"))  # (glob.glob trips over [ ] in a path)
 
     def call_before_loop(self, **_):
         import mlx.core as mx
 
-        weights = [weight for file in self.files for weight in mx.load(file).items()]
+        weights = [weight for file in self.files for weight in mx.load(str(file)).items()]
         self.model.text_encoder.load_weights(weights)
         mx.clear_cache()
 
