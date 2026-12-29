@@ -1148,6 +1148,9 @@ fn a_page_may_set_and_move_its_videos_while_it_draws() {
         ("video-moved", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { v.currentTime = 0.91 - t; }</script>"#.to_string(), [27, 24, 21, 18]),
         ("video-held", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = async () => { v.currentTime = 0.51; await new Promise((r) => v.onseeked = r); }</script>"#.to_string(), [15; 4]),
         ("video-let-go", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { if (t < 0.15) v.currentTime = 0.91 - t; }</script>"#.to_string(), [27, 24, 6, 9]),
+        ("video-moved-once", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { if (t === 0) v.currentTime = 0.61; }</script>"#.to_string(), [18, 3, 6, 9]),
+        ("video-loaded-again", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { if (t === 0.2) v.src = "steps.webm"; }</script>"#.to_string(), [0, 3, 6, 9]),
+        ("video-taken-away", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { if (t === 0.1) { v.removeAttribute("src"); v.load(); } if (t === 0.2) v.src = "steps.webm"; }</script>"#.to_string(), [0, 0, 6, 9]),
         ("video-played", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = () => { v.play(); }</script>"#.to_string(), [0, 3, 6, 9]),
         ("video-none", r#"<video></video><video src="nowhere.webm"></video>"#.to_string(), [-2; 4]),
     ];

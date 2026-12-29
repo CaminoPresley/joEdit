@@ -414,13 +414,15 @@ const CLOCK_JS: &str = r##"((info, fonts) => {
   // added is shown too.
   const placed = new WeakMap(); // video -> the source and the time it was put at, and whether the page moved it there
   const sought = new WeakSet(); // the videos that were moved since, also to where they were
+  document.addEventListener("seeking", (event) => sought.add(event.target), true);
+  // One that loads anew (also the same source) is a new one.
+  for (const name of ["emptied", "loadstart"]) document.addEventListener(name, (event) => { placed.delete(event.target); sought.delete(event.target); }, true);
   const place = async (v, t, drawn) => {
     // A new source is taken up a moment after the page has set it. One that fails, or a video without any, is left alone.
     if (v.networkState === 3 && !v.error) await pause(4);
     while (v.readyState < 1 && !v.error && (v.networkState === 2 || (v.networkState === 3 && v.hasAttribute("src")))) await pause(2);
     if (!v.seekable.length) return;
     const last = placed.get(v), same = last?.source === v.currentSrc, own = same && last.own, runs = !v.paused;
-    if (!last) v.addEventListener("seeking", () => sought.add(v));
     if (own && !drawn) return; // the page will move it again (moving it here first would cost another picture)
     v.pause();
     const moved = drawn && !runs && (v.seeking || sought.has(v) || v.currentTime !== (same ? last.time : 0));
@@ -442,6 +444,7 @@ const CLOCK_JS: &str = r##"((info, fonts) => {
       await seek(v, time);
       await new Promise((r) => nextPicture(r));
     }
+    if (placed.has(v)) placed.get(v).time = v.currentTime;
     sought.delete(v);
   }));
   const placeVideos = (t, drawn) => Promise.all([...document.querySelectorAll("video")].map((v) => place(v, t, drawn)));
