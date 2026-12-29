@@ -2058,7 +2058,7 @@ pub struct ApplyOptions {
 pub fn apply(input: &str, output: &str, options: &ApplyOptions) -> Result<Answer> {
     require_file(input)?;
     let steps = prepare_effects(&options.effects, &parse_set(options.set.as_deref().unwrap_or(""))?, options.lut.as_deref())?;
-    let grain = options.effects.iter().any(|name| GRAINY.contains(&name.as_str()));
+    let grain = GRAINY.iter().filter(|(name, _)| options.effects.iter().any(|effect| effect == name)).map(|(_, grain)| *grain).fold(0.0, f64::max);
     let frames = on_every_frame(input, output, options.duration, grain, |picture, _, moment| run_effects(&picture, &steps, Moment { amount: options.amount, ..moment }))?;
     match frames {
         None => answer(json!({ "effects": options.effects })),
@@ -2066,24 +2066,24 @@ pub fn apply(input: &str, output: &str, options: &ApplyOptions) -> Result<Answer
     }
 }
 
-// The effects with moving grain.
-const GRAINY: &[&str] = &["grain", "film", "vhs", "night-vision"];
+// The effects with moving grain, and how much (see VideoOptions.grain).
+const GRAINY: &[(&str, f64)] = &[("grain", 1.0), ("film", 0.2), ("vhs", 0.2), ("night-vision", 0.2)];
 
 /// What a video's frames are for the chip when read_frames gives them as the file holds them (FrameOptions.yuv). None: it
-/// cannot, and they come as RGBA.
+/// cannot, and they come as RGBA. (`even` is for a picture that keeps its size.)
 pub fn own_yuv(stream: &Stream) -> Option<Format> {
     stream.yuv_frames()?;
     if stream.is_hdr() {
-        return Some(Format::video(Packing::Yuv420p, Colour::VIDEO)); // (tone-mapped)
+        return Some(Format { even: true, ..Format::video(Packing::Yuv420p, Colour::VIDEO) }); // (tone-mapped)
     }
     let format = movie::footage_format(stream);
-    Some(Format { colour: Colour { gamut: Gamut::Bt709, ..format.colour }, ..format })
+    Some(Format { colour: Colour { gamut: Gamut::Bt709, ..format.colour }, even: true, ..format })
 }
 
 /// Draw on every frame of a video (or on a picture) on the graphics chip: draw(picture, frame number, moment). A picture
 /// with a video output becomes a clip of `duration` seconds (default 5). The sound is kept. Answers how many frames a
-/// video got. grain: the drawing adds moving grain (see VideoOptions.drawn).
-pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, grain: bool, draw: impl Fn(Picture, u64, Moment) -> Result<Picture>) -> Result<Option<u64>> {
+/// video got. grain: how much moving grain the drawing adds (see VideoOptions.grain).
+pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, grain: f64, draw: impl Fn(Picture, u64, Moment) -> Result<Picture>) -> Result<Option<u64>> {
     if is_picture(input) && is_picture(output) {
         let Frame { pixels, width, height, .. } = picture_frame(input, None)?;
         let result = draw(Picture::from_frame(&pixels, width, height, &Format::RGBA)?, 0, Moment::default())?.to_frame(&Format::RGBA)?;
@@ -2112,9 +2112,9 @@ pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, grain: b
     // Footage that is 4:2:0 itself goes to the chip and to the encoder as it is, so ffmpeg converts no colours. Anything else
     // stays RGBA both ways: the chip would soften fine colour on the way out (and a GIF's palette needs the RGBA).
     let yuv = own.is_some() && !has_extension(output, &["gif"]);
-    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, transparent, yuv, drawn: grain, ..Default::default() })?.behind(3);
+    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, seconds: duration, transparent, yuv, grain, ..Default::default() })?.behind(3);
     let moment = |time: f64| Moment { time, progress: (time / duration).min(1.0), amount: None };
-    let format = if yuv { Format::video(Packing::Yuv420p, Colour::VIDEO) } else { Format::RGBA };
+    let format = if yuv { Format { even: true, ..Format::video(Packing::Yuv420p, Colour::VIDEO) } } else { Format::RGBA };
     let mut readback = Reader::new(width, height, &format, 3)?;
     let mut frames = 0;
     let mut show = |done: Picture| -> Result<()> {
@@ -2198,7 +2198,7 @@ pub fn transition(first: &str, second: &str, output: &str, name: &str, duration:
             ffmpeg(&args)?;
             audio = Some(sound);
         }
-        let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, ..Default::default() })?.behind(3);
+        let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, seconds: a.length + b.length - duration, ..Default::default() })?.behind(3);
         let size = ClipSize { width, height, fps };
         let mut frames = 0u64;
         // 1. The first clip until the transition starts.

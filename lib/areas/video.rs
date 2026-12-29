@@ -700,7 +700,7 @@ pub fn overlay(input: &str, layer: &str, output: &str, options: &OverlayOptions)
         strings!["-itsoffset", at, "-i", layer]
     };
     let scale = if width == 0.0 { "scale=iw:ih".to_string() } else { format!("scale={}:-2", even(f64::from(main.width) * width)) };
-    let mut look = vec![format!("{layer_sdr}{scale}"), "format=rgba".to_string()];
+    let mut look = vec![format!("{layer_sdr}{scale}:flags=bicubic{EXACT_COLOURS}"), "format=rgba".to_string()];
     if opacity < 1.0 {
         look.push(format!("colorchannelmixer=aa={opacity}"));
     }
@@ -1300,7 +1300,7 @@ pub fn effects(input: &str, output: &str, chosen: &Effects) -> Result<()> {
 // Every frame of a video (or one picture) through a look.
 fn run_look(input: &str, output: &str, look: &Look, letterbox: Option<f64>) -> Result<()> {
     let painter = look.prepare(1.0)?;
-    fx::on_every_frame(input, output, None, look.grain > 0.0, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
+    fx::on_every_frame(input, output, None, look.grain, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
     Ok(())
 }
 
@@ -1794,7 +1794,7 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     let audio = details.has_audio.then(|| input.to_string());
     // Decoding and encoding run on their own threads, so decoding, blurring and encoding overlap.
     // (read_frames tone-maps HDR footage itself.)
-    let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, ..Default::default() })?.behind(3);
+    let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, seconds: details.duration, ..Default::default() })?.behind(3);
     let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), whole: true, ..Default::default() })?.ahead(3);
     let mut blurred = 0;
     for frame in frames {

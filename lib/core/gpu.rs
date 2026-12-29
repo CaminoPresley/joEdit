@@ -266,7 +266,7 @@ impl Picture {
 
     /// The pixels as light: 4 linear, premultiplied floats for each pixel (tests, measuring). Waits for the chip.
     pub fn to_numbers(&self) -> Result<Vec<f32>> {
-        let bytes = self.to_frame(&Format { packing: Packing::RgbaFloat, premultiplied: true, colour: Colour { curve: Curve::Linear, ..Colour::SRGB }, dither: false })?;
+        let bytes = self.to_frame(&Format { packing: Packing::RgbaFloat, premultiplied: true, colour: Colour { curve: Curve::Linear, ..Colour::SRGB }, dither: false, even: false })?;
         Ok(bytes.chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect())
     }
 
@@ -522,17 +522,21 @@ pub struct Format {
     pub colour: Colour,
     /// Out: spread rounding errors as fine, still noise so skies do not band. Whole values stay as they are.
     pub dither: bool,
+    /// 4:2:0 and 4:2:2 colour goes in as it is to all the pixels it is kept for, and comes out as their average. For frames
+    /// that go in and out at their own size: what a shader leaves alone keeps its colour exactly. Otherwise it is spread
+    /// smoothly around its place, which is right for footage that is moved or resized.
+    pub even: bool,
 }
 
 impl Format {
     /// RGBA, 8 bits, straight alpha: joEdit's `Frame`s, image's RgbaImage, ffmpeg's rgba.
-    pub const RGBA: Format = Format { packing: Packing::Rgba8, premultiplied: false, colour: Colour::SRGB, dither: true };
+    pub const RGBA: Format = Format { packing: Packing::Rgba8, premultiplied: false, colour: Colour::SRGB, dither: true, even: false };
     /// The pixels of a Skia raster surface: RGBA, 8 bits, premultiplied.
     pub const SKIA: Format = Format { premultiplied: true, ..Format::RGBA };
 
     /// Video frames of this layout: `Format::video(Packing::Nv12, Colour::VIDEO)`.
     pub const fn video(packing: Packing, colour: Colour) -> Format {
-        Format { packing, premultiplied: false, colour, dither: true }
+        Format { packing, premultiplied: false, colour, dither: true, even: false }
     }
 
     // Everything the two frame shaders need, in the order of their Frame struct.
@@ -576,7 +580,7 @@ impl Format {
             numbers.extend([row[0], row[1], row[2], 0.0]);
         }
         let top = if kind == 1.0 { 65535.0 } else { 256.0 * step - 1.0 };
-        numbers.extend([f32::from(u8::from(self.premultiplied)), f32::from(u8::from(self.dither)), top, 0.0]);
+        numbers.extend([f32::from(u8::from(self.premultiplied)), f32::from(u8::from(self.dither)), top, f32::from(u8::from(self.even))]);
         numbers
     }
 }
@@ -733,7 +737,7 @@ struct Frame {
   low: f32, range: f32, middle: f32, chromaRange: f32,
   kr: f32, kb: f32, curve: f32, shift: f32,
   red: vec4f, green: vec4f, blue: vec4f,
-  premultiplied: f32, dither: f32, top: f32, unused: f32,
+  premultiplied: f32, dither: f32, top: f32, even: f32,
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 fn gamut(c: vec3f) -> vec3f { return vec3f(dot(f.red.xyz, c), dot(f.green.xyz, c), dot(f.blue.xyz, c)); }
@@ -792,6 +796,7 @@ fn across(at: vec2i, odd: bool) -> vec2f {
 }
 fn spread(p: vec2u) -> vec2f {
   let at = vec2i(p / vec2u(f.chroma));
+  if (f.even > 0.0) { return chroma(at); }
   let odd = (p.x & 1u) == 1u;
   let here = across(at, odd);
   if (f.chroma.y < 2.0) { return here; }
@@ -859,13 +864,14 @@ fn whole(v: f32, at: vec2i, plane: f32) -> u32 {
   let noise = fract(52.9829189 * fract(dot(vec2f(at) + plane * 17.0, vec2f(0.06711056, 0.00583715)))) - 0.5;
   return u32(max(floor(v + 0.5 + noise * 0.8 * f.dither), 0.0));
 }
-// Blue and red chroma (-0.5..0.5) of a chroma pixel: the pixels it stands for, weighted around its place.
+// Blue and red chroma (-0.5..0.5) of a chroma pixel: the pixels it stands for, weighted around its place (or evenly).
 fn chroma(at: vec2i) -> vec2f {
   let p = at * vec2i(f.chroma);
   var c = vec3f(0.0);
   let rows = i32(f.chroma.y);
   for (var y = 0; y < rows; y++) {
-    if (f.chroma.x > 1.0) { c += colour(p + vec2i(-1, y)).rgb * 0.25 + colour(p + vec2i(0, y)).rgb * 0.5 + colour(p + vec2i(1, y)).rgb * 0.25; }
+    if (f.chroma.x > 1.0 && f.even > 0.0) { c += (colour(p + vec2i(0, y)).rgb + colour(p + vec2i(1, y)).rgb) * 0.5; }
+    else if (f.chroma.x > 1.0) { c += colour(p + vec2i(-1, y)).rgb * 0.25 + colour(p + vec2i(0, y)).rgb * 0.5 + colour(p + vec2i(1, y)).rgb * 0.25; }
     else { c += colour(p + vec2i(0, y)).rgb; }
   }
   c /= f32(rows);

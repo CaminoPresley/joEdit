@@ -604,10 +604,11 @@ struct ToEncode {
     height: u32,
     pixels: f64, // of all its frames together
     drawn: bool, // see VideoOptions
+    grain: f64,
 }
 
 // What an ffmpeg command makes: as big as its last scale or crop says (a side it leaves open, as in scale=-2:720, keeps the
-// shape), or else as its first video, which is as long.
+// shape), or else as its first video; and as long as its videos together, or as its own -t says.
 fn picture_of(args: &[String]) -> ToEncode {
     static SIZE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:scale|crop)=(-?\d+):(-?\d*)").expect("size pattern"));
     let filters = args[after_inputs(args)..].windows(2).find(|pair| pair[0] == "-vf").map_or("", |pair| pair[1].as_str());
@@ -621,7 +622,12 @@ fn picture_of(args: &[String]) -> ToEncode {
         Some((None, Some(height))) => (fitting(height, across, down), height),
         _ => (across, down),
     };
-    ToEncode { width, height, pixels: inputs.iter().map(|input| input.pixels).sum(), ..Default::default() }
+    let length = args[after_inputs(args)..].windows(2).find(|pair| pair[0] == "-t").and_then(|pair| pair[1].parse::<f64>().ok());
+    let frames = match length {
+        Some(seconds) => seconds * inputs.iter().map(|input| input.fps).find(|fps| *fps > 0.0).unwrap_or(0.0),
+        None => inputs.iter().map(|input| input.fps * input.seconds).sum(),
+    };
+    ToEncode { width, height, pixels: f64::from(width) * f64::from(height) * frames, ..Default::default() }
 }
 
 // Is a side of a picture (0: not known) one that the hardware takes, and is quicker with?
@@ -718,8 +724,13 @@ fn media_engine() -> Vec<String> {
 // against 1.4, 640 wide 1.9 against 1.8, 1280 wide 7.7 against 5.2).
 const MEDIA_ENGINE_FROM: u32 = 640;
 
+// From this much moving grain x264 is faster, in files half as big, as good as those of films here (13 s of 1080p full of
+// grain: 3.1 against 4.2 s, 170 against 310 MB, SSIM 0.970 against 0.985). Less is quicker here too (a film look:
+// 1.7 against 2.5 s, 108 against 68 MB, SSIM 0.985 against 0.976). It is the same for short clips.
+const MEDIA_ENGINE_GRAIN: f64 = 0.5;
+
 fn media_engine_takes(picture: &ToEncode) -> bool {
-    !picture.drawn && within(picture.width, MEDIA_ENGINE_FROM, 4096) && within(picture.height, 2, 4096)
+    !picture.drawn && picture.grain < MEDIA_ENGINE_GRAIN && within(picture.width, MEDIA_ENGINE_FROM, 4096) && within(picture.height, 2, 4096)
 }
 
 // ----- NVIDIA's encoder (NVENC)
@@ -797,11 +808,15 @@ pub fn nvenc_takes(codec: &str, width: u32, height: u32) -> bool {
 }
 
 // It takes 0.2 s longer to start than x264: too long for a few seconds of video, or of drawings, which compress easily
-// (about 5 seconds of 1080p). Moving grain (drawn, of unknown length) stays with x264.
+// (about 5 seconds of 1080p). Moving grain is always better here (54 frames of 1080p: 1.96 against 2.71 s, SSIM 0.971
+// against 0.963). Where the length is not known (0: a list of files), 0.2 s is the most there is to lose.
 fn nvenc_is_quicker(picture: &ToEncode) -> bool {
-    let long = if picture.drawn { picture.pixels >= 300e6 } else { picture.pixels == 0.0 || picture.pixels >= 100e6 };
+    let long = picture.grain > 0.0 || picture.pixels == 0.0 || picture.pixels >= if picture.drawn { 300e6 } else { 100e6 };
     long && nvenc_takes("h264", picture.width, picture.height)
 }
+
+/// swscale's flags (after its kernel) for colours that are rounded right between a video and RGB.
+pub const EXACT_COLOURS: &str = "+accurate_rnd+full_chroma_int";
 
 /// Every video joEdit writes is BT.709 SDR, the colors players assume for video, and says so in the file.
 /// Given these tags, ffmpeg converts whatever comes in (BT.601, full-range phone video, RGB pictures and frames)
@@ -821,8 +836,14 @@ pub fn bt709<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     if copy || options.iter().any(|a| a == "-vn") || args.len() < 2 {
         return args;
     }
-    if has_extension(&output, VIDEO_FILES) || has_extension(&output, &["gif", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "avif"]) {
+    let picture = has_extension(&output, &["gif", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "avif"]);
+    let exact = options.iter().any(|a| a == "-sws_flags");
+    if picture || has_extension(&output, VIDEO_FILES) {
         read_colors_right(&mut args);
+    }
+    if picture && !exact {
+        // swscale's quick way from a video's colours to a picture's RGB is up to 3 levels too dark on Intel and AMD.
+        args.splice(args.len() - 1..args.len() - 1, strings!["-sws_flags", format!("bicubic{EXACT_COLOURS}")]);
     }
     if !has_extension(&output, VIDEO_FILES) {
         return args;
@@ -885,7 +906,8 @@ struct VideoFacts {
     hdr: bool,
     alpha_decoder: Option<&'static str>,
     front: Option<String>, // see front_filter
-    pixels: f64, // of all its frames together
+    fps: f64,
+    seconds: f64,
 }
 
 /// True if a file's (first) video is HDR (see `Stream::is_hdr`). Pictures, sounds and unreadable files are not.
@@ -905,7 +927,8 @@ fn video_facts(path: &str) -> VideoFacts {
             hdr: v.is_hdr(),
             alpha_decoder: v.alpha_decoder(),
             front: front_filter(v),
-            pixels: f64::from(v.width) * f64::from(v.height) * v.avg_fps() * p.duration(),
+            fps: v.avg_fps(),
+            seconds: p.duration(),
         })
     };
     probe(path).ok().and_then(facts).unwrap_or_default()
@@ -1436,22 +1459,33 @@ fn fraction(text: &str) -> f64 {
 static PROBED: LazyLock<Mutex<HashMap<PathBuf, (FileState, Probe)>>> = LazyLock::new(Default::default);
 
 // Tells a file from another one at the same path, also when both have the same length and time: which file it is on the
-// disk, and (macOS, Linux) when it last changed in any way, which no program can set.
+// disk, and when it last changed in any way, which programs do not set back along with the time it was written.
 #[derive(PartialEq)]
 struct FileState {
     length: u64,
     written: Option<SystemTime>,
     identity: Option<(u64, u64)>,
-    changed: Option<(i64, i64)>,
+    changed: (i64, i64),
 }
 
 fn file_state(path: &Path) -> Option<FileState> {
     let meta = fs::metadata(path).ok()?;
     #[cfg(unix)]
-    let changed = Some((std::os::unix::fs::MetadataExt::ctime(&meta), std::os::unix::fs::MetadataExt::ctime_nsec(&meta)));
-    #[cfg(not(unix))]
-    let changed = None;
+    let changed = (std::os::unix::fs::MetadataExt::ctime(&meta), std::os::unix::fs::MetadataExt::ctime_nsec(&meta));
+    #[cfg(windows)]
+    let changed = (change_time(path)?, 0); // (not known: the file is probed every time)
     Some(FileState { length: meta.len(), written: meta.modified().ok(), identity: file_identity(path), changed })
+}
+
+#[cfg(windows)]
+fn change_time(path: &Path) -> Option<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx};
+    let file = fs::File::open(path).ok()?;
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the whole call, and `info` is a valid place to write as many bytes as are asked for.
+    let worked = unsafe { GetFileInformationByHandleEx(file.as_raw_handle() as _, FileBasicInfo, (&raw mut info).cast(), size_of::<FILE_BASIC_INFO>() as u32) };
+    (worked != 0 && info.ChangeTime != 0).then_some(info.ChangeTime)
 }
 
 /// Read a media file's streams and format. Every file is read once per run, and again when it changed or was replaced:
@@ -1679,7 +1713,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     // for it, which write_video gathers again just as it was: frames that go out and back in lose no color. (Spread smoothly
     // the edges of small colored things went grey.) A resized one has its colors spread too, and is sharper with bicubic.
     let kernel = if (width, height) == (video.width, video.height) { "neighbor" } else { "bicubic" };
-    let exact = format!(":flags={kernel}+accurate_rnd+full_chroma_int");
+    let exact = format!(":flags={kernel}{EXACT_COLOURS}");
     let scale = if options.height.is_some() {
         format!("scale={width}:{height}:force_original_aspect_ratio=increase{exact},crop={width}:{height}")
     } else {
@@ -1894,9 +1928,10 @@ pub fn grab_frame(input: &str, time: f64, width: Option<u32>) -> Result<Option<F
 }
 
 /// How `write_video` writes. audio: a sound file to mux in. Every frame is kept, however short the sound is.
-/// audio_end: where the sound stops, in seconds (None: it plays to its end). drawn: the frames are drawings (titles,
-/// charts) or full of moving grain, which x264 writes smaller and at least as fast as the video hardware. The encoder
-/// settings come from the output's extension (see `video_encoder`).
+/// audio_end: where the sound stops, in seconds (None: it plays to its end). seconds: how long the picture will be, always
+/// needed, because which encoder is best depends on it, and on what the frames are (see "Who encodes"): drawn (titles,
+/// charts), or with moving grain added to them (0..1, like `video effects --grain`). The encoder settings come from the
+/// output's extension (see `video_encoder`).
 #[derive(Debug, Clone, Default)]
 pub struct VideoOptions {
     pub width: u32,
@@ -1904,9 +1939,11 @@ pub struct VideoOptions {
     pub fps: f64,
     pub audio: Option<String>,
     pub audio_end: Option<f64>,
+    pub seconds: f64,
     pub transparent: bool,
     pub draft: bool,
     pub drawn: bool,
+    pub grain: f64,
     /// The frames come as yuv420p in BT.709 (width * height * 3 / 2 bytes, both even), which the graphics chip makes
     /// (gpu's Format::video): ffmpeg then has no colours to convert, and gets less than half the bytes.
     pub yuv: bool,
@@ -1944,8 +1981,9 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     args.push(output.to_string());
     // (With the inputs: the file that brings the sound may have a picture of its own, whose colors are not those of the frames.)
     let args = bt709(&args);
-    let pixels = f64::from(options.width) * f64::from(options.height) * options.fps * options.audio_end.unwrap_or(0.0);
-    let picture = ToEncode { width: options.width, height: options.height, pixels, drawn: options.drawn };
+    debug_assert!(options.seconds > 0.0, "write_video must know how long the video will be, to choose the best encoder");
+    let pixels = f64::from(options.width) * f64::from(options.height) * options.fps * options.seconds;
+    let picture = ToEncode { width: options.width, height: options.height, pixels, drawn: options.drawn, grain: options.grain };
     let args = hardware_encoder(&args, &picture).unwrap_or(args);
     let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
     let mut command = Process::new(FFMPEG.as_str());

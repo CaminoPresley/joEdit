@@ -70,7 +70,7 @@ fn float_frames_hold_the_colour_their_format_asks_for() {
     let wide = [Gamut::Bt709, Gamut::P3, Gamut::Bt2020];
     for (curve, gamut) in [Curve::Srgb, Curve::Pq, Curve::Hlg, Curve::Linear].into_iter().flat_map(|curve| wide.map(|gamut| (curve, gamut))) {
         for premultiplied in [true, false] {
-            let format = Format { packing: Packing::RgbaFloat, premultiplied, colour: Colour { curve, gamut, ..Colour::SRGB }, dither: false };
+            let format = Format { packing: Packing::RgbaFloat, premultiplied, colour: Colour { curve, gamut, ..Colour::SRGB }, dither: false, even: false };
             let values = [0.25, 0.2, 0.15, 0.5];
             let back = floats(Picture::from_frame(&bytes(values), 4, 4, &format).unwrap().to_frame(&format).unwrap());
             assert!(back.iter().zip(values).all(|(a, b)| (a - b).abs() < 0.004), "{curve:?} {gamut:?} premultiplied {premultiplied}: {back:?}");
@@ -78,7 +78,7 @@ fn float_frames_hold_the_colour_their_format_asks_for() {
     }
     // Light inside, sRGB out: half the light of white at half alpha is 0.735 x 0.5.
     let half_light = Picture::filled(4, 4, [0.25, 0.25, 0.25, 0.5]).unwrap();
-    let srgb = Format { packing: Packing::RgbaFloat, premultiplied: true, colour: Colour::SRGB, dither: false };
+    let srgb = Format { packing: Packing::RgbaFloat, premultiplied: true, colour: Colour::SRGB, dither: false, even: false };
     close(floats(half_light.to_frame(&srgb).unwrap()), [0.3677, 0.3677, 0.3677, 0.5], 0.002);
     // Light that covers nothing (a glow on see-through) and light above white stay in linear floats.
     let glow = [2.0, 0.5, 0.1, 0.0];
@@ -286,6 +286,15 @@ fn footage_nobody_touches_keeps_its_colour_planes() {
                 assert!(apart >= least, "{name}, {packing:?}: {plane} came back at {apart:.1} dB");
             }
         }
+    }
+    // Taken evenly it comes back too, also colour as fine as such frames hold: another one in every column, row or both.
+    for pattern in [|x: u32, _: u32| x % 2, |_, y| y % 2, |x, y| (x + y) % 2] {
+        let plane = |values: [u8; 2]| (0..width / 2 * height / 2).map(move |n| values[pattern(n % (width / 2), n / (width / 2)) as usize]);
+        let footage: Vec<u8> = std::iter::repeat_n(110, (width * height) as usize).chain(plane([81, 175])).chain(plane([171, 85])).collect();
+        let format = Format { even: true, ..Format::video(Packing::Yuv420p, Colour::VIDEO) };
+        let back = Picture::from_frame(&footage, width, height, &format).unwrap().to_frame(&format).unwrap();
+        let worst = footage.iter().zip(&back).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 1, "fine colour came back {worst} levels off");
     }
     // A coloured light, brighter than a screen shows, does not colour the dark beside it much.
     let numbers: Vec<f32> = (0..64 * 64).flat_map(|n| if (n % 64 - 31i32).abs() < 3 { [4.0, 0.5, 0.2, 1.0] } else { [0.0, 0.0, 0.0, 1.0] }).collect();

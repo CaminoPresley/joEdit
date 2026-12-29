@@ -368,6 +368,8 @@ fn an_effect_that_changes_nothing_gives_the_colours_back() {
     let lines = "color=black:s=640x360:r=24:d=1,format=gbrp,geq=r='if(lt(mod(X+Y,5),2),230,40)':g='if(lt(mod(X+Y,5),2),60,120)':b='if(lt(mod(X+Y,5),2),40,230)'";
     let ramps = "color=black:s=640x360:r=24:d=1,format=gbrp,geq=r='X*255/W':g='Y*255/H':b='255-X*255/W'";
     let plasma = "mandelbrot=s=640x360:r=24:end_pts=24,trim=end_frame=24,noise=alls=8:allf=t,format=gbrp";
+    // Colour as fine as 4:2:0 holds it.
+    let stripes = "nullsrc=s=640x360:r=24:d=1,format=yuv420p,geq=lum=110:cb='if(mod(X,2),175,81)':cr='if(mod(X,2),85,171)'";
     let words = file("words.png");
     ok(&["graphics", "title", &words, "--text", "Red words on blue", "--subtitle", "and some smaller ones below them", "--color", "#FF3020", "--width", "640", "--height", "360", "--transparent"]);
     let text = format!("color=0x1040A0:s=640x360:r=24:d=1,format=gbrp[blue];movie='{}'[words];[blue][words]overlay=format=gbrp", words.replace('\\', "/").replace(':', "\\:"));
@@ -380,6 +382,7 @@ fn an_effect_that_changes_nothing_gives_the_colours_back() {
         ("text-10", &text, "yuv420p10le", [41.1, 50.3, 47.3]),
         ("ramps", ramps, "yuv420p", [52.7, 53.9, 53.9]),
         ("ramps-10", ramps, "yuv420p10le", [43.9, 54.8, 54.1]),
+        ("stripes", stripes, "yuv420p", [46.6, 49.4, 50.9]),
         ("plasma", plasma, "yuv420p", [39.7, 39.5, 39.4]),
         ("plasma-10", plasma, "yuv420p10le", [38.6, 38.5, 38.4]),
         ("card-444", card, "yuv444p10le", [48.0, 43.3, 41.3]),
@@ -413,6 +416,7 @@ fn an_effect_that_changes_nothing_gives_the_colours_back() {
         if has_gpu() {
             check("fx apply", &["fx", "apply", &clip, &made, "--effect", "vignette", "--amount", "0"], &made);
             assert_eq!(frame_count(&made), 24, "{name}");
+            check("fx sharpen", &["fx", "apply", &clip, &made, "--effect", "sharpen", "--amount", "0"], &made);
         }
         // Frames that go out of a video and into another as RGBA.
         check("fx transition", &["fx", "transition", &clip, &clip, &joined, "--name", "fade", "--duration", "0.1"], &joined);
