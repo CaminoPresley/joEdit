@@ -1144,6 +1144,65 @@ for run.TINY_FILE in (__file__, "nowhere"):
 }
 
 #[test]
+fn a_wrong_request_is_explained_and_the_next_song_starts_warm() {
+    // A worker of the song pack with stand-ins for the models and ACE-Step. It used to end after each of these.
+    let script = r#"import json, types
+from unittest.mock import MagicMock
+for name in ("acestep", "acestep.constants", "acestep.inference"):
+    sys.modules[name] = MagicMock()
+made = types.SimpleNamespace(success=True, audios=[{"path": "song.wav", "params": {"seed": 1}}])
+sys.modules["acestep.inference"].generate_music = lambda *_, **__: made
+joedit_pack.PACKS, joedit_pack.QUEUE = HOME, os.path.join(HOME, "queue")
+joedit_pack.GPU_LOCK, joedit_pack.IDLE_SECONDS = os.path.join(HOME, "gpu.lock"), 0.5
+run.CHECKPOINTS = HOME
+os.makedirs(os.path.join(HOME, "song"), exist_ok=True)
+os.makedirs(joedit_pack.QUEUE, exist_ok=True)
+requests = [["--model", "xl"], ["--bpm", "fast"], ["--task", "sing", "--model", "turbo"], ["--task", "repaint"], []]
+for n, more in enumerate(requests):
+    with open(os.path.join(joedit_pack.QUEUE, f"{n}.json"), "w") as file:
+        json.dump({"pack": "song", "args": [HOME, "--prompt", "x", *more]}, file)
+    os.utime(file.name, (n + 1, n + 1))
+loads = []
+def load():
+    loads.append(1)
+    return {"model": "turbo", "dit": None, "llm": None, "lm": None, "turns": None, "device": "cpu", "tier": "", "backend": None, "offload": False}
+out = sys.stdout
+joedit_pack._serve("song", run.parser, load, run.make)
+sys.stdout = out
+for n in range(len(requests)):
+    with open(os.path.join(joedit_pack.QUEUE, f"{n}.result.json")) as file:
+        answer = json.load(file)
+    print(answer["ok"], answer.get("error") or answer["result"]["file"])
+print("loaded", len(loads))
+"#;
+    let home = file("wrong-requests");
+    let _ = fs::remove_dir_all(&home);
+    let Some(said) = pack_helpers("song", &format!("HOME = {}\n{script}", quoted(&home))) else { return };
+    let expected = [
+        "False The \"xl\" song model is not installed. Run: joedit install song --extra xl",
+        "False argument --bpm: invalid int value: 'fast'",
+        "False sing uses the base model (the only one that adds a track to existing music).",
+        "False repaint needs --source (the music to work on).",
+        "True song.wav",
+        "loaded 1",
+    ];
+    assert_eq!(said.lines().collect::<Vec<_>>(), expected, "{said}");
+    // The videogen pack with a file that is no picture.
+    let script = r#"import types
+from unittest.mock import MagicMock
+def broken(path):
+    raise OSError("cannot identify image file")
+sys.modules["numpy"], sys.modules["PIL"] = MagicMock(), types.SimpleNamespace(Image=types.SimpleNamespace(open=broken), ImageOps=None)
+try:
+    run.picture("notes.txt", 64, 64)
+except SystemExit as error:
+    print(error)
+"#;
+    let Some(said) = pack_helpers("videogen", script) else { return };
+    assert!(said.contains("This picture can't be read") && said.contains("notes.txt"), "{said}");
+}
+
+#[test]
 fn the_image_pack_finds_its_model_in_a_folder_with_brackets() {
     let folder = file("joEdit [4.1]");
     fs::create_dir_all(&folder).unwrap();

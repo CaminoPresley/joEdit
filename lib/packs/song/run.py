@@ -211,7 +211,7 @@ def use_model(models, name):
     if models["model"] == name:
         return
     if not os.path.isdir(os.path.join(CHECKPOINTS, MODELS[name])):
-        raise ValueError(f'The "{name}" song model is not installed. Run: joedit install song --extra {name}')
+        raise SystemExit(f'The "{name}" song model is not installed. Run: joedit install song --extra {name}')
     # Free the model in use first (ACE-Step only does this on NVIDIA), so two never share the memory.
     if models["model"]:
         import gc
@@ -232,7 +232,7 @@ def use_model(models, name):
         models["dit"].model = None
         import gc
         gc.collect()
-        raise ValueError(f'The "{name}" song model does not fit in this computer\'s free memory '
+        raise SystemExit(f'The "{name}" song model does not fit in this computer\'s free memory '
                          "(xl needs about 10 GB for itself). "
                          "Use --model turbo or sft, or close other programs.")
     if not ok:
@@ -283,10 +283,10 @@ def seed_everything(seed, device):
 
 
 def instrumental_form(duration):
-    """Section tags for an instrumental of this length: a form for the model to follow."""
-    if duration < 25:
+    """Section tags for an instrumental of this length (joEdit asks for 5 s more than the song gets): a form for the model to follow."""
+    if duration < 30:
         return "[Instrumental]"
-    parts = ["Intro", "Verse", "Chorus", "Outro"] if duration < 50 else ["Intro", "Verse", "Chorus", "Verse", "Chorus", "Bridge", "Chorus", "Outro"]
+    parts = ["Intro", "Verse", "Chorus", "Outro"] if duration < 55 else ["Intro", "Verse", "Chorus", "Verse", "Chorus", "Bridge", "Chorus", "Outro"]
     return "\n\n".join(f"[{part}]\n[Instrumental]" for part in parts)
 
 
@@ -296,9 +296,9 @@ def make(models, args, progress):
 
     name = args.model or ("base" if args.task == "sing" else "turbo")
     if args.task == "sing" and name != "base":
-        raise ValueError("sing uses the base model (the only one that adds a track to existing music).")
+        raise SystemExit("sing uses the base model (the only one that adds a track to existing music).")
     if args.task != "song" and not args.source:
-        raise ValueError(f"{args.task} needs --source (the music to work on).")
+        raise SystemExit(f"{args.task} needs --source (the music to work on).")
     if models["model"] != name:
         progress(phase=f"loading the {name} model")
         use_model(models, name)

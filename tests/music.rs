@@ -848,6 +848,38 @@ fn a_song_mended_in_the_middle_is_the_original_everywhere_else() {
 }
 
 #[test]
+fn a_song_has_exactly_the_length_asked_for_and_an_ending() {
+    // Songs came with the model's own silence at the end, up to 6 s of it.
+    fs::create_dir_all(&*DIR).unwrap();
+    // 25 s of a tone that stops at a moment, with or without a ring after it.
+    let ended = |name: &str, stop: f64, ring: f64| {
+        let side = format!("0.3*sin(2*PI*330*t)*if(lt(t,{stop}),1,{ring}*exp(-(t-{stop})))");
+        let sound = format!("aevalsrc=exprs='{side}|{side}':s=48000:d=25");
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &sound, &file(&format!("{name}-made.wav"))]);
+        let how = music::end_at(&file(&format!("{name}-made.wav")), &file(&format!("{name}.wav")), 20.0).unwrap();
+        let sound = sound::decode(&file(&format!("{name}.wav")), 0.0, None).unwrap().remove(0);
+        assert_eq!(sound.len(), 960_000, "{name}");
+        let level = move |from: f64, to: f64| {
+            let part = &sound[(from * 48000.0) as usize..(to * 48000.0) as usize];
+            (part.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / part.len() as f64).sqrt() / 0.3 * 2f64.sqrt()
+        };
+        (how, level)
+    };
+    // Still playing at 20 s: it fades out over the last 2 s, and is untouched before.
+    let (how, level) = ended("plays-on", 24.0, 0.0);
+    assert_eq!(how, "faded out over the last 2 s");
+    near(level(17.0, 18.0), 1.0, 0.01);
+    near(level(18.95, 19.05), 0.5, 0.02);
+    assert!(level(19.95, 20.0) < 0.01);
+    // Over at 18 s with a ring: that ring stays as it is.
+    let (how, level) = ended("rings-out", 18.0, 0.2);
+    assert_eq!(how, "by itself");
+    near(level(18.9, 19.1), 0.2 * (-1f64).exp(), 0.01);
+    // Over long before: said in the answer (the test below hears that from the program).
+    assert_eq!(ended("stops", 15.0, 0.0).0, "by itself");
+}
+
+#[test]
 fn many_notes_at_once_never_cut_a_sounding_note() {
     // One note held from the start; then 300 more at once (rustysynth alone stops the oldest note after 256).
     fs::create_dir_all(&*DIR).unwrap();
@@ -885,6 +917,8 @@ fn sing_and_repaint_explain_what_they_need() {
     assert!(model.stderr.contains("--model must be one of"), "{}", model.stderr);
     let takes = cli(&["music", "song", &file("x.wav"), "--prompt", "x", "--takes", "20"]);
     assert!(takes.stderr.contains("--takes is 1 to 8"), "{}", takes.stderr);
+    let endless = cli(&["music", "song", &file("x.wav"), "--prompt", "x", "--duration", "9000"]);
+    assert!(endless.stderr.contains("--duration is 1 to 600"), "{}", endless.stderr);
 }
 
 #[test]
@@ -916,8 +950,9 @@ fn song_makes_music_from_a_description() {
     if !has_pack("song") {
         return skip("song pack not installed");
     }
-    let result = ok_json(&["music", "song", &file("song.wav"), "--prompt", "calm acoustic guitar instrumental", "--duration", "10", "--seed", "1"]);
-    near(sound::info(&file("song.wav")).unwrap().duration, 10.0, 1.0);
+    let result = ok_json(&["music", "song", &file("song.wav"), "--prompt", "calm acoustic guitar instrumental", "--duration", "10.5", "--seed", "1"]);
+    near(sound::info(&file("song.wav")).unwrap().duration, 10.5, 0.001);
+    assert!(["by itself", "faded out over the last 1.05 s"].contains(&result["ending"].as_str().unwrap()), "{result}");
     assert_eq!(ok_json(&["listen", "loudness", &file("song.wav")])["verdict"], "good");
     assert!(result.get("seed").is_some());
 }
@@ -1796,7 +1831,7 @@ fn takes_keeps_every_take_to_choose_from() {
     let takes = result["takes"].as_array().unwrap();
     assert_eq!(takes.len(), 2, "{result}");
     for take in takes {
-        assert!(fs::metadata(take["file"].as_str().unwrap()).is_ok(), "{take}");
+        near(sound::info(take["file"].as_str().unwrap()).unwrap().duration, 10.0, 0.001);
         assert!(take.get("score").is_none() && take["mix"].is_array() && take["music"].is_array(), "{take}");
     }
     assert!(fs::metadata(file("takes.wav")).is_ok() && result["choose"].as_str().unwrap().contains("listen"));
