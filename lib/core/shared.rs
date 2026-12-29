@@ -1303,8 +1303,10 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
         if fps > 0.0 { fps } else { 30.0 }
     });
     // swscale's exact settings: colors are spread smoothly over the pixels (by default each 2x2 block keeps one color,
-    // which leaves steps along red and blue edges) and rounded right.
-    let exact = ":flags=bicubic+accurate_rnd+full_chroma_int";
+    // which leaves steps along red and blue edges) and rounded right. A frame that keeps its size only needs its colors
+    // spread, which bicublin does in half the time; a resized one is sharper with bicubic.
+    let kernel = if (width, height) == (video.width, video.height) { "bicublin" } else { "bicubic" };
+    let exact = format!(":flags={kernel}+accurate_rnd+full_chroma_int");
     let scale = if options.height.is_some() {
         format!("scale={width}:{height}:force_original_aspect_ratio=increase{exact},crop={width}:{height}")
     } else {

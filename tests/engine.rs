@@ -205,7 +205,7 @@ fn frames_are_the_same_as_the_processor_decodes() {
     let mut other = Vec::new();
     for video in videos {
         let raw = Command::new(FFMPEG.as_str())
-            .args(["-loglevel", "error", "-i", &video, "-vf", "scale=640:360:flags=bicubic+accurate_rnd+full_chroma_int,format=rgba", "-f", "rawvideo", "-"])
+            .args(["-loglevel", "error", "-i", &video, "-vf", "scale=640:360:flags=bicublin+accurate_rnd+full_chroma_int,format=rgba", "-f", "rawvideo", "-"])
             .output()
             .unwrap()
             .stdout;
