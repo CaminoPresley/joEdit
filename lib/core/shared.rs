@@ -430,6 +430,11 @@ impl Drop for Messages {
 // Messages files not deleted yet: deleted on Ctrl+C or `jobs cancel` too (see stop_now).
 static MESSAGE_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// Delete this half-made file when the program is stopped (Ctrl+C, `jobs cancel`).
+pub fn delete_when_stopped(file: &Path) {
+    MESSAGE_FILES.lock().unwrap_or_else(|e| e.into_inner()).push(file.to_path_buf());
+}
+
 fn program_path(program: &str) -> String {
     match program {
         "ffmpeg" => FFMPEG.clone(),
@@ -637,11 +642,16 @@ fn cut_off(input: &str, data: &Probe, held: &Held) -> Option<String> {
 // Fails when a video or sound that is about to be edited in place is cut off: the edit would take the place of what can
 // perhaps still be saved.
 fn may_be_replaced(file: &str) -> Result<()> {
-    let Some(data) = probe(file).ok().filter(|data| data.duration() > 0.0 && (data.video().is_some() || data.audio().is_some())) else { return Ok(()) };
-    if let Some(cut) = cut_off(file, &data, &packets_of(file, &data)?) {
+    if let Some(cut) = how_cut_off(file)? {
         bail!("\"{file}\" is damaged: {cut}, so it is not replaced. {CLI} video convert <file> <new.mp4> keeps what can be read.");
     }
     Ok(())
+}
+
+/// How a video or sound is cut off (a download that stopped), or None when it is whole.
+pub fn how_cut_off(file: &str) -> Result<Option<String>> {
+    let Some(data) = probe(file).ok().filter(|data| data.duration() > 0.0 && (data.video().is_some() || data.audio().is_some())) else { return Ok(None) };
+    Ok(cut_off(file, &data, &packets_of(file, &data)?))
 }
 
 /// Where the picture of a file really ends, whatever it says, in seconds from its start. That a file is cut off is told, as
@@ -2718,7 +2728,8 @@ pub fn to_srgb(picture: &mut RgbaImage, icc: &[u8]) {
 pub fn save_picture(picture: &RgbaImage, output: &str, quality: u32) -> Result<()> {
     use image::ImageEncoder;
     let kind = output.rsplit('.').next().unwrap_or("").to_lowercase();
-    let file = || -> Result<std::io::BufWriter<fs::File>> { Ok(std::io::BufWriter::new(fs::File::create(output)?)) };
+    // In memory first, and then to the disk in one go: a write that fails (a full disk) is an error, never half a picture.
+    let mut file = std::io::Cursor::new(Vec::new());
     let (width, height) = picture.dimensions();
     match kind.as_str() {
         "jpg" | "jpeg" => {
@@ -2729,23 +2740,25 @@ pub fn save_picture(picture: &RgbaImage, output: &str, quality: u32) -> Result<(
                 image::Rgb([over(r), over(g), over(b)])
             });
             let quality = if quality == 0 { 90 } else { quality.min(100) } as u8;
-            image::codecs::jpeg::JpegEncoder::new_with_quality(file()?, quality).encode_image(&flat)?;
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, quality).encode_image(&flat)?;
         }
-        "png" => image::codecs::png::PngEncoder::new(file()?).write_image(picture, width, height, image::ExtendedColorType::Rgba8)?,
+        "png" => image::codecs::png::PngEncoder::new(&mut file).write_image(picture, width, height, image::ExtendedColorType::Rgba8)?,
         "avif" => {
             let quality = if quality == 0 { 60 } else { quality.min(100) } as u8;
-            image::codecs::avif::AvifEncoder::new_with_speed_quality(file()?, 6, quality).write_image(picture, width, height, image::ExtendedColorType::Rgba8)?;
+            image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut file, 6, quality).write_image(picture, width, height, image::ExtendedColorType::Rgba8)?;
         }
-        "tif" | "tiff" => picture.save_with_format(output, image::ImageFormat::Tiff)?,
-        "gif" => picture.save_with_format(output, image::ImageFormat::Gif)?,
-        "webp" => write_webp(picture, output, quality)?,
-        _ => with_temp_dir(|folder| {
-            let png = file_in(folder, "picture.png");
-            picture.save_with_format(&png, image::ImageFormat::Png)?;
-            ffmpeg(&strings!["-i", png, "-frames:v", 1, output])
-        })?,
+        "tif" | "tiff" => picture.write_to(&mut file, image::ImageFormat::Tiff)?,
+        "gif" => picture.write_to(&mut file, image::ImageFormat::Gif)?,
+        "webp" => return write_webp(picture, output, quality),
+        _ => {
+            return with_temp_dir(|folder| {
+                let png = file_in(folder, "picture.png");
+                save_picture(picture, &png, 0)?;
+                ffmpeg(&strings!["-i", png, "-frames:v", 1, output])
+            });
+        }
     }
-    Ok(())
+    fs::write(output, file.into_inner()).with_context(|| format!("Could not write {output}"))
 }
 
 /// Save a picture as a lossy .webp with libwebp (the encoder and settings of `cwebp -q 90`, with its SIMD code,
@@ -3425,7 +3438,7 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
     let name = argv.first().map(String::as_str);
     let given = argv.get(1..).unwrap_or_default();
     let Some(command) = name.and_then(|name| commands.get(name)) else {
-        let unknown = name.filter(|name| *name != "help");
+        let unknown = name.filter(|name| !["help", "--help", "-h"].contains(name));
         if let Some(name) = unknown {
             let names: Vec<&str> = commands.keys().copied().collect();
             let guess = closest(name, &names).map(|g| format!(" Did you mean \"{g}\"?")).unwrap_or_default();
@@ -3469,6 +3482,10 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
         if produces_file && !args.positional.is_empty() && args.positional.len() < files.len() {
             let what = if args.positional.len() + 1 == files.len() { "Missing output path" } else { "Missing files" };
             bail!("{what}: this command takes {}, and got only \"{}\".", files.join(" "), args.positional.join("\" \""));
+        }
+        // One too many, and the command would write over an input.
+        if produces_file && args.positional.len() > files.len() && !command.usage.contains("[more inputs...]") {
+            bail!("Too many files: this command takes {}, and got \"{}\".", files.join(" "), args.positional.join("\" \""));
         }
         // An output format joEdit cannot write: say so now, not after the work is done.
         if let Some(output) = &output {
@@ -3519,6 +3536,10 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
         }
         if let (Some(temporary), Some(output), Some(target)) = (&temporary, &output, &target) {
             if Path::new(temporary).exists() {
+                // The file keeps who may read and write it. (Windows keeps that with the folder.)
+                if let Some(now) = fs::metadata(target).ok().filter(|_| cfg!(unix)) {
+                    let _ = fs::set_permissions(temporary, now.permissions());
+                }
                 move_into_place(temporary, target, || same_bytes(temporary, target))?;
                 forget_probe(Path::new(target));
             }
@@ -3662,7 +3683,7 @@ fn is_picture_row(output: &str) -> bool {
 }
 
 // The file a path names: a symbolic link is followed to the file it points at (even one not made yet).
-fn link_target(path: &str) -> String {
+pub fn link_target(path: &str) -> String {
     let mut at = PathBuf::from(path);
     for _ in 0..40 {
         let is_link = fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink());
@@ -3943,7 +3964,7 @@ pub fn list_jobs() -> Vec<Value> {
         .map(|mut job| {
             // pid 0: the job's program is still starting (given a minute before it counts as failed).
             let starting = job["pid"] == 0 && fs::metadata(entry_path(&job)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(60));
-            if job["state"] == "running" && !starting && !is_running(&job["pid"]) {
+            if job["state"] == "running" && !starting && !is_job_running(&job) {
                 // It may have finished between reading its file and looking for its program: read it once more.
                 match read_json_quietly(entry_path(&job)) {
                     Some(done) if done["state"] != "running" => job = done,
@@ -3967,6 +3988,16 @@ pub fn list_jobs() -> Vec<Value> {
     };
     jobs.sort_by_key(|job| std::cmp::Reverse(started(job)));
     jobs
+}
+
+// Whether a job's own program still runs. The system gives the id of a program that has ended to a new one: one that started
+// well after the job did is a stranger, which `jobs cancel` must not stop.
+fn is_job_running(job: &Value) -> bool {
+    let Some(pid) = job["pid"].as_u64().filter(|_| is_running(&job["pid"])).map(|pid| sysinfo::Pid::from_u32(pid as u32)) else { return false };
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    let begun = system.process(pid).map_or(0, |program| program.start_time().saturating_sub(60) * 1000);
+    job["started"].as_str().is_none_or(|started| iso_time(begun).as_str() <= started)
 }
 
 // A job's file, from its id.
@@ -4862,6 +4893,7 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
             "read",
             AiModel {
                 revision: "b8f84f0b80c529de40b4fbb3544b84fa7233a513",
+                sums: &["5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634", "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1"],
                 with: &["read-boxes"],
                 ..model("PaddlePaddle/PP-OCRv6_small_rec_onnx", strings!["inference.onnx", "inference.yml"], "look read, look watch, look index, look review: read the text in pictures and video, with where it is, in 50 languages (PP-OCRv6). 31 MB", "Apache-2.0")
             },
@@ -4870,6 +4902,7 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
             "read-boxes",
             AiModel {
                 revision: "28fe5895c24fd108c19eb3e8479f4ab385fbfc62",
+                sums: &["d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e"],
                 ..model("PaddlePaddle/PP-OCRv6_small_det_onnx", strings!["inference.onnx"], "look read: where the lines of text are (installed with read). 10 MB", "Apache-2.0")
             },
         ),

@@ -716,7 +716,11 @@ fn contents_of(file: &str) -> String {
         return sum.clone();
     }
     let sum = sha256_of(Path::new(file)).unwrap_or_default();
-    KNOWN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, sum.clone());
+    // Not for a file written just now: a system's clock for files goes in steps (4 ms on Linux), and another write in the same
+    // step would look like this one.
+    if time.elapsed().is_ok_and(|age| age.as_millis() > 100) {
+        KNOWN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, sum.clone());
+    }
     sum
 }
 

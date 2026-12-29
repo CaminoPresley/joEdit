@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use joedit::core::shared::{
-    ASSETS, VERSION, add_on_matches, arch, audiocpp_build, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
+    ASSETS, FFMPEG, VERSION, add_on_matches, arch, audiocpp_build, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
     sha256_of, unpack_archive, unpack_asset_zip,
 };
 use std::fs;
@@ -48,6 +48,63 @@ fn name_equals_value_works_like_name_value() {
     setup();
     let result = ok_json(&["picture", "resize", &file("in.png"), &file("eq.png"), "--width=100"]);
     assert_eq!(result["made"]["width"], 100);
+}
+
+#[test]
+fn check_finds_a_file_that_was_cut_off_and_help_is_no_error() {
+    let (whole, half) = (file("check-whole.mp4"), file("check-half.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=6", "-f", "lavfi", "-i", "sine=d=6", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", &whole]);
+    let bytes = fs::read(&whole).unwrap();
+    fs::write(&half, &bytes[..bytes.len() / 2]).unwrap();
+    let damaged = |file: &str| ok_json(&["check", file])["problems"].to_string().contains("the file is damaged");
+    assert!(damaged(&half) && !damaged(&whole));
+    for args in [&["--help"][..], &["help"], &["video", "--help"], &["video", "trim", "--help"]] {
+        assert_eq!(cli(args).code, 0, "{args:?}");
+    }
+    assert_eq!(cli(&["nonsense"]).code, 1);
+}
+
+#[test]
+fn one_file_too_many_is_refused_and_no_input_is_written_over() {
+    setup();
+    let input = file("one-too-many.mp4");
+    fs::copy(file("in.mp4"), &input).unwrap();
+    let run = cli(&["video", "frame", &input, &input, &file("one-too-many.png"), "--time", "1"]);
+    assert!(run.code == 1 && run.stderr.contains("Too many files"), "{}", run.stderr);
+    assert!(fs::read(&input).unwrap() == fs::read(file("in.mp4")).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_edit_in_place_keeps_the_permissions_and_a_full_disk_keeps_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    setup();
+    let picture = file("private.png");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=400x300", "-frames:v", "1", &picture]);
+    fs::set_permissions(&picture, fs::Permissions::from_mode(0o600)).unwrap();
+    ok(&["picture", "resize", &picture, &picture, "--width", "300"]);
+    assert_eq!(fs::metadata(&picture).unwrap().permissions().mode() & 0o777, 0o600);
+    // No file may be bigger than 1 KB, as on a disk that is full.
+    let before = fs::read(&picture).unwrap();
+    let limited = format!("trap '' XFSZ; ulimit -f 1; exec {} picture resize {} {} --width 299", quoted(env!("CARGO_BIN_EXE_joedit")), quoted(&picture), quoted(&picture));
+    let run = std::process::Command::new("bash").args(["-c", &limited]).env("JOEDIT_HOME", lib()).output().unwrap();
+    assert!(!run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+    assert!(fs::read(&picture).unwrap() == before);
+}
+
+#[test]
+fn cancelling_a_job_whose_program_is_long_gone_stops_nobody_else() {
+    setup();
+    // The id of the job's program now belongs to another one, which has just started.
+    let mut stranger = std::process::Command::new(&*FFMPEG).args(["-loglevel", "error", "-re", "-f", "lavfi", "-i", "anullsrc", "-t", "60", "-f", "null", "-"]).stdin(std::process::Stdio::null()).spawn().unwrap();
+    let job = serde_json::json!({ "id": "2026-01-01-old", "command": "video trim", "state": "running", "started": "2026-01-01T10:00:00.000Z", "pid": stranger.id() });
+    fs::create_dir_all(jobs_folder()).unwrap();
+    fs::write(jobs_folder().join("2026-01-01-old.json"), job.to_string()).unwrap();
+    let cancelled = ok_json(&["jobs", "cancel", "2026-01-01-old"])["job"].clone();
+    let still_runs = stranger.try_wait().unwrap().is_none();
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    assert!(still_runs && cancelled["state"] == "failed", "{cancelled}");
 }
 
 #[test]

@@ -1011,6 +1011,7 @@ pub fn batch(folder: &str, out_folder: &str, options: &BatchOptions) -> Result<A
         // link to an original, an earlier result) is replaced, never written through, and a failed picture
         // leaves the old file as it was.
         let temporary = file_in(out_folder, &format!(".joedit-{}-{base}.{}", random_id(6), extension(&output)));
+        delete_when_stopped(Path::new(&temporary));
         let saved = save_picture(&picture, &temporary, quality as u32).and_then(|()| Ok(std::fs::rename(&temporary, &output)?));
         if let Err(error) = saved {
             let _ = std::fs::remove_file(&temporary);

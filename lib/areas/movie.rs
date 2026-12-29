@@ -2013,9 +2013,12 @@ impl Footage {
         let file_start = probed.format.start_time.unwrap_or(0.0);
         let late = lateness(stream, &probed);
         let unlisted = play.from > 0.0 && no_key_list(&probed);
-        let (seek, times) = match unlisted && late <= play.from {
-            true => reading_from_key(play.file, stream, play.from, file_start)?,
-            false => reading_from(play.from, late, file_start),
+        let (seek, times) = if play.from > 0.0 && video::is_raw(&probed) {
+            (Vec::new(), format!("PTS-STARTPTS-{}/TB", num(play.from))) // ffmpeg cannot jump in it
+        } else if unlisted && late <= play.from {
+            reading_from_key(play.file, stream, play.from, file_start)?
+        } else {
+            reading_from(play.from, late, file_start)
         };
         let mut args = strings!["-hide_banner", "-loglevel", "error"];
         let mut filters = Vec::new();

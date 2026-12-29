@@ -273,6 +273,9 @@ pub fn check(file: &str, moments: Option<PictureMoments>) -> Result<Report> {
     let mut problems = Vec::new();
     let mut notes = Vec::new();
     let span = |start: f64, end: f64| Some(format!("{}-{}", format_time(start), format_time(end)));
+    if let Some(cut) = how_cut_off(file)? {
+        problems.push(Problem { problem: format!("the file is damaged: {cut}"), at: None, fix: format!("get the file again, or keep what can be read: {CLI} video convert {} fixed.mp4", json_text(&file)) });
+    }
 
     // The picture, the sound's loudness and its silences are read at the same time (each is a full pass over the file).
     let (moments, sound) = std::thread::scope(|scope| {
@@ -754,7 +757,7 @@ pub fn run_joedit(argv: &[String]) -> i32 {
         return 1;
     }
     let mut code = 0;
-    if !first.is_empty() && first != "help" {
+    if !first.is_empty() && !["help", "--help", "-h"].contains(&first) {
         let mut names: Vec<&str> = areas.iter().map(|(name, _)| *name).collect();
         names.extend(tools.keys().copied());
         names.push("guide");

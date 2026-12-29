@@ -47,6 +47,14 @@ pub struct VideoInfo {
     pub picture_duration: f64, // how long the picture lasts (the sound can be longer); 0 when unknown
     #[serde(skip)]
     pub steady: Option<(Vec<String>, String)>, // see shared's steady_size
+    #[serde(skip)]
+    pub raw: bool, // see is_raw
+}
+
+/// Raw H.264 or H.265: pictures without times. ffmpeg cannot jump in it or copy it into a file that has times; decoded, its
+/// pictures get them.
+pub fn is_raw(data: &Probe) -> bool {
+    ["h264", "hevc"].contains(&data.format.format_name.as_str())
 }
 
 // Frame rates are kept exact and only rounded when shown (JSON).
@@ -119,7 +127,7 @@ pub fn info(input: &str) -> Result<VideoInfo> {
     let data = probe(input)?;
     let video = data.video();
     // (Raw H.264 and H.265 have no times, so their average is made up, and H.264 counts two steps for every picture.)
-    let raw = ["h264", "hevc"].contains(&data.format.format_name.as_str());
+    let raw = is_raw(&data);
     let rate = video.map(|v| if raw { raw_rate(v) } else { v.r_frame_rate.clone() }).filter(|r| fraction(r) > 0.0).unwrap_or_else(|| "0/1".to_string());
     let fps = fraction(&rate);
     // A live recording or a piped file does not say how long it is: its last packet does.
@@ -141,6 +149,7 @@ pub fn info(input: &str) -> Result<VideoInfo> {
         channels: data.audio().and_then(|a| a.channels).unwrap_or(0),
         picture_duration: video.and_then(|v| v.duration).unwrap_or(0.0),
         steady: video.and_then(steady_size),
+        raw,
         rate,
     })
 }
@@ -290,8 +299,8 @@ fn sound_map(output: &str) -> Vec<String> {
 
 // True when the picture can be copied as it is into this output (nothing changes in it).
 fn picture_fits(source: &VideoInfo, output: &str) -> bool {
-    if source.hdr || source.vfr || source.pix_fmt.contains("10") || source.pix_fmt.starts_with("yuv444") || source.pix_fmt.starts_with("yuv422") {
-        return false; // re-encoded so every player can play it
+    if source.raw || source.hdr || source.vfr || source.pix_fmt.contains("10") || source.pix_fmt.starts_with("yuv444") || source.pix_fmt.starts_with("yuv422") {
+        return false; // re-encoded so every player can play it (and a raw one because it has no times to copy)
     }
     let codec = source.codec.as_str();
     if has_extension(output, &["mkv"]) {
@@ -926,17 +935,21 @@ pub fn frame(input: &str, output: &str, time: f64) -> Result<()> {
     let frame_length = 1.0 / if source.fps > 0.0 { source.fps } else { 30.0 };
     // The picture can end before the sound: past its end, its last frame is the answer.
     let end = if source.picture_duration > 0.0 { source.picture_duration.min(duration) } else { duration };
+    // A raw stream is read from its beginning: ffmpeg cannot jump in it.
+    let from = |time: f64| if source.raw { (Vec::new(), format!("setpts=PTS-STARTPTS,trim=start={time},{chain}")) } else { (strings!["-ss", time], chain.clone()) };
     if time > end - 1.5 * frame_length {
         // The last frame: decode the last second and keep overwriting the picture, so the final one stays.
+        let (seek, chain) = from((end - 1.0).max(0.0));
         let shown = strings!["-map", "0:v:0", "-vf", chain, "-update", "1", output];
-        ffmpeg(&[strings!["-ss", (end - 1.0).max(0.0)], reads(&source, input), shown].concat())?;
+        ffmpeg(&[seek, reads(&source, input), shown].concat())?;
     } else {
+        let (seek, chain) = from(time);
         let mut shown = strings!["-map", "0:v:0", "-vf", chain, "-frames:v", "1", "-update", "1"];
         if has_extension(output, &["png"]) {
             shown.extend(strings!["-compression_level", "1"]); // the command takes half the time, the file is 20% bigger
         }
         shown.push(output.to_string());
-        ffmpeg(&[strings!["-ss", time], reads(&source, input), shown].concat())?;
+        ffmpeg(&[seek, reads(&source, input), shown].concat())?;
     }
     if fs::metadata(output).map(|m| m.len()).unwrap_or(0) == 0 {
         bail!("There is no frame at --time {time} (the picture ends earlier). Try a smaller --time.");
@@ -2553,8 +2566,16 @@ fn save_cut_transcript(heard: &Heard, ranges: &[[f64; 2]], length: f64, output: 
     if let Some(folder) = Path::new(output).parent().filter(|f| !f.as_os_str().is_empty()) {
         fs::create_dir_all(folder)?;
     }
-    fs::write(output, json_pretty(&listen::transcript_json(&transcript, length)))?;
-    Ok(())
+    write_text_file(output, &json_pretty(&listen::transcript_json(&transcript, length)))
+}
+
+// --transcript-out must not be the video or sound itself: it would be gone.
+fn check_transcript_out(input: &str, output: &str, transcript: Option<&str>) -> Result<()> {
+    let place = |file: &str| std::path::absolute(link_target(file)).ok();
+    match transcript {
+        Some(file) if same_file(file, input) || place(file) == place(&final_output(output)) => bail!("--transcript-out \"{file}\" is the video or sound itself. Give the transcript a name of its own, like cut.json."),
+        _ => Ok(()),
+    }
 }
 
 // ---------- Cutting and framing ----------
@@ -2584,6 +2605,7 @@ pub fn remove_silence_with(input: &str, output: &str, min: f64, db: f64, pad: f6
     if words.transcript.is_some() && words.output.is_none() {
         bail!("--transcript goes with --transcript-out (where to save it for the cut file).");
     }
+    check_transcript_out(input, output, words.output.as_deref())?;
     let heard = match &words.output {
         Some(_) => Some(with_temp_dir(|folder| transcript_words(input, folder, words.transcript.as_deref(), words.model.as_deref(), ""))?),
         None => None,
@@ -2880,6 +2902,7 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
     if !details.has_audio {
         bail!("This file has no sound to find words in.");
     }
+    check_transcript_out(input, output, options.transcript_out.as_deref())?;
     let language = options.language.as_deref().map(listen::whisper_language_code).transpose()?;
     let mut heard = with_temp_dir(|folder| transcript_words(input, folder, options.transcript.as_deref(), options.model.as_deref(), language.as_deref().unwrap_or("")))?;
     heard.language = language.or(heard.language);
@@ -2936,7 +2959,8 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
             Some([start, end]) => start.max((end - 0.03).min(start + LONGEST_PAUSE)),
             None if next.is_finite() => {
                 let near = next.min(word.end + 0.5); // (what comes later is somebody the transcript does not have)
-                quietest(&audio, word.end.min(next) - 0.03, near, near - 0.01)
+                // (Not in the quiet the word itself begins with: some transcripts end a word as soon as it starts.)
+                quietest(&audio, (word.end - 0.03).max(word.start + 0.1).min(next - 0.03), near, near - 0.01)
             }
             None => word.end,
         };

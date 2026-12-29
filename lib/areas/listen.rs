@@ -1077,7 +1077,8 @@ fn align_words(words: &[Word], audio: &[f32], parts: &[[usize; 2]]) -> Vec<Word>
         pause_before[pairs[at].gap] = Some(pauses[pairs[at].pause]);
         at = pairs[at].before;
     }
-    // A pause moves the words on both sides of it; without one, a word that ends just before the next runs up to it.
+    // A pause moves the words on both sides of it; without one, a word that ends just before the next runs up to it (the
+    // speech model can end a drawn-out "um" as soon as it starts).
     let mut aligned = words.to_vec();
     for k in 0..n {
         if let Some([_, end]) = pause_before[k] {
@@ -1086,7 +1087,7 @@ fn align_words(words: &[Word], audio: &[f32], parts: &[[usize; 2]]) -> Vec<Word>
         let next = words.get(k + 1).map(|w| w.start);
         aligned[k].end = match (pause_before[k + 1], next) {
             (Some([start, _]), _) => start,
-            (None, Some(next)) if next - words[k].end < 0.25 => next,
+            (None, Some(next)) if next - words[k].end < 0.5 => next,
             _ => words[k].end,
         };
     }

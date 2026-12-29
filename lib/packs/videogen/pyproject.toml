@@ -1,7 +1,7 @@
 [project]
 name = "joedit-videogen"
 version = "0.4.0"
-description = "Video clips from a picture, a first and last picture, or a description (Wan 2.2, Apache-2.0). Runs on Apple Silicon (MLX) and NVIDIA GPUs from 8 GB; 14 GB of models on a Mac, 24 GB on NVIDIA; --extra 14b adds the better model for pictures (21 GB)."
+description = "Video clips from a picture, a first and last picture, or a description (Wan 2.2, Apache-2.0; on NVIDIA with the small decoder TAEHV, MIT). Runs on Apple Silicon (MLX) and NVIDIA GPUs from 8 GB; 14 GB of models on a Mac, 24 GB on NVIDIA; --extra 14b adds the better model for pictures (21 GB)."
 requires-python = ">=3.11,<3.13"
 dependencies = [
   "huggingface-hub",

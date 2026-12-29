@@ -1509,7 +1509,7 @@ fn with_ffmpeg(name: &str, script: &str) -> String {
     fs::create_dir_all(&programs).unwrap();
     fs::create_dir_all(format!("{home}/packs")).unwrap();
     fs::write(format!("{home}/packs/joedit_pack.py"), "").unwrap();
-    fs::write(format!("{programs}/ffmpeg"), format!("#!/bin/sh\n{script}\nexec \"{}\" \"$@\"\n", *FFMPEG)).unwrap();
+    fs::write(format!("{programs}/ffmpeg"), format!("#!/usr/bin/env bash\n{script}\nexec \"{}\" \"$@\"\n", *FFMPEG)).unwrap();
     fs::set_permissions(format!("{programs}/ffmpeg"), fs::Permissions::from_mode(0o755)).unwrap();
     symlink(FFPROBE.as_str(), format!("{programs}/ffprobe")).unwrap();
     home
@@ -1570,6 +1570,7 @@ fn not_even_a_short_sound_loses_its_end() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_sound_whose_file_guesses_its_length_is_never_cut_short() {
     // An MP3 with a changing bitrate that does not say so guesses its length (here half a second less), and a piped FLAC
     // says none.

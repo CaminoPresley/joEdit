@@ -328,6 +328,9 @@ fn a_movie_can_use_composed_music_and_cut_on_its_beat() {
 
 #[test]
 fn a_movie_with_more_tracks_than_a_mid_file_holds_renders_again_from_its_cache() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
     let tracks: Vec<Value> = (0..16).map(|n| json!({ "instrument": "pluck", "notes": [[50 + n, 0, 1]] })).collect();
     write_json("dense16.json", &json!({ "tempo": 120, "bars": 2, "tracks": tracks }));
     write_json(
