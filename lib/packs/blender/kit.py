@@ -299,6 +299,8 @@ def load(path, size=2.0, location=(0, 0, 0)):
     importers = {"glb": ops.import_scene.gltf, "gltf": ops.import_scene.gltf, "obj": ops.wm.obj_import, "fbx": ops.import_scene.fbx, "stl": ops.wm.stl_import, "ply": ops.wm.ply_import}
     if kind not in importers:
         raise ValueError(f"Can't load .{kind} models. Use .glb, .gltf, .obj, .fbx, .stl or .ply")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"There is no model at {path}")
     with contextlib.redirect_stdout(io.StringIO()):  # its log is not the script's output
         importers[kind](filepath=path)
     parts = [o for o in bpy.data.objects if o not in before]

@@ -53,7 +53,7 @@ def run_script():
     # The script's print() output goes to a file that joEdit shows (Blender's own log is not shown).
     with open(settings["printed"], "w", encoding="utf8") as printed, contextlib.redirect_stdout(printed):
         try:
-            exec(compile(open(script, encoding="utf8").read(), script, "exec"), scope)
+            exec(compile(open(script, encoding="utf-8-sig").read(), script, "exec"), scope)
         except Exception as error:
             # Show the error from the scene script itself (skipping this file's line), then stop.
             lines = traceback.format_exception(type(error), error, error.__traceback__.tb_next)
@@ -331,6 +331,13 @@ def make_passes(frames, wanted):
 # ---------- check: a look at the whole scene before the long render ----------
 
 
+def is_black(path):
+    """True if a finished picture shows nothing at all: every pixel (nearly) black."""
+    import OpenImageIO as oiio
+
+    return oiio.ImageBuf(path).get_pixels(oiio.FLOAT)[..., :3].max() < 0.02
+
+
 def check(result):
     """Pictures for the check sheet (first, middle and last frame, clay, from above, from the left) and the seconds a
     finished frame takes."""
@@ -352,6 +359,8 @@ def check(result):
     each = render_to(os.path.join(folder, "middle.png"))
     result["secondsPerFrame"] = round(each, 2)
     result["secondsToRenderAll"] = round(before + each * scene.frame_end * 1.03)  # and a little to make the video
+    if is_black(os.path.join(folder, "middle.png")):
+        result["scene"]["faults"].append({"code": "black", "level": "P1", "at": round((middle - 1) / settings["fps"], 2), "evidence": "the middle frame is completely black", "fix": "no light reaches what the camera sees: light it with rig(\"soft_product\") or a softbox()"})
     render.resolution_percentage = small
     # Clay views: through the camera, straight down (the camera's side at the bottom), and from the left.
     render.engine = "CYCLES"

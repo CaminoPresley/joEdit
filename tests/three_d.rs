@@ -308,6 +308,9 @@ fn check_reports_what_looks_wrong_and_stays_quiet_when_nothing_is() {
     assert_eq!(codes, ["floating"]);
     let codes = check("away", "shape(\"cube\", location=(0, 0, 0.5))\nground()\ncamera((0, -5, 1), (0, -20, 1))\n");
     assert_eq!(codes, ["behind-camera"]);
+    // (Starting with the mark that Windows' editors put before UTF-8.)
+    let codes = check("unlit", "\u{feff}shape(\"cube\")\nshoot()\nsky(\"#000000\")\nfor light in [o for o in bpy.context.scene.objects if o.type == \"LIGHT\"]:\n    bpy.data.objects.remove(light)\nsoftbox((0, -5, 3), (0, 0, 0), 0)\n");
+    assert_eq!(codes, ["black"]);
 }
 
 #[test]
@@ -321,7 +324,7 @@ fn every_rig_and_every_surface_works_and_mistakes_name_the_choices() {
     let (scene, picture) = (file("all3d.py"), file("all3d.png"));
     let result = ok_json(&[&["3d", "render", &scene, &picture][..], &small].concat());
     assert_eq!(result["printed"], serde_json::json!(["True 13"]));
-    for (line, says) in [("rig(\"disco\")", "dark_product"), ("shape(\"cube\", material=surface(\"plush\"))", "velvet"), ("asset(\"chair_that_is_not\")", "3d assets"), ("shape(\"cube\")\nshoot(move=\"zoom\")", "push_in")] {
+    for (line, says) in [("rig(\"disco\")", "dark_product"), ("shape(\"cube\", material=surface(\"plush\"))", "velvet"), ("asset(\"chair_that_is_not\")", "3d assets"), ("load(\"nope.glb\")", "There is no model at"), ("shape(\"cube\")\nshoot(move=\"zoom\")", "push_in")] {
         fs::write(file("wrong3d.py"), format!("shape(\"sphere\")\n{line}\n")).unwrap();
         let wrong = cli(&["3d", "render", &file("wrong3d.py"), &file("x.png")]);
         assert!(wrong.code == 1 && wrong.stderr.contains(says), "{line}: {}", wrong.stderr);
