@@ -45,6 +45,190 @@ fn speak_with_kokoro_in_english_and_spanish() {
 }
 
 #[test]
+fn numbers_signs_and_short_forms_are_read_as_a_narrator_says_them() {
+    for (text, said) in [
+        ("Dr. Smith lives on St. James St. now.", "Doctor Smith lives on Saint James Street now."),
+        ("He lives on Baker St. She left.", "He lives on Baker Street. She left."),
+        ("Prof. Miller met Gov. Clark and Sam Smith Jr. on Mt. Everest.", "Professor Miller met Governor Clark and Sam Smith Junior on Mount Everest."),
+        ("It costs $2.5M, or $1,250.50 a month.", "It costs 2 point 5 million dollars, or 1250 dollars and 50 cents a month."),
+        ("It costs $.99 on 5th Ave.", "It costs 99 cents on 5th Avenue."),
+        ("Pay €20 now, then $5/month.", "Pay 20 euros now, then 5 dollars per month."),
+        ("Meet me at 10:30 am on 12/29/2026.", "Meet me at 10 30 AM on December 29th, 20 26."),
+        ("It starts on 2027-01-01.", "It starts on January 1st, 20 27."),
+        ("5kg at 60 mph, -3°C outside", "5 kilograms at 60 miles per hour, minus 3 degrees Celsius outside"),
+        ("I ran a 5 km race, 5 km in all.", "I ran a 5 kilometer race, 5 kilometers in all."),
+        ("A 5 to 10 km walk for ages 5–7.", "A 5 to 10 kilometer walk for ages 5 to 7."),
+        ("Mix 1/2 cup of milk, 1 1/2 cups of flour.", "Mix one half cup of milk, 1 and a half cups of flour."),
+        ("Call 212-555-0142.", "Call 2 1 2, 5 5 5, 0 1 4 2."),
+        ("+44 20 7946 0958 in 1984", "4 4, 2 0, 7 9 4 6, 0 9 5 8 in 19 84"),
+        ("Go to www.example.com/start", "Go to W W W dot example dot com slash start"),
+        ("Mail joe@example.org.", "Mail joe at example dot org."),
+        ("Henry VIII, Chapter IV", "Henry the 8th, Chapter 4"),
+        ("He and/or she codes in C# at 1920x1080.", "He and or she codes in C sharp at 19 20 by 1080."),
+    ] {
+        assert_eq!(voice::reading(text, "af_heart"), said);
+    }
+}
+
+#[test]
+fn what_may_mean_two_things_is_read_as_in_4_0() {
+    for text in [
+        "Please tell James I will be late.",
+        "I said no. 5 children agreed.",
+        "Run it in src/lib today.",
+        "Part 1/2 is here.",
+        "Meet on 5/6/99.",
+        "A V8 engine and 5m views on 5g.",
+        "The IV drip.",
+        "- red - yellow - green",
+        "Click File → Save.",
+        "Rev. B is out, for Gen. Z too.",
+        "She stopped.It was late.",
+        "Go to Baker St. Paul came.",
+        "He wrote to the Gov. Clark replied.",
+        "The 5 km run, 10 kg bags and 10 1/2 inch nails.",
+        "A 5 lb. bag.",
+        "A Boeing 737–800, Figure 2–3, and 9–11.",
+        "Meet at 5 am.",
+        // Each of these was once read worse than in 4.0.
+        "The TV ad reached 5 m viewers.",
+        "There are 5 m households in the region.",
+        "She scored 9/11 on the exam.",
+        "He answered 9/11 questions correctly.",
+        "The class read 9/11 chapters.",
+        "We will meet on 24/7 at noon.",
+        "The voters chose No. 5 ballots were blank.",
+        "He checked No. 5 people checked Yes.",
+        "Select No. 5 seconds later, try again.",
+        "You should answer No. 5 points are at stake.",
+        "May 1, 2, or 3 people join the tour?",
+        "Give Mar 4 tickets and Dan 2.",
+        "Use the word zuzzub in a sentence.",
+        "The word uzzub comes before apple.",
+    ] {
+        assert_eq!(voice::reading(text, "af_heart").replace('-', "."), text.replace('-', "."));
+    }
+    for (text, said) in [
+        ("My initials are E.g. and his are I.e.", "My initials are E-g- and his are I-e."),
+        ("The project will cost $1-2 million.", "The project will cost 1 dollar-2 million."),
+        ("It is a $5-10 million deal.", "It is a 5 dollars-10 million deal."),
+        ("John 3:08 says so.", "John 3 oh 8 says so."),
+        ("It measured 123.4567 meters.", "It measured 123 point 4 5 6 7 meters."),
+        ("Call 555-1234.", "Call 555 to 12 34."),
+    ] {
+        assert_eq!(voice::reading(text, "af_heart"), said);
+    }
+    // The other languages are left to espeak-ng, as in 4.0.
+    for (voice, text) in [
+        ("ef_dora", "La proporción es de 1:10."),
+        ("ef_dora", "Leí Juan 3:16 en voz alta."),
+        ("ef_dora", "El corredor terminó en 2:01."),
+        ("ff_siwis", "Le livre de J. M. Leclerc est arrivé."),
+        ("ff_siwis", "Le rapport est de 1:10."),
+        ("ff_siwis", "Lisez Jean 3:16 à haute voix."),
+        ("ff_siwis", "Le coureur a terminé en 2:01."),
+        ("if_sara", "Il rapporto è di 1:10."),
+        ("if_sara", "Leggi Giovanni 3:16 ad alta voce."),
+        ("if_sara", "Il corridore ha finito in 2:01."),
+        ("pf_dora", "A proporção é de 1:10."),
+        ("pf_dora", "Leia João 3:16 em voz alta."),
+        ("pf_dora", "O corredor terminou em 2:01."),
+    ] {
+        assert_eq!(voice::reading(text, voice), text);
+    }
+}
+
+#[test]
+fn a_film_keeps_the_sounds_of_4_0() {
+    let film = |text: &str| voice::film_sounds(&voice::reading(text, "af_heart"), "af_heart").unwrap();
+    assert_eq!(film("The housing opened (at 9)."), "ðə hˈaʊsɪŋ oʊpənˈɛd «æt nˈaɪn».");
+    assert_eq!(film("Prices start at $5/month."), "pɹˈaɪsᵻz stˈɑːɹt æt fˈaɪv dˈɑːlɚz pɚ mˈʌnθ.");
+}
+
+#[test]
+fn words_have_the_sounds_kokoro_learned() {
+    let us = |text: &str| voice::sounds(&voice::reading(text, "af_heart"), "af_heart").unwrap();
+    // From the list of words, also with an ending; the sentence around them stays as it was.
+    assert_eq!(us("The housing opened."), "ðə hˈWzɪŋ ˈOpᵊnd.");
+    // Words that are written the same, told apart by the words beside them.
+    for (text, sounds) in [
+        ("I use it.", "I jˈuz ɪt."),
+        ("They make use of it.", "ðA mˌAk jˈus ʌv ɪt."),
+        ("They live here.", "ðA lˈɪv hˈɪɹ."),
+        ("The show is live.", "ðə ʃˈO ɪz lˈIv."),
+        ("The band is playing live tonight.", "ðə bˈænd ɪz plˈAɪŋ lˈIv tənˈIt."),
+        ("A cat has nine lives.", "ɐ kˈæt hɐz nˈIn lˈIvz."),
+        ("My mother lives here.", "mI mˈʌðəɹ lˈɪvz hˈɪɹ."),
+        ("I have read it.", "I hæv ɹˈɛd ɪt."),
+        ("I will read it.", "I wɪl ɹˈid ɪt."),
+        ("Did she read it yesterday?", "dˈɪd ʃi ɹˈid ɪt jˈɛstəɹdˌA?"),
+        ("She read it yesterday.", "ʃi ɹˈɛd ɪt jˈɛstəɹdˌA."),
+        ("I heard the wind through my window.", "I hˈɜɹd ðə wˈɪnd θɹu mI wˈɪndO."),
+        ("Please stand close.", "plˈiz stˈænd klˈOs."),
+        ("Please close the door.", "plˈiz klˈOz ðə dˈɔɹ."),
+        ("They record a song.", "ðA ɹᵻkˈɔɹd ɐ sˈɔŋ."),
+        // An ending alone is no word made from another.
+        ("Add the suffix –ing to the verb.", "ˈæd ðə sˈʌfɪks ˈɪŋ tə ðə vˈɜɹb."),
+        ("The ending –ed marks the past.", "ðɪ ˈɛndɪŋ ˈɛd mˈɑɹks ðə pˈæst."),
+        // Said as they are written, where a reading would change what is meant.
+        ("Please tell James I will be late.", "plˈiz tˈɛl ʤˈAmz I wɪl bi lˈAt."),
+        ("It measured 123.4567 meters.", "ɪt mˈɛʒəɹd wˈʌn hˈʌndɹɪd twˈɛnti θɹˈi pˈYnt fˈɔɹ fˈIv sˈɪks sˈɛvən mˈiTəɹz."),
+        ("I said no. 5 children agreed.", "I sˈɛd nˈO. fˈIv ʧˈɪldɹᵊn əɡɹˈid."),
+        ("Save the file in src/lib and run npm test.", "sˈAv ðə fˈIl ɪn ˌɛsˌɑɹsˈi slˈæʃ lˈɪb ænd ɹˈʌn ˌɛnpˌiˈɛm tˈɛst."),
+        // The words that stand in for listed ones while espeak-ng reads, in the text itself.
+        ("Use the word zuzzub in a sentence.", "jˈus ðə wˈɜɹd zˈʌzʌb ɪn ɐ sˈɛntəns."),
+        ("The word uzzub comes before apple.", "ðə wˈɜɹd ˈʌzʌb kˈʌmz bᵻfˌɔɹ ˈæpᵊl."),
+        ("Two GPSs start Mon. at noon.", "tˈu ʤˌipˌiˈɛsᵻz stˈɑɹt mˈɑn. æt nˈun."),
+        ("He lives on Baker St. She left.", "hi lˈɪvz ˌɔn bˈAkəɹ stɹˈit. ʃi lˈɛft."),
+    ] {
+        assert_eq!(us(text), sounds, "{text}");
+    }
+    // Brackets and quotes make a pause.
+    assert!(us("He (the captain) said “go”.").contains('('));
+    // A word of another language is said, not the mark espeak-ng puts beside it.
+    assert!(!voice::sounds("Le week-end avec le marketing", "ff_siwis").unwrap().contains("(en)"));
+}
+
+#[test]
+fn odd_text_is_read_without_a_fault() {
+    let bits = [
+        "", " ", "-", "–", "—", "–ing", "–ed", "éed", "ñing", "ééing", "ßs", "’s", "'s", "s", "ed", "ing", "ies", "aaing", "bbed", "🎉", "🎉ing", "日本", "日本ed", "é", "É", "Ünal's", "naïve", "№", "½", "¼ed",
+        "1", "12", "1984s", "1984", "٣٤٥٦", "１９８４", "3.14", ".5", "5.", "1,250", "$", "$.99", "$5", "€٥.٥", "£", "%", "#", "#é", "&", "@", "a@b", "a@b.com", "www.", "www.é.com", "https://", "/", "//", "1/2", "12/29/2026",
+        "99/99/9999", "2026-13-45", "Jan. 99", "May 0,", "May 99.", "St.", "St. É", "Élan St.", "No. 5", "U.S.", "É.U.", "a.m.", "5 am", "Henry XXXX", "Chapter IVX", "XIV", "°", "5°", "-5°C", "1x", "10x10", "16:9", "99:99", ":", "...", "…",
+        "(", ")", "[", "\"", "“", "«", "»", "'", "’", "\n", "\n\n", "\t", "\u{301}", "\u{200d}", "\u{feff}", "\u{a0}", "¿", "¡", "+44 20 7946 0958", "+٤٤ ٢٠", "(212) 555-0142", "a", "I", "A", "APIs", "ÉÉs", "read", "close", "lives", "tear",
+    ];
+    // The same made-up strings every time.
+    let mut seed = 1u64;
+    let mut next = |most: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % most
+    };
+    // So long that a pattern may give up on them.
+    let long = ["A.".repeat(400), "9".repeat(2060), "a.b.".repeat(600), format!("${}", "9,999".repeat(400)), "x@".repeat(500), "5–".repeat(800), "12:".repeat(700), format!("www.{}com", "a.".repeat(900))];
+    for text in &long {
+        let read = voice::reading(text, "af_heart");
+        voice::sounds(&read, "af_heart").unwrap();
+        voice::film_sounds(&read, "af_heart").unwrap();
+    }
+    for bit in bits {
+        for voice in ["af_heart", "bf_emma", "ef_dora", "ff_siwis", "if_sara", "pf_dora"] {
+            voice::sounds(&voice::reading(bit, voice), voice).unwrap();
+            voice::film_sounds(&voice::reading(bit, voice), voice).unwrap();
+        }
+    }
+    for n in 0..5000 {
+        let text: String = (0..1 + next(6)).map(|_| bits[next(bits.len())].to_string() + ["", " ", " "][next(3)]).collect();
+        let voice = ["af_heart", "bf_emma", "af_heart", "bf_emma", "ef_dora", "ff_siwis", "if_sara", "pf_dora"][n % 8];
+        let read = std::panic::catch_unwind(|| {
+            let read = voice::reading(&text, voice);
+            // espeak-ng takes some milliseconds a piece: one in five is also turned into sounds.
+            if n % 10 < 2 { voice::sounds(&read, voice).map(|_| ()) } else { Ok(()) }
+        });
+        assert!(matches!(read, Ok(Ok(()))), "{voice}: {text:?}");
+    }
+}
+
+#[test]
 fn a_missing_espeak_language_file_is_written_again_so_speech_stays_the_same() {
     if !has_model("kokoro") {
         return skip("kokoro model not installed");
@@ -251,6 +435,10 @@ fn clone_speaks_with_any_emotion_and_pace() {
     }
     let consent = "Test voice made by the developer for a test";
     // --pace 0 runs without guidance (one pass instead of two); --emotion 1 is the most expressive.
+    // More than 300 letters are said in two parts.
+    let long = "The boats came home before the evening, and the harbor was quiet again. ".repeat(5);
+    ok_json(&["voice", "clone", &file("cloned-long.wav"), "--sample", &SAMPLE, "--text", &long, "--consent", consent]);
+    assert!(duration(&file("cloned-long.wav")) > 12.0);
     for (name, emotion, pace) in [("plain", "0.25", "0"), ("excited", "1", "1")] {
         let output = file(&format!("cloned-{name}.wav"));
         ok_json(&["voice", "clone", &output, "--sample", &SAMPLE, "--text", "Hello there.", "--consent", consent, "--emotion", emotion, "--pace", pace]);
@@ -345,7 +533,48 @@ fn stems_gives_four_stems_that_follow_the_music_across_pieces() {
     for name in ["drums", "other", "vocals"] {
         assert!(!std::path::Path::new(&file(&format!("four/{name}.wav"))).exists(), "{name}.wav is left from the earlier split");
     }
-    assert!(std::path::Path::new(&file("four/without-bass.wav")).exists());
+    // The one stem and the rest are the whole song again.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("parts.wav"), "-ar", "44100", "-c:a", "pcm_s16le", "-fflags", "+bitexact", &file("parts-16.wav")]);
+    let samples = |path: &str| -> Vec<i32> { std::fs::read(file(path)).unwrap()[44..].chunks_exact(2).map(|s| i32::from(i16::from_le_bytes([s[0], s[1]]))).collect() };
+    let (song, bass, rest) = (samples("parts-16.wav"), samples("four/bass.wav"), samples("four/without-bass.wav"));
+    assert_eq!((song.len(), song.len()), (bass.len(), rest.len()));
+    assert!(song.iter().zip(bass.iter().zip(&rest)).all(|(song, (bass, rest))| (song - bass - rest).abs() <= 3));
+}
+
+#[test]
+fn a_new_paragraph_is_a_longer_pause_than_a_new_sentence() {
+    if !has_model("kokoro") {
+        return skip("kokoro model not installed");
+    }
+    // The longest silence inside the speech, in seconds.
+    let pause = |name: &str, text: &str| {
+        ok(&["voice", "speak", &file(name), "--text", text]);
+        let bytes = std::fs::read(file(name)).unwrap();
+        let loud: Vec<bool> = bytes[44..].chunks_exact(480).map(|step| step.chunks_exact(2).any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 300)).collect();
+        let (first, last) = (loud.iter().position(|l| *l).unwrap(), loud.iter().rposition(|l| *l).unwrap());
+        loud[first..last].split(|l| *l).map(<[bool]>::len).max().unwrap() as f64 / 100.0
+    };
+    let sentences = pause("sentences.wav", "The boats are home. The harbor is quiet.");
+    let paragraphs = pause("paragraphs.wav", "The boats are home.\n\nThe harbor is quiet.");
+    assert!((0.25..0.85).contains(&sentences) && (0.85..1.2).contains(&paragraphs), "{sentences} {paragraphs}");
+}
+
+#[test]
+fn a_voice_over_in_a_film_is_as_long_as_its_words_without_longer_pauses() {
+    if !has_model("kokoro") {
+        return skip("kokoro model not installed");
+    }
+    let seconds = |text: &str, narration: bool| {
+        voice::speak(&file("over.wav"), text, &voice::SpeakOptions { narration, ..Default::default() }).unwrap();
+        duration(&file("over.wav"))
+    };
+    // The lengths joEdit 4.0 gave them: films are cut to these.
+    near(seconds("- red\n- yellow\n- green", false), 1.9, 0.02);
+    near(seconds("- butter\n- sugar\n- flour\n- salt", false), 2.17, 0.02);
+    let text = "The boats are home.\n\nThe harbor is quiet.\n\nThe lights go out.\n\nGood night.";
+    let (film, spoken) = (seconds(text, false), seconds(text, true));
+    near(film, 4.58, 0.02);
+    assert!(film + 1.0 < spoken, "{film} {spoken}");
 }
 
 #[test]

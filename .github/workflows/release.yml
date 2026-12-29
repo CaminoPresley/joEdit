@@ -68,6 +68,9 @@ jobs:
           # The pack runtime: the recipes are built into the program. joEdit 3.0's update and the installers need
           # packs/joedit_pack.py and a libs/ folder in the zip (the placeholder keeps the folder in every zip).
           cp lib/packs/joedit_pack.py dist/joEdit/packs/
+          # The built-in word list's licence goes in LICENSE, which updates bring too.
+          printf '\n\nThe built-in list of how English words sound (from Misaki) is under this licence:\n\n' >> dist/joEdit/LICENSE
+          cat lib/libs/pronunciation/LICENSE >> dist/joEdit/LICENSE
           echo "Add-ons go here: joedit install <name> (see joedit packs)." > dist/joEdit/libs/README.txt
           # Every system unzips to joEdit/: macOS and Linux zips hold a joEdit/ folder; Windows' "Extract All" names
           # the folder after the zip, so the Windows zip is joEdit.zip with the files at its top.

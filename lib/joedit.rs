@@ -184,6 +184,7 @@ pub fn doctor() -> Result<Answer> {
         .collect();
     list.push("gl-transitions 1.43.0: transition shaders for fx and movies".into());
     list.push(format!("fonts: {} (SIL Open Font License)", FONT_FAMILIES.iter().map(|(_, family)| *family).collect::<Vec<_>>().join(", ")));
+    list.push("pronunciation: how English words sound, from Misaki (Apache-2.0)".into());
     let ready = tools.iter().all(|t| t.found);
     let next = [
         if ready { "Everything needed is installed. Read AGENTS.md to start." } else { "Install what is missing (see each 'fix'), then run doctor again." },
