@@ -1054,6 +1054,16 @@ print("kept:", sorted(os.listdir(copies)))
     assert!(said.contains("kept: ['text_encoder-nf4-bfloat16-one', 'transformer-nf4-bfloat16-two']"), "{said}");
 }
 
+#[test]
+fn the_image_pack_finds_its_model_in_a_folder_with_brackets() {
+    let folder = file("joEdit [4.1]");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(Path::new(&folder).join("0.safetensors"), "").unwrap();
+    let script = format!("print('found', len(list(run.TextReader(None, {}).files)))", quoted(&folder));
+    let Some(said) = pack_helpers("image", &script) else { return };
+    assert!(said.contains("found 1"), "{said}");
+}
+
 // Run a script with a pack's run.py loaded as `run`, without the pack's AI libraries (they load only when it works), so
 // any Python will do. Answers what it printed, or None (the test is skipped) when there is no Python.
 fn pack_helpers(pack: &str, script: &str) -> Option<String> {

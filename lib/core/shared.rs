@@ -3605,7 +3605,13 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
                 "Apache-2.0",
             ),
         ),
-        ("cutout", model("onnx-community/BiRefNet_lite-ONNX", strings!["config.json", "onnx/model.onnx"], "picture cutout, video reframe --follow: remove the background. 225 MB", "MIT")),
+        (
+            "cutout",
+            AiModel {
+                revision: "de15b22ba131738a16dff04aab8bdf8dc32e3ac1", // picture.rs has its steps written for exactly this file
+                ..model("onnx-community/BiRefNet_lite-ONNX", strings!["config.json", "onnx/model.onnx"], "picture cutout, video reframe --follow: remove the background. 225 MB", "MIT")
+            },
+        ),
         (
             "depth",
             model("onnx-community/depth-anything-v2-small", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "picture depth, picture parallax: how far away everything is. 100 MB", "Apache-2.0"),
@@ -3904,15 +3910,17 @@ pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Sess
                 return Ok(Mutex::new(session));
             }
         }
-        // On the CPU, like Transformers.js did: ort's default hands models to CoreML on macOS, which can stall for minutes.
-        let cpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "CPUExecutionProvider")).take(1);
-        let session = builder()?
-            .with_devices(cpu, None)
-            .map_err(|e| anyhow!("{e}"))?
-            .commit_from_file(&path)
-            .map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
+        let session = cpu_session()?.commit_from_file(&path).map_err(|e| anyhow!("Could not load {}: {e}", path.display()))?;
         Ok(Mutex::new(session))
     })
+}
+
+/// The start of an ONNX Runtime session on the CPU, like Transformers.js did: ort's default hands models to CoreML on
+/// macOS, which can stall for minutes.
+pub fn cpu_session() -> Result<ort::session::builder::SessionBuilder> {
+    let environment = onnx_environment()?;
+    let cpu = environment.devices().filter(|device| device.ep().is_ok_and(|ep| ep == "CPUExecutionProvider")).take(1);
+    ort::session::Session::builder(&environment).and_then(|builder| Ok(builder.with_devices(cpu, None)?)).map_err(|e| anyhow!("{e}"))
 }
 
 // True when AI models can run on this computer's GPU: ONNX Runtime's GPU plug-in is there, loads (once per run) and
