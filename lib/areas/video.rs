@@ -6,8 +6,9 @@
 //! Library: joedit::areas::video::trim(...)
 
 use crate::areas::voice::{TalkOptions, talk};
+use crate::areas::graphics::CaptionPicture;
 use crate::areas::{fx, graphics, listen, look, sound};
-use crate::core::gpu::{self, Layer, Picture, Place, Shader};
+use crate::core::gpu::{self, Format, Layer, Picture, Place, Reader, Shader};
 use crate::core::shared::*;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -15,7 +16,7 @@ use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Child, Command as Process, Stdio};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
 /// Duration, size, frame rate and whether there is sound, plus the details that decide how a video is edited:
@@ -653,7 +654,7 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
     let fps = edit_fps(&source);
     let (width, height) = (f64::from(source.width & !1), f64::from(source.height & !1));
     let calm = 0.8 * 14f64.powf(strength); // seconds: movement quicker than this is shake
-    let moves = camera_moves(input, &source, fps)?;
+    let moves = camera_moves(input, &source, fps, None)?;
     let mut answer = Stabilized { shake: 0.0, zoom: 0.0, shots: 0 };
     let mut frames: Vec<Steadied> = Vec::with_capacity(moves.len());
     for shot in moves.chunk_by(|_, next| next.is_some()) {
@@ -668,7 +669,7 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
         edit_picture(input, output, "")?;
         return Ok(answer);
     }
-    let shader = Shader::wgsl("steady", STEADY_SHADER, &["source"], &[("shift", "vec2"), ("turn", "vec2"), ("size", "float")])?;
+    let shader = steady_shader()?;
     fx::on_every_frame(input, output, None, |picture, number, _| {
         let Some(steady) = frames.get(number as usize).or(frames.last()).filter(|s| **s != Steadied::default()) else { return Ok(picture) };
         let (sin, cos) = steady.turn.sin_cos();
@@ -679,7 +680,8 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
     Ok(answer)
 }
 
-// A frame moved by `shift` (pixels) and `turn` around its middle, `size` times bigger; mirrored past its edges.
+// A frame moved by `shift` (pixels) and `turn` around its middle, `size` times bigger; mirrored past its edges. Drawn on
+// less than the frame, it is a crop around its middle.
 // Catmull-Rom on display values: as sharp as it was, without dark lines along bright edges.
 const STEADY_SHADER: &str = "
 fn pixel(at: vec2i) -> vec4f {
@@ -692,9 +694,8 @@ fn weights(t: f32) -> vec4f {
   return vec4f(((-0.5 * t + 1.0) * t - 0.5) * t, (1.5 * t - 2.5) * t * t + 1.0, ((-1.5 * t + 2.0) * t + 0.5) * t, (0.5 * t - 0.5) * t * t);
 }
 fn shade(uv: vec2f) -> vec4f {
-  let middle = n.resolution * 0.5;
-  let away = (uv * n.resolution - middle) / n.size - n.shift;
-  let p = middle + vec2f(n.turn.x * away.x + n.turn.y * away.y, n.turn.x * away.y - n.turn.y * away.x) - 0.5;
+  let away = (uv - 0.5) * n.resolution / n.size - n.shift;
+  let p = vec2f(textureDimensions(source)) * 0.5 + vec2f(n.turn.x * away.x + n.turn.y * away.y, n.turn.x * away.y - n.turn.y * away.x) - 0.5;
   let first = vec2i(floor(p));
   let across = weights(fract(p.x));
   let down = weights(fract(p.y));
@@ -705,6 +706,10 @@ fn shade(uv: vec2f) -> vec4f {
   let alpha = clamp(sum.a, 0.0, 1.0);
   return vec4f(toLight(max(sum.rgb, vec3f(0.0)) / max(alpha, 0.0001)) * alpha, alpha);
 }";
+
+fn steady_shader() -> Result<Shader> {
+    Shader::wgsl("steady", STEADY_SHADER, &["source"], &[("shift", "vec2"), ("turn", "vec2"), ("size", "float")])
+}
 
 // Where a steadied frame goes: moved by `shift` (pixels), turned (radians) and grown (a part), then the shot's zoom.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1009,9 +1014,9 @@ fn camera_move(before: &[Grey], after: &[Grey]) -> Option<[f64; 4]> {
 }
 
 // How the camera moved up to each frame of a video (see camera_move), None where a new shot begins.
-fn camera_moves(input: &str, source: &VideoInfo, fps: f64) -> Result<Vec<Option<[f64; 4]>>> {
+fn camera_moves(input: &str, source: &VideoInfo, fps: f64, range: Option<[f64; 2]>) -> Result<Vec<Option<[f64; 4]>>> {
     let small = (640.0 / f64::from(source.width.max(source.height))).min(1.0);
-    let options = FrameOptions { fps: Some(fps), width: Some(even(f64::from(source.width) * small).max(64)), ..Default::default() };
+    let options = FrameOptions { fps: Some(fps), width: Some(even(f64::from(source.width) * small).max(64)), start: range.map(|r| r[0]), duration: range.map(|r| r[1] - r[0]), on_screen: true, ..Default::default() };
     let mut frames = read_frames(input, &options)?.ahead(8);
     let mut moves = Vec::new();
     let mut last: Option<Vec<Grey>> = None;
@@ -1727,6 +1732,61 @@ pub struct Captioned {
     pub groups: usize,
 }
 
+// Draws a picture of each caption, as high as the highest one, into `folder`. Returns an ffmpeg "concat" list of when
+// each is on screen, and how far down the frame they go.
+fn caption_pictures(painter: &mut graphics::CaptionPainter, look: &graphics::CaptionsOverlayOptions, folder: &Path) -> Result<(String, usize)> {
+    let (width, height) = (look.width as usize, look.height as usize);
+    let frames = (look.duration * look.fps - 0.05).ceil().max(1.0) as u64;
+    // The rows that captions are drawn on.
+    let mut rows = height..0;
+    let mut before = None;
+    for frame in 0..frames {
+        let time = frame as f64 / look.fps;
+        if let CaptionPicture::New(pixels) = painter.at(time, before)? {
+            let drawn = |row: &usize| pixels[row * width * 4..(row + 1) * width * 4].iter().any(|p| *p > 0);
+            rows.start = (0..rows.start).find(drawn).unwrap_or(rows.start);
+            rows.end = (rows.end..height).rev().find(drawn).map_or(rows.end, |row| row + 1);
+        }
+        before = Some(time);
+    }
+    // Even, as the picture's colours are.
+    let rows = if rows.is_empty() { 0..2.min(height) } else { rows.start / 2 * 2..rows.end.next_multiple_of(2).min(height) };
+    let size = [width as u32, rows.len() as u32];
+    let save = |pixels: Vec<u8>, name: &str| save_picture(&image::RgbaImage::from_raw(size[0], size[1], pixels).context("a caption of the wrong size")?, &file_in(folder, name), 0);
+    save(vec![0; width * rows.len() * 4], "none.png")?;
+    let mut shown: Vec<(u64, String)> = Vec::new(); // from which frame on
+    let mut before = None;
+    for frame in 0..frames {
+        let time = frame as f64 / look.fps;
+        let name = match painter.at(time, before)? {
+            CaptionPicture::Same => None,
+            CaptionPicture::Nothing => Some("none.png".to_string()).filter(|none| shown.last().is_none_or(|(_, last)| last != none)),
+            CaptionPicture::New(pixels) => {
+                let mut pixels = pixels[rows.start * width * 4..rows.end * width * 4].to_vec();
+                for pixel in pixels.chunks_exact_mut(4).filter(|pixel| (1..255).contains(&pixel[3])) {
+                    let alpha = u32::from(pixel[3]);
+                    pixel[..3].iter_mut().for_each(|c| *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8);
+                }
+                let name = format!("{frame}.png");
+                save(pixels, &name)?;
+                Some(name)
+            }
+        };
+        shown.extend(name.map(|name| (frame, name)));
+        before = Some(time);
+    }
+    let mut list = String::new();
+    // From half a frame before its first one, so that rounding never brings a caption a frame late.
+    let starts = |n: usize| if n == 0 { 0.0 } else { shown.get(n).map_or(frames as f64, |state| state.0 as f64 - 0.5) };
+    for (n, (_, name)) in shown.iter().enumerate() {
+        // (A picture's times go in steps of its own frame rate: 25 a second, unless told.)
+        list += &format!("{}\noption framerate 90000\nduration {:.6}\n", concat_line(&file_in(folder, name)), (starts(n + 1) - starts(n)) / look.fps);
+    }
+    let file = file_in(folder, "captions.txt");
+    fs::write(&file, list)?;
+    Ok((file, rows.start))
+}
+
 /// Burn animated captions into a video. Uses a transcript from `listen transcribe`, or makes one (whisper model).
 pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<Captioned> {
     let details = info(input)?;
@@ -1743,30 +1803,28 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
         // A word is on screen for at most 1.5 s, so a long held word (or a pause Whisper stretched a word over)
         // does not keep a caption up for many seconds.
         let words: Vec<listen::Word> = words.into_iter().map(|w| listen::Word { end: w.end.min(w.start + 1.5), ..w }).collect();
-        let overlay = file_in(folder, "captions.mov");
-        let made = graphics::captions_overlay_with(
-            &words,
-            &overlay,
-            &graphics::CaptionsOverlayOptions {
-                width: details.width,
-                height: details.height,
-                fps: edit_fps(&details),
-                duration: details.duration,
-                style: options.style,
-                position: options.position.clone(),
-                brand: Some(load_brand(options.brand.as_deref())?),
-                speaker_colors: options.speakers,
-            },
-            &options.layout,
-        )?;
-        let graph = format!("[0:v]{}null[main];[main][1:v]overlay=0:0:eof_action=pass,{}[v]", first_filters(&details), last_filters(output));
-        let mut args = strings!["-i", input, "-i", overlay, "-filter_complex", graph, "-map", "[v]"];
+        let look = graphics::CaptionsOverlayOptions {
+            width: details.width,
+            height: details.height,
+            fps: edit_fps(&details),
+            duration: details.duration,
+            style: options.style,
+            position: options.position.clone(),
+            brand: Some(load_brand(options.brand.as_deref())?),
+            speaker_colors: options.speakers,
+        };
+        let mut painter = graphics::CaptionPainter::new(&words, &look, &options.layout)?;
+        let groups = painter.groups();
+        let (list, top) = caption_pictures(&mut painter, &look, folder)?;
+        // A picture stays until the next one comes, so ffmpeg reads each of them once.
+        let graph = format!("[0:v]{}null[main];[main][1:v]overlay=0:{top}:eof_action=repeat,{}[v]", first_filters(&details), last_filters(output));
+        let mut args = strings!["-i", input, "-f", "concat", "-safe", "0", "-i", list, "-filter_complex", graph, "-map", "[v]"];
         args.extend(sound_map(output));
         args.extend(encoder_args(output));
         args.extend(sound_args(&details, output, false));
         args.push(output.to_string());
         ffmpeg(&args)?;
-        Ok(Captioned { words: words.len(), groups: made.groups })
+        Ok(Captioned { words: words.len(), groups })
     })
 }
 
@@ -2405,23 +2463,61 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
     }
     let source = require_picture(input)?;
     let scale = output_width(width, parse_aspect(aspect)?)?;
-    with_temp_dir(|folder| {
-        let folder = path_string(folder);
-        let options = FollowOptions { from: 0.0, to: source.duration, every: Some(every), smooth: Some(smooth) };
-        let follow = follow_filter(input, aspect, &folder, &options)?;
-        // ffmpeg runs inside the temp folder, so the filter names its command file without a "C:" path.
-        let (input, output) = (path_string(std::path::absolute(input)?), path_string(std::path::absolute(output)?));
-        let chain = picture_chain(&source, &format!("{}{scale},setsar=1", follow.filter), &output);
-        let mut args = strings!["-i", input, "-vf", chain, "-map", "0:v:0"];
-        args.extend(sound_map(&output));
-        args.extend(picture_encoder(&source, &output));
-        args.extend(sound_args(&source, &output, false));
-        args.push(output.clone());
-        ffmpeg_in(&args, Some(&folder))?;
-        let made = probe(&output)?;
-        let (made_width, made_height) = made.video().map(|v| (v.width, v.height)).unwrap_or((follow.width, follow.height));
-        answer(json!({ "width": made_width, "height": made_height, "samples": follow.path.len(), "found": follow.found, "cached": follow.cached, "path": follow.path }))
-    })
+    let options = FollowOptions { from: 0.0, to: source.duration.max(source.picture_duration), every: Some(every), smooth: Some(smooth) };
+    let answer_for = |path: Vec<Centre>, found: usize, cached: usize| {
+        let made = probe(output)?;
+        let (width, height) = made.video().map(|v| (v.width, v.height)).unwrap_or_default();
+        answer(json!({ "width": width, "height": height, "samples": path.len(), "found": found, "cached": cached, "path": path }))
+    };
+    // Without a graphics chip, ffmpeg's crop: it moves in steps of 2 pixels.
+    if gpu::gpu().is_err() || has_extension(output, &["gif"]) {
+        return with_temp_dir(|folder| {
+            let folder = path_string(folder);
+            let follow = follow_filter(input, aspect, &folder, &options)?;
+            // ffmpeg runs inside the temp folder, so the filter names its command file without a "C:" path.
+            let (input, output) = (path_string(std::path::absolute(input)?), path_string(std::path::absolute(output)?));
+            let chain = picture_chain(&source, &format!("{}{scale},setsar=1", follow.filter), &output);
+            let mut args = strings!["-i", input, "-vf", chain, "-map", "0:v:0"];
+            args.extend(sound_map(&output));
+            args.extend(picture_encoder(&source, &output));
+            args.extend(sound_args(&source, &output, false));
+            args.push(output);
+            ffmpeg_in(&args, Some(&folder))?;
+            answer_for(follow.path, follow.found, follow.cached)
+        });
+    }
+    let follow = follow_path(input, aspect, &options)?;
+    let (across, down) = (follow.width as u32, follow.height as u32);
+    let (made_width, made_height) = match width {
+        Some(width) => (even(width), even(f64::from(even(width)) / parse_aspect(aspect)?)),
+        None => (across, down),
+    };
+    let fps = edit_fps(&source);
+    let shader = steady_shader()?;
+    let audio = source.has_audio.then(|| input.to_string());
+    let mut writer = write_video(output, &VideoOptions { width: made_width, height: made_height, fps, audio, transparent: stays_see_through(&source, output), ..Default::default() })?.behind(3);
+    let mut readback = Reader::new(made_width, made_height, &Format::RGBA, 3)?;
+    let mut frames = read_frames(input, &FrameOptions { fps: Some(fps), on_screen: true, ..Default::default() })?.ahead(3);
+    let mut places = follow.frames.iter().chain(std::iter::repeat(&follow.frames[follow.frames.len() - 1]));
+    while let Some(frame) = frames.next().transpose()? {
+        let picture = Picture::from_frame(&frame.pixels, frame.width, frame.height, &Format::RGBA)?;
+        let [x, y] = places.next().copied().unwrap_or_default();
+        let shift = [(f64::from(frame.width) - follow.width) / 2.0 - x, (f64::from(frame.height) - follow.height) / 2.0 - y].map(|v| v as f32);
+        let mut cropped = shader.draw(across, down, &[&picture], &[("shift", &shift), ("turn", &[1.0, 0.0]), ("size", &[1.0])])?;
+        if (made_width, made_height) != (across, down) {
+            cropped = cropped.resized(made_width, made_height)?;
+        }
+        frames.recycle(frame.pixels);
+        if let Some(pixels) = readback.read(&cropped)? {
+            writer.write(pixels)?;
+            readback.recycle(writer.spare(0));
+        }
+    }
+    while let Some(pixels) = readback.last()? {
+        writer.write(pixels)?;
+    }
+    writer.finish()?;
+    answer_for(follow.path, follow.found, follow.cached)
 }
 
 /// Where the subject is at a moment (x, y: 0..1 across and down).
@@ -2437,6 +2533,7 @@ pub struct Centre {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SubjectPath {
     pub centres: Vec<Centre>,
+    pub cuts: Vec<f64>, // when a new shot begins, in seconds
     pub found: usize,
     pub cached: usize,
 }
@@ -2470,8 +2567,11 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
     let times: Vec<f64> = (first..=last).map(|k| round_to(k as f64 * every, 3)).collect();
     let missing: Vec<f64> = times.iter().copied().filter(|t| !saved.contains_key(&t.to_string())).collect();
     let cached = times.len() - missing.len();
+    // The cuts in the range, for a path of its own in every shot.
+    let cuts_key = format!("cuts {} {}", round_to(from, 3), round_to(to, 3));
+    let known = saved.get(&cuts_key).and_then(|cuts| serde_json::from_value::<Vec<f64>>(cuts.clone()).ok());
 
-    if !missing.is_empty() {
+    if !missing.is_empty() || known.is_none() {
         // The missing times as runs of neighbouring grid times: only these are looked at, not the cached ones between them.
         let mut runs: Vec<Vec<f64>> = Vec::new();
         for &t in &missing {
@@ -2513,6 +2613,13 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
         for t in &missing {
             saved.entry(t.to_string()).or_insert(Value::Null); // past the end of the video
         }
+        if known.is_none() {
+            let source = info(input)?;
+            let fps = edit_fps(&source);
+            let moves = camera_moves(input, &source, fps, Some([from, to]))?;
+            let cuts: Vec<f64> = moves.iter().enumerate().skip(1).filter(|(_, moved)| moved.is_none()).map(|(n, _)| round_to(from + n as f64 / fps, 4)).collect();
+            saved.insert(cuts_key.clone(), json!(cuts));
+        }
         // A folder we cannot write to (a camera card, a shared drive): it works, just without the cache.
         if let Some(folder) = cache_file.parent()
             && fs::create_dir_all(folder).is_ok()
@@ -2536,7 +2643,8 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
             Centre { time, x: held[0], y: held[1] }
         })
         .collect();
-    Ok(SubjectPath { centres, found, cached })
+    let cuts = saved.get(&cuts_key).and_then(|cuts| serde_json::from_value(cuts.clone()).ok()).unwrap_or_default();
+    Ok(SubjectPath { centres, cuts, found, cached })
 }
 
 // Where the main subject is in a picture (0..1 across and down), or None, with the objects model (one look, about
@@ -2601,72 +2709,81 @@ pub struct Follow {
     pub cached: usize,
     pub path: Vec<Centre>, // the crop's top-left corner, in pixels
 }
+// Where a crop that follows the subject lies.
+struct FollowPath {
+    width: f64,
+    height: f64,
+    frames: Vec<[f64; 2]>, // its top left corner in every frame, in pixels and parts of them
+    path: Vec<Centre>,     // the same at every look
+    found: usize,
+    cached: usize,
+}
 
-/// The follow filter for from..to of the input. Times in the filter start at 0 = `from` (the input is expected
-/// to be trimmed to from..to). It writes follow.txt into `folder`: run ffmpeg with that folder as its working folder.
-pub fn follow_filter(input: &str, aspect: &str, folder: &str, options: &FollowOptions) -> Result<Follow> {
-    let VideoInfo { width, height, fps, .. } = info(input)?;
-    let (width, height) = (f64::from(width), f64::from(height));
+// The path of a crop of this shape that follows the subject like a calm camera operator, on its own in every shot. A
+// one-look mistake (the model picking something else for a moment) is dropped first (the middle value of 5 looks), then
+// the places around each moment count the more the nearer they are, so the crop glides. It is kept inside the frame.
+fn follow_path(input: &str, aspect: &str, options: &FollowOptions) -> Result<FollowPath> {
+    let source = info(input)?;
+    let (width, height) = (f64::from(source.width), f64::from(source.height));
     let every = options.every.unwrap_or(0.5);
     let a = parse_aspect(aspect)?;
     let crop_w = (width.min(height * a) / 2.0).floor() * 2.0;
     let crop_h = (height.min(width / a) / 2.0).floor() * 2.0;
-    let SubjectPath { centres, found, cached } = subject_path(input, options.from, options.to, every)?;
-
-    // Smooth the path like a calm camera operator: a one-look mistake (the model picking something else for a
-    // moment) is dropped first (the middle value of 5 looks), then a moving average glides between the rest. Then
-    // the crop is kept inside the frame.
-    let middle = |mut values: Vec<f64>| {
+    let SubjectPath { centres, cuts, found, cached } = subject_path(input, options.from, options.to, every)?;
+    let shot_of = |time: f64| cuts.iter().filter(|cut| **cut <= time + 0.001).count();
+    let mut shots: Vec<Vec<Centre>> = vec![Vec::new(); cuts.len() + 1];
+    for centre in &centres {
+        shots[shot_of(centre.time)].push(*centre);
+    }
+    let middle = |values: &mut dyn Iterator<Item = f64>| {
+        let mut values: Vec<f64> = values.collect();
         values.sort_by(f64::total_cmp);
         values[values.len() / 2]
     };
-    let steady: Vec<Centre> = (0..centres.len())
-        .map(|k| {
-            let near = &centres[k.saturating_sub(2)..(k + 3).min(centres.len())];
-            Centre { time: centres[k].time, x: middle(near.iter().map(|n| n.x).collect()), y: middle(near.iter().map(|n| n.y).collect()) }
-        })
-        .collect();
-    let reach = js_round(options.smooth.unwrap_or(2.0) / every / 2.0).max(1.0) as usize;
-    let corners: Vec<Centre> = (0..steady.len())
-        .map(|k| {
-            let near = &steady[k.saturating_sub(reach)..(k + reach + 1).min(steady.len())];
-            let cx = near.iter().map(|n| n.x).sum::<f64>() / near.len() as f64;
-            let cy = near.iter().map(|n| n.y).sum::<f64>() / near.len() as f64;
-            Centre {
-                time: centres[k].time - options.from,
-                x: (cx * width - crop_w / 2.0).max(0.0).min(width - crop_w),
-                y: (cy * height - crop_h / 2.0).max(0.0).min(height - crop_h),
-            }
-        })
-        .collect();
-
-    // A crop position for every frame (straight lines between the samples), sent to ffmpeg's crop filter.
-    let mut lines = Vec::new();
-    let frames = ((options.to - options.from) * fps).ceil().max(0.0) as usize;
-    for frame in 0..frames {
-        let t = frame as f64 / fps;
-        let after = corners.iter().position(|c| c.time >= t);
-        let b = corners[after.unwrap_or(corners.len() - 1)];
-        let p = corners[after.unwrap_or(corners.len()).saturating_sub(1)];
-        let mix = if b.time == p.time { 0.0 } else { ((t - p.time) / (b.time - p.time)).clamp(0.0, 1.0) };
-        let (x, y) = (js_round(p.x + (b.x - p.x) * mix), js_round(p.y + (b.y - p.y) * mix));
-        lines.push(format!("{} crop@follow x {x}, crop@follow y {y};", to_fixed(t, 4)));
+    for shot in &mut shots {
+        let seen = shot.clone();
+        for (k, centre) in shot.iter_mut().enumerate() {
+            let near = &seen[k.saturating_sub(2)..(k + 3).min(seen.len())];
+            (centre.x, centre.y) = (middle(&mut near.iter().map(|n| n.x)), middle(&mut near.iter().map(|n| n.y)));
+        }
+        if shot.is_empty() {
+            // Too short for a look of its own: as in the look before it.
+            shot.extend(centres.first());
+        }
     }
-    fs::write(Path::new(folder).join("follow.txt"), lines.join("\n"))?;
-    let start = if lines.is_empty() { corners[0] } else { corners.iter().find(|c| c.time >= 0.0).copied().unwrap_or(corners[0]) };
-    let length = options.to - options.from;
-    Ok(Follow {
-        filter: format!("sendcmd=f=follow.txt,crop@follow={crop_w}:{crop_h}:{}:{}", js_round(start.x), js_round(start.y)),
-        width: crop_w as u32,
-        height: crop_h as u32,
-        found,
-        cached,
-        path: corners
-            .iter()
-            .filter(|c| c.time >= 0.0 && c.time <= length)
-            .map(|c| Centre { time: round(c.time), x: js_round(c.x), y: js_round(c.y) })
-            .collect(),
-    })
+    let reach = options.smooth.unwrap_or(2.0) * 0.8 + every;
+    let corner = |time: f64| -> [f64; 2] {
+        let shot = &shots[shot_of(time)];
+        let mut sum = [0.0; 3];
+        for look in shot {
+            // (Outside the looks of its shot, the nearest one counts.)
+            let away = (look.time - time.clamp(shot[0].time, shot[shot.len() - 1].time)).abs() / reach;
+            let weight = if away < 1.0 { (away * std::f64::consts::FRAC_PI_2).cos().powi(2) } else { 0.0 };
+            sum = [sum[0] + weight * look.x, sum[1] + weight * look.y, sum[2] + weight];
+        }
+        let [x, y] = [sum[0] / sum[2], sum[1] / sum[2]];
+        [(x * width - crop_w / 2.0).clamp(0.0, width - crop_w), (y * height - crop_h / 2.0).clamp(0.0, height - crop_h)]
+    };
+    let fps = edit_fps(&source);
+    let frames = ((options.to - options.from) * fps).ceil().max(1.0) as usize;
+    let looks = centres.iter().filter(|look| (options.from..=options.to).contains(&look.time));
+    let path = looks.map(|look| {
+        let [x, y] = corner(look.time);
+        Centre { time: round(look.time - options.from), x: js_round(x), y: js_round(y) }
+    });
+    Ok(FollowPath { width: crop_w, height: crop_h, frames: (0..frames).map(|n| corner(options.from + n as f64 / fps)).collect(), path: path.collect(), found, cached })
+}
+
+
+/// The follow filter for from..to of the input. Times in the filter start at 0 = `from` (the input is expected
+/// to be trimmed to from..to). It writes follow.txt into `folder`: run ffmpeg with that folder as its working folder.
+pub fn follow_filter(input: &str, aspect: &str, folder: &str, options: &FollowOptions) -> Result<Follow> {
+    let fps = edit_fps(&info(input)?);
+    let FollowPath { width, height, frames, path, found, cached } = follow_path(input, aspect, options)?;
+    let lines = frames.iter().enumerate().map(|(n, [x, y])| format!("{} crop@follow x {}, crop@follow y {};", to_fixed(n as f64 / fps, 4), js_round(*x), js_round(*y)));
+    fs::write(Path::new(folder).join("follow.txt"), lines.collect::<Vec<_>>().join("\n"))?;
+    let [x, y] = frames[0].map(js_round);
+    Ok(Follow { filter: format!("sendcmd=f=follow.txt,crop@follow={width}:{height}:{x}:{y}"), width: width as u32, height: height as u32, found, cached, path })
 }
 
 /// What `generate` makes. Defaults: seconds 5, 1280x720, a new seed every time, model "auto", upscale "sharp", memory "auto".
@@ -2866,21 +2983,22 @@ fn asset_program(asset: &str, program: &str, purpose: &str) -> Result<String> {
     Ok(path_string(path))
 }
 
-// Run a frame-by-frame AI program that writes `total` frames into `folder`, telling how far it is (and about how long
-// is left) on stderr every 5 seconds, and in the background job's progress. Upscaling a long clip takes minutes.
-fn run_with_progress(program: &str, args: &[String], folder: &Path, total: usize, what: &str) -> Result<()> {
+// Run a frame-by-frame AI program that writes pictures into `folder`, telling how far the whole video is (and about how
+// long is left) on stderr every 5 seconds, and in the background job's progress. Upscaling a long clip takes minutes.
+// before: how many of the `total` pictures were made already, since `started`.
+fn run_with_progress(program: &str, args: &[String], folder: &str, (before, total): (usize, usize), started: Instant, what: &str) -> Result<()> {
+    static TOLD: Mutex<Option<Instant>> = Mutex::new(None);
     let done = std::sync::atomic::AtomicBool::new(false);
-    let started = Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let mut told = Instant::now();
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                if told.elapsed().as_secs_f64() < 5.0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+                if told.unwrap_or(started).elapsed().as_secs_f64() < 5.0 {
                     continue;
                 }
-                told = Instant::now();
-                let made = fs::read_dir(folder).map(|d| d.count()).unwrap_or(0).min(total);
+                *told = Some(Instant::now());
+                let made = (before + fs::read_dir(folder).map(|d| d.count()).unwrap_or(0)).min(total);
                 let left = if made > 0 { format!(", about {} s left", js_round(started.elapsed().as_secs_f64() * (total - made) as f64 / made as f64)) } else { String::new() };
                 let text = format!("{what}: {made} of {total} frames{left}");
                 // In a background job job_progress writes the line (once); otherwise it goes to stderr here.
@@ -2906,27 +3024,105 @@ fn steady_rate(source: &VideoInfo) -> String {
     }
 }
 
-// Every frame of a video as numbered PNGs (00000001.png …) in a folder, at a steady `rate`. Returns how many.
-fn frames_to(input: &str, source: &VideoInfo, rate: &str, folder: &Path) -> Result<usize> {
-    fs::create_dir_all(folder)?;
-    let filters = format!("{}fps={rate}", first_filters(source));
-    ffmpeg(&strings!["-i", input, "-map", "0:v:0", "-vf", filters, file_in(folder, "%08d.png")])?;
-    Ok(fs::read_dir(folder)?.count())
+// One part of a video for a frame-by-frame AI program: it reads this many frames and writes this many pictures. The part
+// after it begins `moves` frames and `keeps` pictures further on: what is past that only shows the program what comes next.
+struct AiPart {
+    reads: usize,
+    moves: usize,
+    writes: usize,
+    keeps: usize,
 }
 
-// Numbered PNGs back into a video at `rate`, with the sound of `source` (copied, so it keeps its whole length).
-fn frames_from(folder: &Path, rate: &str, input: &str, source: &VideoInfo, output: &str, filter: Option<&str>) -> Result<()> {
-    let mut args = strings!["-framerate", rate, "-i", file_in(folder, "%08d.png"), "-i", input, "-map", "0:v"];
-    args.extend(if takes_audio(output) { strings!["-map", "1:a:0?"] } else { strings!["-an"] });
-    let filters = match filter {
-        Some(filter) => format!("{filter},{}", last_filters(output)),
-        None => last_filters(output).to_string(),
-    };
-    args.extend(strings!["-vf", filters]);
-    args.extend(encoder_args(output));
-    args.extend(sound_args(source, output, false));
-    args.push(output.to_string());
-    ffmpeg(&args)
+// Run a frame-by-frame AI program (`what` it does, for messages) over a video, with its sound. These programs work on
+// folders of PNGs, which are big (one 8K picture is 50 MB), so the video goes through in parts, and a part is made while
+// the one before it is encoded and deleted. rates: of the frames it reads and of the pictures it writes. part: the part
+// that begins at a frame. args: the program's arguments for a folder to read, one to write and how many pictures to make.
+// own: the video's own frame to show in the place of a picture, if any. filter: for the pictures (may be empty).
+#[allow(clippy::too_many_arguments)]
+fn frames_by_ai(
+    [input, output]: [&str; 2],
+    source: &VideoInfo,
+    [program, what]: [&str; 2],
+    rates: [&str; 2],
+    part: impl Fn(usize) -> AiPart,
+    args: impl Fn(&str, &str, usize) -> Vec<String>,
+    own: impl Fn(usize) -> Option<usize>,
+    filter: &str,
+) -> Result<()> {
+    let [rate, new_rate] = rates.map(fraction);
+    let length = if source.picture_duration > 0.0 { source.picture_duration } else { source.duration };
+    let total = js_round(length * new_rate).max(1.0) as usize;
+    let started = Instant::now();
+    let mut encode = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-framerate", rates[1], "-i", "-", "-i", input, "-map", "0:v"];
+    encode.extend(if takes_audio(output) { strings!["-map", "1:a:0?"] } else { strings!["-an"] });
+    encode.extend(strings!["-vf", format!("{filter}{}", last_filters(output))]);
+    encode.extend(encoder_args(output));
+    encode.extend(sound_args(source, output, false));
+    encode.push(output.to_string());
+    with_temp_dir(|folder| {
+        let (messages, stderr) = Messages::new()?;
+        let mut encoder = spawn_safely(Process::new(FFMPEG.as_str()).args(bt709(&encode)).stdin(Stdio::piped()).stderr(stderr))?;
+        let mut into = encoder.stdin.take().context("ffmpeg takes no input")?;
+        let made = std::thread::scope(|scope| -> Result<()> {
+            let (send, receive) = std::sync::mpsc::sync_channel::<(Vec<String>, [String; 2])>(0);
+            scope.spawn(move || {
+                for (pictures, folders) in receive {
+                    let sent = pictures.iter().try_for_each(|picture| into.write_all(&fs::read(picture)?));
+                    folders.iter().for_each(|folder| remove_folder(Path::new(folder)));
+                    if sent.is_err() {
+                        break; // the encoder stopped, and says why below
+                    }
+                }
+            });
+            let (mut frame, mut picture) = (0, 0); // where this part begins
+            loop {
+                let mut part = part(frame);
+                let folders = ["in", "out"].map(|name| file_in(folder, &format!("{name}-{frame}")));
+                for folder in &folders {
+                    fs::create_dir(folder)?;
+                }
+                let [small, big] = &folders;
+                let first = first_filters(&VideoInfo { vfr: false, ..source.clone() });
+                let filters = format!("{},{first}trim=end_frame={}", fps_on_screen(rate), part.reads);
+                ffmpeg(&strings!["-noaccurate_seek", "-ss", frame as f64 / rate, "-i", input, "-map", "0:v:0", "-vf", filters, file_in(Path::new(small), "%08d.png")])?;
+                let found = fs::read_dir(small)?.count();
+                let last = found < part.reads;
+                if last {
+                    // The video ends here: all that is left.
+                    let end = js_round((frame + found) as f64 * new_rate / rate) as usize;
+                    part = AiPart { reads: found, moves: found, writes: end.max(picture) - picture, keeps: end.max(picture) - picture };
+                }
+                if part.keeps > 0 {
+                    // (The interpolator needs two frames: the only one that is left stays as it is.)
+                    let alone = found == 1 && new_rate != rate;
+                    if !alone {
+                        run_with_progress(program, &args(small, big, part.writes), big, (picture, total), started, what)?;
+                        if fs::read_dir(big)?.count() != part.writes {
+                            bail!("The {what} did not make every frame (is the GPU driver up to date? Vulkan is needed on Windows and Linux).");
+                        }
+                    }
+                    let pictures = (0..part.keeps).map(|n| match own(picture + n).filter(|own| (frame..frame + found).contains(own)).or(alone.then_some(frame)) {
+                        Some(own) => file_in(Path::new(small), &format!("{:08}.png", own - frame + 1)),
+                        None => file_in(Path::new(big), &format!("{:08}.png", n + 1)),
+                    });
+                    if send.send((pictures.collect(), folders)).is_err() {
+                        break; // the encoder stopped
+                    }
+                }
+                if last {
+                    break;
+                }
+                (frame, picture) = (frame + part.moves, picture + part.keeps);
+            }
+            Ok(())
+        });
+        let encoded = encoder.wait()?.success();
+        made?;
+        if !encoded {
+            bail!("ffmpeg failed: {}", messages.read().trim());
+        }
+        Ok(())
+    })
 }
 
 /// Options for `upscale`: scale (2-4) or the final width; style "photo" | "art" | "fast".
@@ -2960,20 +3156,14 @@ pub fn upscale(input: &str, output: &str, options: &UpscaleOptions) -> Result<An
     // The photo and art models only make 4x; the fast one makes 2, 3 or 4x. The result is resized to the exact size.
     let factor = if style == "fast" { (f64::from(target_width) / f64::from(width)).ceil().clamp(2.0, 4.0) } else { 4.0 };
     let started = Instant::now();
-    with_temp_dir(|folder| {
-        let small = folder.join("small");
-        let big = folder.join("big");
-        let rate = steady_rate(&source);
-        let frames = frames_to(input, &source, &rate, &small)?;
-        fs::create_dir(&big)?;
-        let models_folder = ASSETS.join("upscaler").join("models");
-        let args = strings!["-i", path_string(&small), "-o", path_string(&big), "-n", model, "-s", factor, "-f", "png", "-m", path_string(models_folder)];
-        run_with_progress(&program, &args, &big, frames, "upscaling")?;
-        if fs::read_dir(&big)?.count() != frames {
-            bail!("The upscaler did not make every frame (is the GPU driver up to date? Vulkan is needed on Windows and Linux).");
-        }
-        frames_from(&big, &rate, input, &source, output, Some(&format!("scale={target_width}:{target_height}:flags=lanczos")))
-    })?;
+    let rate = steady_rate(&source);
+    let models_folder = path_string(ASSETS.join("upscaler").join("models"));
+    // About 2 GB of unpacked pictures at a time.
+    let together = (2e9 / (f64::from(width) * f64::from(height) * factor * factor * 3.0)).clamp(8.0, 240.0) as usize;
+    let part = |_| AiPart { reads: together, moves: together, writes: together, keeps: together };
+    let args = |small: &str, big: &str, _: usize| strings!["-i", small, "-o", big, "-n", model, "-s", factor, "-f", "png", "-m", models_folder];
+    let filter = format!("scale={target_width}:{target_height}:flags=lanczos,");
+    frames_by_ai([input, output], &source, [&program, "upscaling"], [&rate, &rate], part, args, |_| None, &filter)?;
     answer(json!({ "width": target_width, "height": target_height, "style": style, "seconds": round(started.elapsed().as_secs_f64()) }))
 }
 
@@ -3003,16 +3193,28 @@ pub fn interpolate(input: &str, output: &str, fps: f64, method: &str) -> Result<
     if fps <= fraction(&rate) + 0.01 {
         bail!("The video is already {} fps; ask for more with --fps.", source.fps);
     }
-    with_temp_dir(|folder| {
-        let frames = frames_to(input, &source, &rate, &folder.join("in"))?;
-        let wanted = js_round(frames as f64 * fps / fraction(&rate));
-        fs::create_dir(folder.join("out"))?;
-        // rife-v4.6 can put in any number of frames between two (not just doubling).
-        let model = ASSETS.join("interpolator").join("rife-v4.6");
-        let args = strings!["-i", file_in(folder, "in"), "-o", file_in(folder, "out"), "-m", path_string(model), "-n", wanted, "-f", "%08d.png"];
-        run_with_progress(&program, &args, &folder.join("out"), wanted as usize, "interpolating")?;
-        frames_from(&folder.join("out"), &fps.to_string(), input, &source, output, None)
-    })?;
+    // rife-v4.6 can put in any number of frames between two (not just doubling). It spreads the pictures of a folder evenly
+    // from its first frame on, so a part begins where a picture falls on a frame (as good as: 1/50 of a frame off).
+    let step = fraction(&rate) / fps; // frames from one picture to the next
+    let meets = |from: usize| (from..from + 200).min_by_key(|frame| {
+        let picture = *frame as f64 / step;
+        ((picture - picture.round()).abs() * step * 50.0) as usize
+    });
+    let part = |frame: usize| {
+        let next = meets(frame + 60).unwrap_or(frame + 60);
+        let after = meets(next + 1).unwrap_or(next + 1);
+        let pictures = |frames: usize| js_round(frames as f64 / step) as usize;
+        AiPart { reads: after - frame, moves: next - frame, writes: pictures(after) - pictures(frame), keeps: pictures(next) - pictures(frame) }
+    };
+    let model = path_string(ASSETS.join("interpolator").join("rife-v4.6"));
+    let args = |small: &str, big: &str, writes: usize| strings!["-i", small, "-o", big, "-m", model, "-n", writes, "-f", "%08d.png"];
+    // Nothing is made up between two shots: the last frame before the cut stays until the next shot begins.
+    let cuts: Vec<bool> = camera_moves(input, &source, fraction(&rate), None)?.iter().map(Option::is_none).collect();
+    let own = |picture: usize| {
+        let before = (picture as f64 * step + 0.02) as usize;
+        cuts.get(before + 1).is_some_and(|cut| *cut).then_some(before)
+    };
+    frames_by_ai([input, output], &source, [&program, "interpolating"], [&rate, &fps.to_string()], part, args, own, "")?;
     answer(json!({ "method": "ai", "fps": fps }))
 }
 

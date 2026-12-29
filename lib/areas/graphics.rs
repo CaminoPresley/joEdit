@@ -4152,6 +4152,11 @@ impl CaptionPainter {
         Ok(CaptionPainter { captions: plan_captions(words, options, layout)?, canvas: Canvas2D::new(options.width, options.height)? })
     }
 
+    /// How many captions there are.
+    pub fn groups(&self) -> usize {
+        self.captions.groups.len()
+    }
+
     /// Everything on screen between two moments, with times from the first one: equal for equal pictures. Where the
     /// captions are and the colors of their words are in it too: other parts of the video decide those.
     pub fn shown(&self, from: f64, to: f64) -> Value {
