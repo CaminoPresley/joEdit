@@ -596,7 +596,7 @@ pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn
         (page_options.width, page_options.height) = (even(f64::from(page_options.width)), even(f64::from(page_options.height)));
     }
     let (width, height) = (page_options.width, page_options.height);
-    let video = VideoOptions { width, height, fps, audio: options.audio.clone(), audio_end: Some(f64::from(frames) / fps), transparent: options.transparent, draft: false };
+    let video = VideoOptions { width, height, fps, audio: options.audio.clone(), audio_end: Some(f64::from(frames) / fps), transparent: options.transparent, ..Default::default() };
     let mut writer = FrameWriter::new(output, &video)?;
     // Screenshots are decoded and encoded on another thread, while Chrome draws the next frame. None: the same again.
     let (send, shots) = mpsc::sync_channel::<Option<Vec<u8>>>(3);
@@ -2445,7 +2445,7 @@ fn paint_frames<'a>(output: Out, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'
         let canvas = canvas();
         (canvas.width(), canvas.height())
     };
-    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), transparent: size.transparent, draft: false };
+    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), transparent: size.transparent, ..Default::default() };
     let mut writer = FrameWriter::new(output, &options)?;
     for n in 0..frames {
         if again(n) {
@@ -4566,7 +4566,7 @@ pub fn captions_overlay_with(words: &[CaptionWord], output: &str, options: &Capt
     // Each picture once, drawn on every core and encoded as ProRes 4444, which every editor and player opens.
     with_temp_dir(|folder| {
         let once = file_in(folder, "pictures.mov");
-        let video = VideoOptions { width: options.width, height: options.height, fps: options.fps, audio: None, audio_end: None, transparent: true, draft: false };
+        let video = VideoOptions { width: options.width, height: options.height, fps: options.fps, transparent: true, ..Default::default() };
         let mut writer = FrameWriter::new(&once, &video)?;
         for pictures in pictures.chunks(rayon::current_num_threads()) {
             let drawn = pictures.par_iter().map(|state| {
