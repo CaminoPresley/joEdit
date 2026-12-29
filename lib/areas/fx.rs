@@ -49,6 +49,8 @@ enum Before {
     Nothing,
     /// The picture, out of focus by the setting `radius` (pixels).
     Blur,
+    /// The picture, a touch out of focus: no fine detail, no noise.
+    Calm,
     /// The light brighter than the setting `threshold`, spread wide by the setting `radius`: a glow.
     Glow,
     /// Bright lines along the picture's edges, and their glow.
@@ -123,19 +125,37 @@ vec4 covered(vec4 c, vec3 color, float k) {
   float a = k + c.a * (1.0 - k);
   return a <= 0.0 ? vec4(0.0) : vec4((color * k + c.rgb * c.a * (1.0 - k)) / a, a);
 }
-float joeditEdges(vec2 uv, vec2 p) { // p: how far apart it looks
+float edges(vec2 uv) {
+  vec2 p = 1.0 / resolution;
   float tl = luma(pixel(uv - p).rgb), t = luma(pixel(uv + vec2(0.0, -p.y)).rgb), tr = luma(pixel(uv + vec2(p.x, -p.y)).rgb);
   float l = luma(pixel(uv + vec2(-p.x, 0.0)).rgb), r = luma(pixel(uv + vec2(p.x, 0.0)).rgb);
   float bl = luma(pixel(uv + vec2(-p.x, p.y)).rgb), b = luma(pixel(uv + vec2(0.0, p.y)).rgb), br = luma(pixel(uv + p).rgb);
   return length(vec2(tr + 2.0 * r + br - tl - 2.0 * l - bl, bl + 2.0 * b + br - tl - 2.0 * t - tr));
 }
-float edges(vec2 uv) { return joeditEdges(uv, 1.0 / resolution); }
 "#;
 
 // More helpers, for joEdit's own effects only (an agent's file may use these names itself).
 const OWN_HEADER: &str = r#"
 // How many pixels one pixel of a 1080 picture is here, so that fine things look alike at every size.
 float fine() { return min(resolution.x, resolution.y) / 1080.0; }
+// Lines along the edges in the picture. x: of its colours alone, y: as far as they can be seen (a see-through part counts less).
+vec2 toneAt(vec2 uv) { vec4 c = pixel(uv); return luma(c.rgb) * vec2(1.0, c.a); }
+vec2 outlinesOver(vec2 uv, vec2 p) {
+  vec2 tl = toneAt(uv - p), t = toneAt(uv + vec2(0.0, -p.y)), tr = toneAt(uv + vec2(p.x, -p.y)), l = toneAt(uv + vec2(-p.x, 0.0));
+  vec2 r = toneAt(uv + vec2(p.x, 0.0)), bl = toneAt(uv + vec2(-p.x, p.y)), b = toneAt(uv + vec2(0.0, p.y)), br = toneAt(uv + p);
+  vec2 across = tr + 2.0 * r + br - tl - 2.0 * l - bl, down = bl + 2.0 * b + br - tl - 2.0 * t - tr;
+  return sqrt(across * across + down * down);
+}
+// Above 1080 an edge is spread over more pixels, so it is looked for further apart too.
+vec2 outlines(vec2 uv) {
+  vec2 e = outlinesOver(uv, 1.0 / resolution);
+  return fine() > 1.0 ? max(e, outlinesOver(uv, fine() / resolution)) : e;
+}
+// Light around a cutout or a title. It lies behind the picture and stays see-through, so letters stay readable.
+vec4 around(vec4 c, vec3 light) {
+  float bright = max(light.r, max(light.g, light.b)), k = 0.35 * (1.0 - exp(-bright / 0.35)) * (1.0 - c.a), a = c.a + k;
+  return a <= 0.0 ? vec4(0.0) : vec4((c.rgb * c.a + light / max(bright, 1e-6) * k) / a, a);
+}
 // The picture between its pixels, as sharp as it was (Catmull-Rom; plain reading blurs it). Premultiplied.
 vec4 crisp(vec2 uv) {
   vec2 at = mirrored(uv) * resolution, mid = floor(at - 0.5) + 0.5, f = at - mid;
@@ -210,9 +230,8 @@ const EFFECTS: &[Effect] = &[
         before: Before::Glow,
         glsl: r#"vec4 effectInLight(vec2 uv) {
   vec4 c = lightAt(uv);
-  // Around a cutout or a title the glow shows on its own.
-  vec3 own = c.rgb * c.a;
-  return lit(c, glowing(own, soft(uv).rgb * strength) - own);
+  vec3 light = soft(uv).rgb * strength;
+  return around(vec4(glowing(c.rgb, light), c.a), light);
 }"#,
     },
     Effect {
@@ -537,7 +556,7 @@ const EFFECTS: &[Effect] = &[
     ink = max(ink, 1.0 - smoothstep(radius - 0.7, radius + 0.7, length(q - cell)));
   }
   float paper = 0.985 + 0.015 * noise(gl_FragCoord.xy * 0.35);
-  return vec4(mix(vec3(0.97, 0.95, 0.9) * paper, vec3(0.08), ink), pixel(uv).a);
+  return vec4(mix(vec3(0.97, 0.95, 0.9) * paper, vec3(0.08), ink), 1.0);
 }"#,
     },
     Effect {
@@ -556,8 +575,7 @@ vec4 effect(vec2 uv) {
   vec2 p = uv * vec2(ratio, 1.0) * 1080.0;
   float tooth = noise(p * 0.7) * 0.6 + noise(p * 0.33) * 0.4; // the paper's grain
   float tremble = (noise(p * 0.02) - 0.5) * 2.5 / 1080.0;
-  vec2 near = fine() / resolution;
-  float line = smoothstep(0.05, 0.4, joeditEdges(uv + tremble, near) * strength) + 0.5 * smoothstep(0.1, 0.5, joeditEdges(uv - tremble * 1.7, near) * strength);
+  float line = smoothstep(0.05, 0.4, outlines(uv + tremble).x * strength) + 0.5 * smoothstep(0.1, 0.5, outlines(uv - tremble * 1.7).x * strength);
   float dark = 1.0 - luma(toDisplay(textureLod(source, uv, 2.0).rgb));
   float shade = smoothstep(0.35, 1.0, dark) * stroke(p, 0.8) * 0.42 + smoothstep(0.62, 1.0, dark) * stroke(p + 300.0, 2.2) * 0.34;
   float ink = clamp(line * 0.9 + shade * strength, 0.0, 1.0) * (0.62 + 0.55 * tooth);
@@ -574,7 +592,8 @@ vec4 effect(vec2 uv) {
         before: Before::Neon,
         glsl: r#"vec4 effectInLight(vec2 uv) {
   vec4 c = lightAt(uv);
-  return lit(vec4(c.rgb * 0.02, c.a), soft(uv).rgb);
+  vec3 light = soft(uv).rgb;
+  return around(vec4(c.rgb * 0.02 + light, c.a), light);
 }"#,
     },
     Effect {
@@ -721,12 +740,10 @@ vec4 effect(vec2 uv) {
         settings: &[],
         pixels: &[],
         own_amount: false,
-        before: Before::Nothing,
+        before: Before::Calm,
         glsl: r#"vec4 effect(vec2 uv) {
-  // A heat camera sees no fine detail.
-  vec4 sum = vec4(0.0);
-  for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) sum += textureLod(source, uv + vec2(x, y) * 1.5 * fine() / resolution, 0.0) * (x == 0 ? 1.0 : 0.52) * (y == 0 ? 1.0 : 0.52);
-  float l = sum.a <= 0.0 ? 0.0 : clamp(luma(toDisplay(sum.rgb / sum.a)), 0.0, 1.0);
+  vec4 calm = soft(uv);
+  float l = calm.a <= 0.0 ? 0.0 : clamp(luma(toDisplay(calm.rgb / calm.a)), 0.0, 1.0);
   vec3 col = l < 0.25 ? mix(vec3(0.0, 0.0, 0.15), vec3(0.35, 0.0, 0.7), l / 0.25)
     : l < 0.5 ? mix(vec3(0.35, 0.0, 0.7), vec3(0.95, 0.1, 0.2), (l - 0.25) / 0.25)
     : l < 0.75 ? mix(vec3(0.95, 0.1, 0.2), vec3(1.0, 0.75, 0.0), (l - 0.5) / 0.25)
@@ -750,7 +767,7 @@ vec4 effect(vec2 uv) {
   l = contrasted(vec3(1.0 - exp(-l * 2.0)), 1.6).r;
   l += grainAt(gl_FragCoord.xy, 1.8 * max(unit, 0.6), floor(time * 30.0)) * 0.028;
   l *= smoothstep(0.95, 0.4, length((uv - 0.5) * vec2(1.0, 0.85)) * 1.4142) * (0.93 + 0.07 * sin(gl_FragCoord.y / max(unit, 0.5) * 2.0944));
-  return vec4(mix(vec3(0.08, 1.0, 0.22), vec3(0.75, 1.0, 0.8), smoothstep(0.75, 1.1, l)) * l, lightAt(uv).a);
+  return vec4(mix(vec3(0.08, 1.0, 0.22), vec3(0.75, 1.0, 0.8), smoothstep(0.75, 1.1, l)) * l, 1.0);
 }"#,
     },
     Effect {
@@ -1622,6 +1639,7 @@ pub fn run_effects(source: &Picture, steps: &[Step], moment: Moment) -> Result<P
                 let softened = match step.before {
                     Before::Nothing | Before::Sizes => None,
                     Before::Blur => Some(picture.blurred(setting("radius") * 0.577)?),
+                    Before::Calm => Some(picture.blurred(1.155)?),
                     Before::Glow => Some(glow(&picture, setting("threshold"), setting("radius"))?),
                     Before::Neon => Some(neon(&picture, setting("strength"), moment.time as f32)?),
                 };
@@ -1675,7 +1693,9 @@ fn neon(picture: &Picture, strength: f32, time: f32) -> Result<Picture> {
     let code = format!(
         "{EFFECT_HEADER}{OWN_HEADER}
 vec4 shade(vec2 uv) {{
-  float e = smoothstep(0.10, 0.55, joeditEdges(uv, fine() / resolution) * strength * 1.5);
+  // Where the picture ends it has an edge too, but not where it fades out.
+  vec2 found = outlines(uv);
+  float e = smoothstep(0.10, 0.55, max(found.x * smoothstep(0.0, 0.1, lightAt(uv).a), found.y) * strength * 1.5);
   vec3 hue = 0.5 + 0.5 * cos(6.2831 * (uv.x * 0.5 + time * 0.1 + vec3(0.0, 0.33, 0.67)));
   return vec4(toLight(hue) * e * 1.6, 0.0);
 }}"
@@ -1790,22 +1810,57 @@ const EDGED: &[&str] = &[
     "wipe-up", "zoom-in-circles",
 ];
 
-// Those that show the picture as big cells: how wide a cell is, in pixels. Each shows the mean of what it covers (one pixel of
-// it would flicker as things move).
-const CELLS: &[(&str, &str)] = &[
-    ("pixelize", "2.0 * min(progress, 1.0 - progress) / float(squaresMin.x) * resolution.x"),
-    ("hexagonalize", "2.0 * min(progress, 1.0 - progress) / horizontalHexagons * resolution.x"),
-];
-
 // `joeditNudge` is where in the pixel it is being worked out: the shapes follow it, the pictures are read at the pixel itself and
 // stay sharp. (Names an agent's own file would not use.)
 const TRANSITION_HEADER: &str = "
 vec2 joeditNudge = vec2(0.0);
 vec4 toStraight(vec4 c) { return c.a <= 0.0 ? vec4(0.0) : vec4(toDisplay(c.rgb / c.a), c.a); }
-vec4 getFromColor(vec2 p) { return SEEN(textureLod(fromTexture, vec2(p.x - joeditNudge.x, 1.0 - p.y + joeditNudge.y), SEEN_DETAIL)); }
-vec4 getToColor(vec2 p) { return SEEN(textureLod(toTexture, vec2(p.x - joeditNudge.x, 1.0 - p.y + joeditNudge.y), SEEN_DETAIL)); }
 float speckle() { return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); }
 ";
+
+// getFromColor and getToColor: one reading of the picture.
+const READ: &str = "return SEEN(textureLod(PICTURE, at, 0.0));";
+
+// The same for hexagonalize, which reads at the middle of a cell: the mean of the cell, from seven places in it (a single pixel
+// would flicker as things move).
+const READ_HEXAGON: &str = "
+  float dist = 2.0 * min(progress, 1.0 - progress);
+  float wide = (steps > 0 ? ceil(dist * float(steps)) / float(steps) : dist) / horizontalHexagons;
+  vec4 sum = vec4(0.0);
+  for (int i = 0; i < 7; i++) {
+    float turn = float(i) * 1.0471976;
+    vec2 off = i == 6 ? vec2(0.0) : vec2(cos(turn), sin(turn) * ratio) * wide / 3.0;
+    sum += textureLod(PICTURE, at + off, log2(max(wide * resolution.x * 0.3, 1.0)));
+  }
+  return SEEN(sum / 7.0);
+";
+
+// The mean of the pixels of every cell, along one side. Cells are counted from the left, or from the bottom up.
+const MEANS: &str = "vec4 shade(vec2 uv) {
+  ivec2 whole = textureSize(source, 0), here = ivec2(gl_FragCoord.xy);
+  int size = across ? whole.x : whole.y;
+  float start = min(float(across ? here.x : here.y) * cell, float(size) - 1.0), end = start + cell, total = 0.0;
+  vec4 sum = vec4(0.0);
+  for (int i = int(start); i < size && float(i) < end; i++) {
+    float part = min(float(i) + 1.0, end) - max(float(i), start);
+    sum += texelFetch(source, across ? ivec2(i, here.y) : ivec2(here.x, size - 1 - i), 0) * part;
+    total += part;
+  }
+  return sum / max(total, 1e-6);
+}";
+
+// A picture as flat cells of wide x high pixels, each the mean of all it covers (pixelize).
+fn cells(picture: &Picture, wide: f32, high: f32) -> Result<Picture> {
+    let (width, height) = (picture.width, picture.height);
+    let (wide, high) = (wide.clamp(1.0, width as f32), high.clamp(1.0, height as f32));
+    let count = |size: u32, cell: f32| ((size as f32 / cell).ceil() as u32).max(1);
+    let (columns, rows) = (count(width, wide), count(height, high));
+    let means = Shader::glsl("cells", MEANS, &["source"], &[("across", "bool"), ("cell", "float")], 1)?;
+    let strips = means.draw(columns, height, &[picture], &[("across", &[1.0]), ("cell", &[wide])])?;
+    let small = means.draw(columns, rows, &[&strips], &[("across", &[0.0]), ("cell", &[high])])?;
+    let back = "vec4 shade(vec2 uv) { return texelFetch(source, min(ivec2(vec2(gl_FragCoord.x, resolution.y - gl_FragCoord.y) / cell), textureSize(source, 0) - 1), 0); }";
+    Shader::glsl("flat cells", back, &["source"], &[("cell", "vec2")], 1)?.draw(width, height, &[&small], &[("cell", &[wide, high])])
+}
 
 // The camera swings away: slow, very fast in the middle, slow. The smear is as long as the way it goes in that moment.
 const WHIP: &str = r#"vec4 transition(vec2 p) {
@@ -1948,7 +2003,8 @@ pub struct TransitionShader {
     shader: Shader,
     settings: IndexMap<String, Setting>,
     softens: bool, // both pictures go out of focus on the way (the "blur" transition)
-    cells: bool,   // reads the pictures in smaller copies (see CELLS)
+    squares: bool, // both pictures become flat cells first (pixelize)
+    sizes: bool,   // the pictures are read in smaller copies too (hexagonalize)
 }
 
 // An agent's own transition: a .glsl file with `vec4 transition(vec2 p)` and settings like `uniform float soft = 0.1;`.
@@ -1986,9 +2042,14 @@ pub fn prepare_transition(name: &str, set: &IndexMap<String, String>) -> Result<
     static UNIFORM: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?m)^[ \t]*uniform\s+\w+\s+\w+\s*(?:/\*.*?\*/\s*)?;[^\n]*").expect("uniform pattern"));
     let code = UNIFORM.replace_all(&transition.glsl, "");
     let in_light = IN_LIGHT.contains(&name) || OWN_TRANSITIONS.iter().any(|own| own.name == name && name != "glitch");
-    let cell = CELLS.iter().find(|(cells, _)| *cells == name).map(|(_, wide)| *wide);
-    let detail = cell.map_or("0.0".to_string(), |wide| format!("log2(max({wide} * 0.3, 1.0))"));
-    let head = format!("#define SEEN {}\n#define SEEN_DETAIL {detail}{TRANSITION_HEADER}", if in_light { "" } else { "toStraight" });
+    let read = if name == "hexagonalize" { READ_HEXAGON } else { READ };
+    let reader = |function: &str, picture: &str| format!("vec4 {function}(vec2 p) {{ vec2 at = vec2(p.x - joeditNudge.x, 1.0 - p.y + joeditNudge.y); {} }}\n", read.replace("PICTURE", picture));
+    let head = format!(
+        "#define SEEN {}{TRANSITION_HEADER}{}{}",
+        if in_light { "" } else { "toStraight" },
+        reader("getFromColor", "fromTexture"),
+        reader("getToColor", "toTexture")
+    );
     let answer = if in_light { "return c;" } else { "c.a = clamp(c.a, 0.0, 1.0); return vec4(toLight(max(c.rgb, 0.0)) * c.a, c.a);" };
     let shade = if EDGED.contains(&name) {
         "vec4 shade(vec2 uv) {
@@ -2006,7 +2067,7 @@ pub fn prepare_transition(name: &str, set: &IndexMap<String, String>) -> Result<
     let mut numbers = vec![("progress", "float"), ("ratio", "float")];
     numbers.extend(transition.settings.iter().map(|(name, setting)| (name.as_str(), setting.kind.as_str())));
     let shader = Shader::glsl(name, &format!("{head}{code}{tail}"), &["fromTexture", "toTexture"], &numbers, head.matches('\n').count() + 1)?;
-    Ok(TransitionShader { shader, settings, softens: name == "blur", cells: cell.is_some() })
+    Ok(TransitionShader { shader, settings, softens: name == "blur", squares: name == "pixelize", sizes: name == "hexagonalize" })
 }
 
 /// One picture of a transition: progress 0 = all `from`, 1 = all `to`. Eased so it starts and ends gently.
@@ -2019,7 +2080,15 @@ pub fn run_transition(shader: &TransitionShader, from: &Picture, to: &Picture, p
         let sigma = ((std::f64::consts::PI * eased).sin() * shader.settings["radius"].at(progress)[0] * f64::from(height) * 0.577) as f32;
         return shader.shader.draw(width, height, &[&from.blurred(sigma)?, &to.blurred(sigma)?], &borrowed(&numbers));
     }
-    if shader.cells {
+    if shader.squares {
+        // As the shader works them out.
+        let (now, steps, least) = (eased as f32, shader.settings["steps"].at(progress)[0] as f32, shader.settings["squaresMin"].at(progress));
+        let near = now.min(1.0 - now);
+        let dist = if steps > 0.0 { (near * steps).ceil() / steps } else { near };
+        let (wide, high) = (2.0 * dist / least[0] as f32 * width as f32, 2.0 * dist / least[1] as f32 * height as f32);
+        return shader.shader.draw(width, height, &[&cells(from, wide, high)?, &cells(to, wide, high)?], &borrowed(&numbers));
+    }
+    if shader.sizes {
         return shader.shader.draw(width, height, &[&from.with_mips()?, &to.with_mips()?], &borrowed(&numbers));
     }
     shader.shader.draw(width, height, &[from, to], &borrowed(&numbers))
@@ -2072,10 +2141,27 @@ fn clip_frames(input: &str, size: ClipSize, start: Option<f64>, duration: Option
 // stills, so not only FrameReader::ahead).
 
 // The frames of a clip (see clip_frames), read on their own thread a few frames ahead.
-fn read_ahead(input: &str, size: ClipSize, start: Option<f64>, duration: Option<f64>, yuv: bool) -> std::sync::mpsc::Receiver<Result<Frame>> {
+struct Ahead {
+    frames: std::sync::mpsc::Receiver<Result<Frame>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Iterator for Ahead {
+    type Item = Result<Frame>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.frames.recv().ok().or_else(|| {
+            // No more frames: the end of the clip, unless the thread that read them broke down.
+            let broke = self.worker.take()?.join().is_err();
+            broke.then(|| Err(anyhow::anyhow!("Reading the clip stopped half way.")))
+        })
+    }
+}
+
+fn read_ahead(input: &str, size: ClipSize, start: Option<f64>, duration: Option<f64>, yuv: bool) -> Ahead {
     let (sender, frames) = std::sync::mpsc::sync_channel(3);
     let input = input.to_string();
-    std::thread::spawn(move || match clip_frames(&input, size, start, duration, yuv) {
+    let worker = std::thread::spawn(move || match clip_frames(&input, size, start, duration, yuv) {
         Ok(reader) => {
             for frame in reader {
                 if sender.send(frame).is_err() {
@@ -2087,7 +2173,7 @@ fn read_ahead(input: &str, size: ClipSize, start: Option<f64>, duration: Option<
             let _ = sender.send(Err(error));
         }
     });
-    frames
+    Ahead { frames, worker: Some(worker) }
 }
 
 // ---------- Commands ----------
@@ -2278,12 +2364,12 @@ pub fn transition(first: &str, second: &str, output: &str, name: &str, duration:
             }
         }
         // 2. The overlap: both clips at once. One that ends early holds its last frame.
-        let (tail, start) = (read_ahead(first, size, Some(head), Some(duration), first_yuv.is_some()), read_ahead(second, size, None, Some(duration), second_yuv.is_some()));
+        let (mut tail, mut start) = (read_ahead(first, size, Some(head), Some(duration), first_yuv.is_some()), read_ahead(second, size, None, Some(duration), second_yuv.is_some()));
         let (mut from, mut to) = (None, None);
         let count = js_round(duration * fps).max(1.0) as u64;
         for n in 0..count {
-            for (reader, held, given) in [(&tail, &mut from, first_yuv), (&start, &mut to, second_yuv)] {
-                if let Ok(frame) = reader.recv() {
+            for (reader, held, given) in [(&mut tail, &mut from, first_yuv), (&mut start, &mut to, second_yuv)] {
+                if let Some(frame) = reader.next() {
                     *held = Some(on_chip(&frame?.pixels, given)?);
                 }
             }

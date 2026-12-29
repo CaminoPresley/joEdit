@@ -499,20 +499,89 @@ fn mean_green(pixels: &[u8]) -> f64 {
 }
 
 #[test]
-fn line_drawings_are_as_strong_in_a_small_picture_as_in_a_big_one() {
+fn line_drawings_are_as_strong_on_4k_and_find_faint_edges_in_a_small_picture() {
     if !has_gpu() {
         return skip("no graphics chip");
     }
-    // Soft edges, as wide a part of the picture at every size (4.0 drew them twice as strong at half the size).
+    // Soft edges, as wide a part of the picture at both sizes (4.0 drew them half as strong on 4K).
     let hills = |x: f64, y: f64| {
-        let v = (128.0 + 60.0 * (x * 120.0).sin() * (y * 70.0).sin()) as u8;
+        let v = (128.0 + 60.0 * (x * 60.0).sin() * (y * 70.0).sin()) as u8;
         [v, v, v, 255]
     };
     for name in ["sketch", "neon"] {
-        let plain = |v| drawn(name, "", 960, 540, move |_, _| [v, v, v, 255]);
-        let (small, big, nothing) = (mean_green(&drawn(name, "", 960, 540, hills)), mean_green(&drawn(name, "", 1920, 1080, hills)), mean_green(&plain(128)));
-        let (small, big) = ((small - nothing).abs(), (big - nothing).abs());
-        assert!(big > 3.0 && (small / big - 1.0).abs() < 0.15, "{name}: {small} and {big}");
+        let change = |side: u32| (mean_green(&drawn(name, "", side, side, hills)) - mean_green(&drawn(name, "", side, side, |_, _| [128, 128, 128, 255]))).abs();
+        let (normal, big) = (change(1080), change(2160));
+        assert!(normal > 3.0 && (big / normal - 1.0).abs() < 0.2, "{name}: {normal} and {big}");
+    }
+    // A slightly lighter box on grey, at 360p: its outline shines.
+    let faint = |x: f64, y: f64| if (0.19..0.81).contains(&x) && (0.22..0.78).contains(&y) { [128, 128, 128, 255] } else { [112, 112, 112, 255] };
+    let brightest = drawn("neon", "", 640, 360, faint).chunks_exact(4).map(|p| p[0]).max().unwrap();
+    assert!(brightest > 150, "{brightest}");
+}
+
+#[test]
+fn a_glow_around_letters_leaves_the_gaps_between_them_see_through() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    // White bars 24 pixels wide on nothing, 16 apart.
+    let bars = |x: f64, y: f64| if (0.2..0.8).contains(&y) && (x * 640.0) % 40.0 < 24.0 { [255; 4] } else { [0; 4] };
+    for name in ["bloom", "neon"] {
+        let made = drawn(name, "", 640, 360, bars);
+        let gap = &made[(180 * 640 + 320 + 32) * 4..][..4];
+        assert!((10..=100).contains(&gap[3]), "{name}: {gap:?}");
+        assert_eq!(made[(180 * 640 + 320 + 12) * 4 + 3], 255, "{name}");
+    }
+}
+
+#[test]
+fn neon_draws_no_line_where_a_picture_fades_out() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    // A white bar that fades in over 180 pixels.
+    let fade = |x: f64, y: f64| {
+        let at = x * 640.0 - 230.0;
+        if (0.2..0.8).contains(&y) && (0.0..360.0).contains(&at) { [255, 255, 255, (at / 180.0 * 255.0).min(255.0) as u8] } else { [0; 4] }
+    };
+    let made = drawn("neon", "", 640, 360, fade);
+    let most = (215..260).map(|x| made[(180 * 640 + x) * 4 + 3]).max().unwrap();
+    assert!(most < 60, "{most}");
+}
+
+#[test]
+fn thermal_is_calm_on_fine_stripes_at_4k() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    let made = drawn("thermal", "", 2160, 2160, |x, _| {
+        let v = if ((x * 2160.0) as u32).is_multiple_of(3) { 230 } else { 20 };
+        [v, v, v, 255]
+    });
+    let (low, high) = made[(1000 * 2160 + 500) * 4..][..600 * 4].chunks_exact(4).fold((255, 0), |(low, high), p| (p[0].min(low), p[0].max(high)));
+    assert!(high - low < 12, "{low} to {high}");
+}
+
+#[test]
+fn cells_show_the_mean_of_what_they_cover_in_any_shape() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    let (width, height) = (640u32, 360u32);
+    let picture = |value: &dyn Fn(u32, u32) -> u8| -> Vec<u8> { (0..width * height).flat_map(|n| { let v = value(n % width, n / width); [v, v, v, 255] }).collect() };
+    let half_way = |name: &str, set: &str, picture: &[u8]| fx::transition_frame(&fx::prepare_transition(name, &fx::parse_set(set).unwrap()).unwrap(), picture, picture, width, height, 0.5).unwrap();
+    // Cells 80 wide and 2 high on stripes 4 high: they stay, and the other way round too.
+    let spread = |pixels: &[u8]| { let mean = mean_green(pixels); pixels.chunks_exact(4).map(|p| (f64::from(p[1]) - mean).abs()).sum::<f64>() / f64::from(width * height) };
+    for (set, stripes) in [("squaresMin=8 180", picture(&|_, y| if y / 4 % 2 == 0 { 220 } else { 30 })), ("squaresMin=320 6", picture(&|x, _| if x / 4 % 2 == 0 { 220 } else { 30 }))] {
+        let made = half_way("pixelize", set, &stripes);
+        assert!(spread(&made) > spread(&stripes) * 0.95, "{set}: {} became {}", spread(&stripes), spread(&made));
+    }
+    // One white pixel in 16: every cell of 32 x 18 is as bright as they are together (in light: 1/16 of white).
+    let dots = picture(&|x, y| if x % 4 == 0 && y % 4 == 0 { 255 } else { 0 });
+    for name in ["pixelize", "hexagonalize"] {
+        let made = half_way(name, "", &dots);
+        let (low, high) = made.chunks_exact(4).fold((255, 0), |(low, high), p| (p[1].min(low), p[1].max(high)));
+        assert!(low > 60 && high < 82, "{name}: {low} to {high}");
     }
 }
 
@@ -559,8 +628,7 @@ fn grain_leaves_black_black_and_a_glow_reaches_beyond_a_cutout() {
     let glow = drawn("bloom", "", 128, 64, |x, _| if x < 0.5 { [255; 4] } else { [0; 4] });
     let beside = &glow[(32 * 128 + 70) * 4..][..4];
     let far = &glow[(32 * 128 + 127) * 4..][..4];
-    assert!(beside[3] > 60 && beside[0] > 200 && far[3] < beside[3], "{beside:?} {far:?}");
-    assert_eq!(drawn("night-vision", "", 64, 64, |_, _| [0; 4]), vec![0; 64 * 64 * 4]);
+    assert!((20..=100).contains(&beside[3]) && beside[0] > 200 && far[3] < beside[3], "{beside:?} {far:?}");
 }
 
 #[test]
