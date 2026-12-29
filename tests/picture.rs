@@ -1003,11 +1003,11 @@ fn a_masked_edit_keeps_every_pixel_outside_the_mask() {
         assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
         fs::read_to_string(home.join("asked-with.txt")).unwrap()
     };
-    let asked = run(&["picture", "edit", &file("blue.png"), &file("half.png"), "--prompt", "make it red", "--mask", &file("right.png"), "--ref", &file("right.png")]);
+    let asked = run(&["picture", "edit", &file("blue.png"), &file("half-edited.png"), "--prompt", "make it red", "--mask", &file("right.png"), "--ref", &file("right.png")]);
     assert_eq!(asked, "ref:1 edit:1 depth:0");
-    assert_eq!(info(&file("half.png")), picture_info(400, 200, "PNG"));
-    assert_eq!(rgba(&file("half.png"), Some("180x200+0+0")), rgba(&file("blue.png"), Some("180x200+0+0")));
-    assert_eq!(pixel(&file("half.png"), 300, 100), "srgb(255,0,0)");
+    assert_eq!(info(&file("half-edited.png")), picture_info(400, 200, "PNG"));
+    assert_eq!(rgba(&file("half-edited.png"), Some("180x200+0+0")), rgba(&file("blue.png"), Some("180x200+0+0")));
+    assert_eq!(pixel(&file("half-edited.png"), 300, 100), "srgb(255,0,0)");
     // Without a mask the whole picture is the model's, at the input's size.
     run(&["picture", "edit", &file("blue.png"), &file("whole.png"), "--prompt", "make it red"]);
     assert_eq!((pixel(&file("whole.png"), 5, 5).as_str(), info(&file("whole.png")).width), ("srgb(255,0,0)", 400));
