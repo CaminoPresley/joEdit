@@ -572,14 +572,16 @@ fn pictures_in(file: &str, stream: &str, between: Option<[f64; 2]>, sums: bool) 
     if sums {
         args.extend(strings!["-show_data_hash", "CRC32"]);
     }
-    args.extend(strings!["-show_entries", "packet=pts_time,duration_time,flags,data_hash", "-of", "compact=p=0", file]);
+    args.extend(strings!["-show_entries", "packet=pts_time,dts_time,duration_time,flags,data_hash", "-of", "compact=p=0", file]);
     let mut pictures: Vec<Pictured> = Vec::new();
+    let mut decoded: Vec<f64> = Vec::new(); // when each is decoded: all an .avi says about its times
     let read = run_lines("ffprobe", &args, |line| {
         let mut picture = Pictured { time: f64::NAN, long: 0.0, whole: false, sum: 0 };
-        let mut shown = false;
+        let (mut shown, mut decode) = (false, f64::NAN);
         for (key, value) in line.split('|').filter_map(|field| field.split_once('=')) {
             match key {
                 "pts_time" => picture.time = value.parse().unwrap_or(f64::NAN),
+                "dts_time" => decode = value.parse().unwrap_or(f64::NAN),
                 "duration_time" => picture.long = value.parse().unwrap_or(0.0),
                 // The file can ask for some not to be shown (D: discard), as in a clip cut without encoding it again.
                 "flags" => (picture.whole, shown) = (value.contains('K'), !value.contains('D')),
@@ -589,16 +591,22 @@ fn pictures_in(file: &str, stream: &str, between: Option<[f64; 2]>, sums: bool) 
         }
         if shown {
             pictures.push(picture);
+            decoded.push(decode);
         }
     });
     if between.is_some() && (read.is_err() || pictures.is_empty()) {
         return pictures_in(file, stream, None, sums); // a raw stream cannot be searched
     }
     read?;
-    let timed = pictures.iter().all(|picture| !picture.time.is_nan());
+    if pictures.iter().any(|picture| picture.time.is_nan()) {
+        let known = pictures.iter().zip(&decoded).all(|(picture, time)| picture.time.is_nan() && !time.is_nan());
+        for (n, picture) in pictures.iter_mut().enumerate() {
+            picture.time = if known { decoded[n] } else { n as f64 * picture.long };
+        }
+    }
     let (mut latest, mut end, mut moved) = (f64::MIN, f64::MIN, 0.0);
-    for (n, picture) in pictures.iter_mut().enumerate() {
-        picture.time = if timed { picture.time } else { n as f64 * picture.long } + moved;
+    for picture in &mut pictures {
+        picture.time += moved;
         if picture.time < latest && picture.whole {
             // Recordings put one after another: the times begin again, and ffmpeg goes on from where it was.
             moved += end - picture.time;
@@ -637,19 +645,26 @@ fn reading_from(from: f64, late: f64, file_start: f64) -> (Vec<String>, String) 
     (if from > 0.0 { strings!["-ss", num(from)] } else { Vec::new() }, String::new())
 }
 
-// Where to begin reading the picture of a file that has no list of its key frames (.ts, .mts, .mpg). There ffmpeg lands
+// Files without a list of their key frames: .ts, .mts, .mpg.
+fn no_key_list(file: &Probe) -> bool {
+    ["mpegts", "mpeg"].contains(&file.format.format_name.as_str())
+}
+
+// Where to begin reading the picture of a file that has no list of its key frames. There ffmpeg lands
 // somewhere before `from`, and shows nothing until the next key frame comes, which can be after it. So reading begins a
 // little before the last key frame up to `from`; or at the start of the file, when there is none in the ten seconds before.
 // Answers like reading_from.
-fn reading_from_key(file: &str, stream: &str, from: f64, file_start: f64) -> Result<(Vec<String>, String)> {
+fn reading_from_key(file: &str, stream: &Stream, from: f64, file_start: f64) -> Result<(Vec<String>, String)> {
     let moment = file_start + from;
-    let near = pictures_in(file, stream, Some([round_to((moment - 10.0).max(0.0), 4), round_to(moment + 0.1, 4)]), false)?;
+    let near = pictures_in(file, &stream.index.to_string(), Some([round_to((moment - 10.0).max(0.0), 4), round_to(moment + 0.1, 4)]), false)?;
     let key = near.iter().filter(|picture| picture.whole && picture.time <= moment + 1e-6).map(|picture| picture.time).reduce(f64::max);
     let begin = round_to(key.unwrap_or(0.0) - file_start - 0.3, 6);
     if begin <= 0.0 {
         return Ok(reading_from(from, f64::INFINITY, file_start));
     }
-    Ok((strings!["-ss", num(begin)], format!("PTS-{}/TB", num(round_to(from - begin, 6)))))
+    // ffmpeg's times begin where the picture does, when that is after the moment it was sent to.
+    let zero = begin.max(stream.start_time.unwrap_or(0.0) - file_start);
+    Ok((strings!["-ss", num(begin)], format!("PTS-({})/TB", num(round_to(from - zero, 6)))))
 }
 
 // How long after the file's start a stream starts. Less than 0.1 s is how files are written, not how they were meant.
@@ -1937,9 +1952,9 @@ impl Footage {
         // begun before it, and is all there is when `to` comes before the next one.
         let file_start = probed.format.start_time.unwrap_or(0.0);
         let late = lateness(stream, &probed);
-        let unlisted = play.from > 0.0 && ["mpegts", "mpeg"].contains(&probed.format.format_name.as_str());
+        let unlisted = play.from > 0.0 && no_key_list(&probed);
         let (seek, times) = match unlisted && late <= play.from {
-            true => reading_from_key(play.file, &stream.index.to_string(), play.from, file_start)?,
+            true => reading_from_key(play.file, stream, play.from, file_start)?,
             false => reading_from(play.from, late, file_start),
         };
         let mut args = strings!["-hide_banner", "-loglevel", "error"];
@@ -1990,7 +2005,7 @@ impl Footage {
             // many pictures at the end do not count.
             let last_frame = |without: usize| -> Result<i64> {
                 // (ffmpeg takes a picture that starts a little late in some files, MPEG-TS for one, as their start.)
-                let start = (file_start + from).max(if late > from { 0.0 } else { stream_start });
+                let start = (file_start + from).max(if late > from || unlisted { 0.0 } else { stream_start });
                 let mut pictures = pictures_in(&file, &stream, Some([round_to(start.max(0.0), 4), round_to(start + reads + 1.0, 4)]), false)?;
                 pictures.sort_by(|a, b| b.time.total_cmp(&a.time));
                 let shown = |time: f64| ((time / speed - rounding - 0.001) * fps - 0.01).ceil() as i64; // as fps_on_screen counts
@@ -2457,6 +2472,10 @@ impl Drawer {
             let skipped = ((first - start) * ctx.fps + 1e-6).floor().max(0.0);
             let from = layer.from.unwrap_or(0.0) + skipped / ctx.fps;
             let end = if details.picture_duration > 0.0 { details.picture_duration } else { details.duration };
+            // In some files (.ts, .mpg) the frames read begin with the picture, also when it starts after `from`.
+            let probed = probe(&file)?;
+            let late = probed.video().filter(|_| no_key_list(&probed)).map_or(0.0, |stream| lateness(stream, &probed));
+            let waits = ((late - from).max(0.0) * ctx.fps - 0.01).ceil() as i64;
             let options = FrameOptions {
                 fps: Some(ctx.fps),
                 start: Some(from.min((end - 0.25 / details.fps.max(1.0)).max(0.0))),
@@ -2467,7 +2486,7 @@ impl Drawer {
                 ..Default::default()
             };
             drawer.natural = (frame_width, frame_height);
-            drawer.content = Content::Video { frames: read_frames(&file, &options)?.ahead(3), picture: None, shown: skipped as i64 - 1 };
+            drawer.content = Content::Video { frames: read_frames(&file, &options)?.ahead(3), picture: None, shown: skipped as i64 + waits - 1 };
         } else {
             let style = words_style(layer, ctx);
             let text = layer.text.clone().unwrap_or_default();
@@ -2566,7 +2585,7 @@ impl Drawer {
         // A video layer moves on even while it is see-through, so it stays in time.
         if let Content::Video { frames, picture, shown } = &mut self.content {
             let wanted = (t * ctx.fps + 1e-6).floor() as i64;
-            while *shown < wanted {
+            while *shown < wanted || picture.is_none() {
                 let Some(next) = frames.next().transpose()? else { break };
                 *shown += 1;
                 if *shown == wanted || picture.is_none() {

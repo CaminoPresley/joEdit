@@ -2027,6 +2027,65 @@ fn a_sound_or_picture_that_starts_late_in_its_file_starts_late_in_the_film() {
     }
 }
 
+// A .ts or .mpg whose picture starts after its sound: ffmpeg's times then begin with the picture, wherever it was sent to.
+#[test]
+fn a_late_picture_in_a_ts_or_mpg_shows_the_frame_that_is_due() {
+    let dir = folder("movie-late-ts", &[]);
+    // The picture's light tells its number.
+    let picture = "nullsrc=s=64x64:r=30:d=4,geq=lum='30+N':cb=128:cr=128";
+    let encodes = [("ts", ["libx264", "-crf", "0"], "mpegts"), ("mts", ["libx264", "-crf", "0"], "mpegts"), ("mpg", ["mpeg2video", "-q:v", "1"], "mpeg")];
+    for (kind, encode, form) in encodes {
+        for late in [0.6, 2.0] {
+            let clip = format!("late-{late}.{kind}");
+            run_ffmpeg(&[&["-loglevel", "error", "-y", "-itsoffset", &late.to_string(), "-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", "sine=d=6", "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-g", "30", "-bf", "0", "-c:v"][..], &encode, &["-f", form, &at(&dir, &clip)]].concat());
+            // (How long after its sound the picture starts, as the file says: an .mpg rounds it.)
+            let probed = joedit::core::shared::probe(&at(&dir, &clip)).unwrap();
+            let starts = probed.video().unwrap().start_time.unwrap() - probed.format.start_time.unwrap();
+            assert!((starts - late).abs() < 0.05, "{clip} starts its picture at {starts}");
+            for speed in [1.0, 2.0] {
+                let begins = [late - 0.2, late + 0.08, late + 0.31, late + 0.98, late + 1.52];
+                let scenes: Vec<Value> = begins.iter().map(|from| json!({ "video": clip, "from": from, "speed": speed, "duration": 0.6 })).collect();
+                // And once as a layer over black, from before its picture starts.
+                let layer = json!([{ "video": clip, "width": 1, "at": 0, "from": late - 0.2, "duration": 1 }]);
+                let films = [json!({ "size": "64x64", "fps": 30, "scenes": scenes }), json!({ "size": "64x64", "fps": 30, "scenes": [{ "color": "black", "duration": 1, "layers": layer }] })];
+                for (n, film) in films.iter().enumerate().take(if speed == 1.0 { 2 } else { 1 }) {
+                    ok(&["movie", "render", &write(&dir, "movie.json", film), &at(&dir, "out.mp4")]);
+                    let shown = first_pixels(&at(&dir, "out.mp4"));
+                    let (begins, long) = if n == 0 { (&begins[..], 18) } else { (&begins[..1], 30) };
+                    assert_eq!(shown.len(), begins.len() * long);
+                    for (scene, from) in begins.iter().enumerate() {
+                        for frame in 0..long {
+                            let due = (from + frame as f64 / 30.0 * speed - starts) * 30.0;
+                            let pixel = f64::from(shown[scene * long + frame]);
+                            if due > 1.0 {
+                                let wanted = (30.0 + due - 16.0) * 255.0 / 219.0;
+                                assert!((pixel - wanted).abs() < 2.6, "{clip} from {from} at {speed}, frame {frame} (film {n}): {pixel}, not {wanted}");
+                            } else if due < -1.0 {
+                                assert!(pixel < 20.0, "{clip} from {from} at {speed}, frame {frame} (film {n}): {pixel} before its picture starts");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Each kind of file has its own way of telling when a picture shows: an .avi only when it is decoded.
+#[test]
+fn every_kind_of_video_file_holds_the_whole_film() {
+    let dir = folder("movie-kinds", &[]);
+    for fps in [24.0_f64, 25.0, 29.97, 30.0, 60.0] {
+        let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": fps, "scenes": [{ "color": "red", "duration": 1 }] }));
+        let kinds: &[&str] = if fps == 25.0 { &["avi", "mp4", "m4v", "mov", "mkv"] } else { &["avi"] };
+        for kind in kinds {
+            let film = at(&dir, &format!("out.{kind}"));
+            ok(&["movie", "render", &movie, &film]);
+            assert_eq!(frames_of(&film), fps.round() as u64, "{kind} at {fps} fps");
+        }
+    }
+}
+
 // Clips that start together and ones whose sound or picture starts late, in one film: each keeps its own time.
 #[test]
 fn a_late_sound_or_picture_moves_nothing_in_the_other_scenes() {
