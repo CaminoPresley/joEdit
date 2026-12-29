@@ -4627,6 +4627,11 @@ const NVIDIA_GPU_MODELS: &[(&str, &str)] = &[
     ("stems", "htdemucs_fp16weights.onnx"),  // 40 s of music: 23.2 → 11.5; takes 3.7 GB of the card's memory
 ];
 
+/// What a Mac's GPU runs on top of that (M5 Pro). Not measured elsewhere yet.
+const MAC_GPU_MODELS: &[(&str, &str)] = &[
+    ("kokoro", "onnx/model.onnx"), // 3 minutes of speech: 23.4 s → 13.5, with a twentieth of the processor's work
+];
+
 // Set when a model runs on the GPU, and when one failed there: from then on this run keeps to the CPU.
 static ONNX_GPU_USED: AtomicBool = AtomicBool::new(false);
 static ONNX_GPU_OFF: AtomicBool = AtomicBool::new(false);
@@ -4641,7 +4646,7 @@ fn for_gpu(name: &str, file: &str) -> bool {
     // With several cards it is not certain that the memory looked at is that of the card it would run on.
     let fits = || hardware().cards == 1 && hardware().vram_gb >= 6.0;
     let nvidia = || cfg!(windows) && NVIDIA_GPU_MODELS.contains(&(name, file)) && (name != "stems" || fits());
-    !ONNX_GPU_OFF.load(std::sync::atomic::Ordering::Relaxed) && (GPU_MODELS.contains(&(name, file)) || nvidia())
+    !ONNX_GPU_OFF.load(std::sync::atomic::Ordering::Relaxed) && (GPU_MODELS.contains(&(name, file)) || nvidia() || cfg!(target_os = "macos") && MAC_GPU_MODELS.contains(&(name, file)))
 }
 
 /// One ONNX file of an installed model, ready to run with ONNX Runtime (lock it to run: `session.lock()`).

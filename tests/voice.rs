@@ -45,6 +45,43 @@ fn speak_with_kokoro_in_english_and_spanish() {
 }
 
 #[test]
+fn numbers_signs_and_short_forms_are_read_as_a_narrator_says_them() {
+    for (text, said) in [
+        ("Dr. Smith lives on St. James St. now.", "Doctor Smith lives on Saint James Street now."),
+        ("It costs $2.5M, or $1,250.50 a month.", "It costs 2 point 5 million dollars, or 1250 dollars and 50 cents a month."),
+        ("Meet me at 10:30 AM on 12/29/2026.", "Meet me at 10 30 ay em on December 29th, 20 26."),
+        ("5kg at 60 mph, -3°C outside", "5 kilograms at 60 miles per hour, minus 3 degrees Celsius outside"),
+        ("Call 555-0142.", "Call 5 5 5, 0 1 4 2."),
+        ("Go to www.example.com/start", "Go to W W W dot example dot com slash start"),
+        ("Henry VIII, Chapter IV", "Henry the 8th, Chapter 4"),
+        ("- one\n- two", "one\ntwo"),
+        ("Version 3.0.0 is 1/2 the size", "Version 3 point 0 point 0 is one half the size"),
+    ] {
+        assert_eq!(voice::reading(text, "af_heart"), said);
+    }
+    // The British say the day first.
+    assert_eq!(voice::reading("On 03/04/2026.", "bm_george"), "On April 3rd, 20 26.");
+    assert_eq!(voice::reading("On 03/04/2026.", "af_heart"), "On March 4th, 20 26.");
+    assert_eq!(voice::reading("Cuesta 3,50 € a las 8:30.", "ef_dora"), "Cuesta 3 euros con 50 a las 8 y 30.");
+    assert_eq!(voice::reading("M. Dupont arrive à 8 h 30.", "ff_siwis"), "monsieur Dupont arrive à 8 heures 30.");
+}
+
+#[test]
+fn words_have_the_sounds_kokoro_learned() {
+    let us = |text: &str| voice::sounds(text, "af_heart").unwrap();
+    // From the list of words, also with an ending; the sentence around them stays as it was.
+    assert_eq!(us("The housing opened."), "ðə hˈWzɪŋ ˈOpᵊnd.");
+    // Two words that are written the same.
+    assert_ne!(us("I use it."), us("I juice it."));
+    assert!(us("They live here.").contains("lˈɪv") && us("The show is live.").contains("lˈIv"));
+    assert!(us("I have read it.").contains("ɹˈɛd") && us("I will read it.").contains("ɹˈid"));
+    // Brackets and quotes make a pause.
+    assert!(us("He (the captain) said “go”.").contains('('));
+    // A word of another language is said, not the mark espeak-ng puts beside it.
+    assert!(!voice::sounds("Le week-end avec le marketing", "ff_siwis").unwrap().contains("(en)"));
+}
+
+#[test]
 fn a_missing_espeak_language_file_is_written_again_so_speech_stays_the_same() {
     if !has_model("kokoro") {
         return skip("kokoro model not installed");
@@ -229,6 +266,10 @@ fn clone_speaks_with_any_emotion_and_pace() {
     }
     let consent = "Test voice made by the developer for a test";
     // --pace 0 runs without guidance (one pass instead of two); --emotion 1 is the most expressive.
+    // More than 300 letters are said in two parts.
+    let long = "The boats came home before the evening, and the harbor was quiet again. ".repeat(5);
+    ok_json(&["voice", "clone", &file("cloned-long.wav"), "--sample", &SAMPLE, "--text", &long, "--consent", consent]);
+    assert!(duration(&file("cloned-long.wav")) > 12.0);
     for (name, emotion, pace) in [("plain", "0.25", "0"), ("excited", "1", "1")] {
         let output = file(&format!("cloned-{name}.wav"));
         ok_json(&["voice", "clone", &output, "--sample", &SAMPLE, "--text", "Hello there.", "--consent", consent, "--emotion", emotion, "--pace", pace]);
@@ -323,7 +364,30 @@ fn stems_gives_four_stems_that_follow_the_music_across_pieces() {
     for name in ["drums", "other", "vocals"] {
         assert!(!std::path::Path::new(&file(&format!("four/{name}.wav"))).exists(), "{name}.wav is left from the earlier split");
     }
-    assert!(std::path::Path::new(&file("four/without-bass.wav")).exists());
+    // The one stem and the rest are the whole song again.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("parts.wav"), "-ar", "44100", "-c:a", "pcm_s16le", "-fflags", "+bitexact", &file("parts-16.wav")]);
+    let samples = |path: &str| -> Vec<i32> { std::fs::read(file(path)).unwrap()[44..].chunks_exact(2).map(|s| i32::from(i16::from_le_bytes([s[0], s[1]]))).collect() };
+    let (song, bass, rest) = (samples("parts-16.wav"), samples("four/bass.wav"), samples("four/without-bass.wav"));
+    assert_eq!((song.len(), song.len()), (bass.len(), rest.len()));
+    assert!(song.iter().zip(bass.iter().zip(&rest)).all(|(song, (bass, rest))| (song - bass - rest).abs() <= 3));
+}
+
+#[test]
+fn a_new_paragraph_is_a_longer_pause_than_a_new_sentence() {
+    if !has_model("kokoro") {
+        return skip("kokoro model not installed");
+    }
+    // The longest silence inside the speech, in seconds.
+    let pause = |name: &str, text: &str| {
+        ok(&["voice", "speak", &file(name), "--text", text]);
+        let bytes = std::fs::read(file(name)).unwrap();
+        let loud: Vec<bool> = bytes[44..].chunks_exact(480).map(|step| step.chunks_exact(2).any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 300)).collect();
+        let (first, last) = (loud.iter().position(|l| *l).unwrap(), loud.iter().rposition(|l| *l).unwrap());
+        loud[first..last].split(|l| *l).map(<[bool]>::len).max().unwrap() as f64 / 100.0
+    };
+    let sentences = pause("sentences.wav", "The boats are home. The harbor is quiet.");
+    let paragraphs = pause("paragraphs.wav", "The boats are home.\n\nThe harbor is quiet.");
+    assert!((0.25..0.85).contains(&sentences) && (0.85..1.2).contains(&paragraphs), "{sentences} {paragraphs}");
 }
 
 #[test]

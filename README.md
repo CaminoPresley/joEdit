@@ -75,4 +75,4 @@ Every command is `joedit <area> <command>` and prints one line of JSON. The guid
 
 ## License
 
-GPL-3.0-or-later (joEdit's ffmpeg add-on is a GPL build of FFmpeg). The built-in fonts are under the SIL Open Font License; each add-on (raylib: zlib, ONNX Runtime and Three.js: MIT, audio.cpp: Apache-2.0), model and pack shows its own license in `packs`.
+GPL-3.0-or-later (joEdit's ffmpeg add-on is a GPL build of FFmpeg). The built-in fonts are under the SIL Open Font License; the built-in list of how English words sound comes from Misaki (Apache-2.0); each add-on (raylib: zlib, ONNX Runtime and Three.js: MIT, audio.cpp: Apache-2.0), model and pack shows its own license in `packs`.
