@@ -183,7 +183,7 @@ fn a_video_that_changes_size_keeps_every_frame() {
 fn frames_are_the_same_as_the_processor_decodes() {
     let make = |name: &str, more: &[&str]| {
         let path = file(name);
-        let mut args = vec!["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=1"];
+        let mut args = vec!["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=3"];
         args.extend(TAGGED);
         args.extend(more);
         args.push(&path);
@@ -202,15 +202,20 @@ fn frames_are_the_same_as_the_processor_decodes() {
         make("deep12.mp4", &["-c:v", "libx265", "-x265-params", "log-level=none", "-pix_fmt", "yuv420p12le"]),
         make("deep10.mp4", &["-c:v", "libx265", "-x265-params", "log-level=none", "-pix_fmt", "yuv420p10le"]),
     ];
+    let mut other = Vec::new();
     for video in videos {
         let raw = Command::new(FFMPEG.as_str())
-            .args(["-loglevel", "error", "-i", &video, "-vf", "scale=320:240:flags=bicubic+accurate_rnd+full_chroma_int,format=rgba", "-f", "rawvideo", "-"])
+            .args(["-loglevel", "error", "-i", &video, "-vf", "scale=640:360:flags=bicubic+accurate_rnd+full_chroma_int,format=rgba", "-f", "rawvideo", "-"])
             .output()
             .unwrap()
             .stdout;
         let read: Vec<u8> = read_frames(&video, &FrameOptions::default()).unwrap().flat_map(|frame| frame.unwrap().pixels).collect();
-        assert!(!raw.is_empty() && raw == read, "{video}: other frames ({} and {} bytes)", raw.len(), read.len());
+        assert!(!raw.is_empty());
+        if raw != read {
+            other.push(video);
+        }
     }
+    assert!(other.is_empty(), "other frames than the processor's: {other:?}");
 }
 
 #[test]

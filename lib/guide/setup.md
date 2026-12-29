@@ -41,7 +41,10 @@ Everything works the same on all three; `doctor` gives each fix for this system.
   language model) and runs its language model on PyTorch. Both report `seconds` and `vramGb` (peak GPU memory). Blender and Chrome or Edge are found in their usual folders.
 - **Linux:** the picture of a film, looks, effects and `parallax` need a Vulkan driver and no display, so they run on a server too. Without a graphics card, Mesa's software driver draws the same pictures, slowly (`apt install mesa-vulkan-drivers`).
 - **Which chip does what:** films, looks and effects are drawn on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can, and the processor when they can't;
-  `JOEDIT_AI_CPU=1` keeps the first five on the processor. The other models run on the processor. On Macs with Apple Silicon, edits read and write H.264 with the chip's media engine; `JOEDIT_VIDEO_CPU=1` does it on the processor (smaller files, slower).
+  `JOEDIT_AI_CPU=1` keeps the first five on the processor. The other models run on the processor.
+- **Who writes the video:** on Macs with Apple Silicon the chip's media engine writes the finished H.264 of `video` and `fx` commands, `picture animate` and `picture parallax`: as sharp as x264 or sharper, with a fraction of the processor's work, in files 25 to 95% bigger.
+  x264 writes everything else: films (`movie`, `film`), drawings (`graphics`), moving grain, talking photos, pictures wider or higher than 4096, and all video on Windows, Linux and virtual machines. If the media engine fails, x264 does the same work again by itself.
+  `JOEDIT_VIDEO_CPU=1` leaves all video to the processor: for the smallest files. Videos are always read by the processor.
 
 ## Long work
 - **Background:** `--background` on any command answers `{"job": id}` at once. `jobs wait <id>` returns the command's normal result when it is done; `jobs list` shows every job, a running one with its `progress`
