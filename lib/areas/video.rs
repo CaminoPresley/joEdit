@@ -59,21 +59,6 @@ fn fraction(text: &str) -> f64 {
     if den != 0.0 && num.is_finite() && num > 0.0 { num / den } else { 0.0 }
 }
 
-// What a file really holds, for an edit that is put together from pieces of it: a cut-off file is refused. Both must be true of it: ffmpeg
-// complains, and there is clearly less than the file says. Alone, either is true of files with nothing wrong.
-fn held_whole(input: &str, source: &VideoInfo) -> Result<Held> {
-    let held = held(input, &probe(input)?)?;
-    // (Where only the file says how long it is, that is for all its tracks together, and counts from 0.)
-    let (there, says) = if source.picture_duration > 0.0 { (held.picture, source.picture_duration) } else { (held.end, source.duration) };
-    if !held.complaint.is_empty() && there + (1.5 / source.avg_fps.max(1.0)).max(0.1) < says {
-        bail!(
-            "\"{input}\" is cut off: it has {} of its {} seconds ({}). {CLI} video convert <file> <new.mp4> keeps what can be read.",
-            round(there), round(says), held.complaint.lines().last().unwrap_or("")
-        );
-    }
-    Ok(held)
-}
-
 // A file to read in parts, from any place in it: this one, or when its pictures do not say when they are shown, a copy that
 // does (read once from start to end, and nearly without loss).
 fn with_times(input: &str, held: &Held, folder: &Path) -> Result<String> {
@@ -279,8 +264,8 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
     // From the key frame before the start on: what lies before it has times below 0, and is dropped here.
     let picture = format!("{},{}", fps_on_screen(edit_fps(&source)), picture_chain(&VideoInfo { vfr: false, ..source.clone() }, "", output));
     // Up to where the picture begins there is nothing to jump over: a jump would land on the first picture, and lose the sound
-    // before it. (Nor can an .avi be asked for its start.)
-    let begins = probe(input)?.video().and_then(|picture| picture.start_time).unwrap_or(0.0);
+    // before it. (Nor can an .avi be asked for its start, and raw H.264 has no times to jump by.)
+    let begins = probe(input)?.video().and_then(|picture| picture.start_time).unwrap_or(f64::INFINITY);
     let mut args = if start <= begins { strings!["-itsoffset", -start] } else { strings!["-noaccurate_seek", "-ss", start] };
     args.extend(strings!["-i", input, "-t", length, "-map", "0:v:0", "-vf", picture]);
     args.extend(sound_map(output));
@@ -328,25 +313,25 @@ fn edit_in_parts(source: &VideoInfo, [input, output]: [&str; 2], filters: &str, 
     let steady = !source.vfr && picture.start_time == Some(0.0) && picture.frames.is_some_and(|count| count as f64 > length * own - 0.5);
     if workers >= 2 && parts >= 2 && steady && !has_extension(output, PICTURE_TYPES) && !stays_see_through(source, output) {
         match parts_together(source, [input, output], filters, rate, frames, before, (parts, workers)) {
-            // The parts did not give the frames they should have: one run does.
-            Err(error) if error.is::<OtherFrames>() => {}
+            // A part failed, or did not give the frames it should have: one run does.
+            Err(error) if error.is::<PartFailed>() => {}
             result => return result,
         }
     }
     edit_from(source, input, output, &format!("{filters}{cut}"))
 }
 
-// A part of a video that has more or fewer frames than it should.
+// A part of a video that could not be made, or has more or fewer frames than it should.
 #[derive(Debug)]
-struct OtherFrames;
+struct PartFailed;
 
-impl std::fmt::Display for OtherFrames {
+impl std::fmt::Display for PartFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "a part of the video has other frames than it should")
+        write!(f, "a part of the video could not be made")
     }
 }
 
-impl std::error::Error for OtherFrames {}
+impl std::error::Error for PartFailed {}
 
 fn parts_together(source: &VideoInfo, [input, output]: [&str; 2], filters: &str, rate: &str, frames: f64, before: f64, (parts, workers): (usize, usize)) -> Result<()> {
     let (fps, own) = (fraction(rate), fraction(&source.rate));
@@ -365,8 +350,8 @@ fn parts_together(source: &VideoInfo, [input, output]: [&str; 2], filters: &str,
             let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
             args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-ss", start, "-i", input, "-map", "0:v:0", "-vf", chain, "-fps_mode", "passthrough"]);
             args.extend(strings!["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "2", "-f", "h264", file]);
-            let said = run("ffmpeg", &args)?;
-            check_encoded(&args, true, &said, "", (first_frame(part + 1) - first_frame(part)) as u64).map_err(|_| OtherFrames)?;
+            let said = run("ffmpeg", &args).map_err(|_| PartFailed)?;
+            check_encoded(&args, true, &said, "", (first_frame(part + 1) - first_frame(part)) as u64).map_err(|_| PartFailed)?;
             Ok(file)
         };
         let mut args = strings!["-f", "h264", "-framerate", rate, "-i", "-", "-i", input, "-map", "0:v"];
@@ -421,6 +406,7 @@ fn encode_from_pipe(args: &[String], feed: impl FnOnce(fs::File) -> Result<u64>)
     let succeeded = encoder.wait()?.success();
     // (A .gif leaves out pictures that show nothing new.)
     let said = if has_extension(args.last().map_or("", |output| output), &["gif"]) { format!("frame={frames}") } else { said.read() };
+    note_damage(&args, &messages.read());
     check_encoded(&args, succeeded, &said, &messages.read(), frames)
 }
 
@@ -500,17 +486,137 @@ pub fn slow_motion(input: &str, output: &str, factor: f64) -> Result<()> {
 fn speed_at([picture, sound]: [&str; 2], output: &str, factor: f64, rate: &str) -> Result<()> {
     let (source, heard) = (require_picture(picture)?, info(sound)?);
     let filters = format!("setpts=PTS/{factor},fps={rate}");
-    let mut args = strings!["-i", picture, "-i", sound, "-map", "0:v:0", "-vf", picture_chain(&source, &filters, output)];
+    let mut args = strings!["-i", picture];
+    let mut encode = strings!["-map", "0:v:0", "-vf", picture_chain(&source, &filters, output)];
+    encode.extend(picture_encoder(&source, output));
+    encode.extend(sound_args(&heard, output, true));
+    encode.push(output.to_string());
     // Only change the sound's speed when there is sound (a silent video has none); it ends with the picture. From the start
     // of the video on, so that a sound which begins later begins at the right moment.
-    if heard.has_audio && takes_audio(output) {
-        let filters = format!("aresample=async=1:first_pts=0,{},atrim=end={}", tempo_filter(factor), round_to(heard.duration / factor, 4));
-        args.extend(strings!["-map", "1:a:0", "-filter:a", filters.replace(",,", ",")]);
+    if !heard.has_audio || !takes_audio(output) {
+        return ffmpeg(&[args, encode].concat());
     }
-    args.extend(picture_encoder(&source, output));
-    args.extend(sound_args(&heard, output, true));
-    args.push(output.to_string());
-    ffmpeg(&args)
+    let from_start = "aresample=async=1:first_pts=0";
+    if factor >= 0.5 {
+        let filters = format!("{from_start},{},atrim=end={}", tempo_filter(factor), round_to(heard.duration / factor, 4));
+        args.extend(strings!["-i", sound, "-map", "1:a:0", "-filter:a", filters.replace(",,", ",")]);
+        return ffmpeg(&[args, encode].concat());
+    }
+    // Slower than atempo goes in one step.
+    with_temp_dir(|folder| {
+        let channels = probe(sound)?.audio().and_then(|audio| audio.channels).unwrap_or(2).clamp(1, 8);
+        let (raw, slow) = (file_in(folder, "sound.f32"), file_in(folder, "slow.f32"));
+        let filters = format!("{from_start},aresample={0},apad=whole_dur={1},atrim=end={1}", sound::RATE, heard.duration);
+        ffmpeg(&strings!["-i", sound, "-map", "0:a:0", "-vn", "-af", filters, "-ac", channels, "-f", "f32le", raw])?;
+        let samples: Vec<f32> = fs::read(&raw)?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let mut file = std::io::BufWriter::new(fs::File::create(&slow)?);
+        slow_sound(&samples, channels as usize, factor, |sample| file.write_all(&sample.to_le_bytes()))?;
+        file.flush()?;
+        args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", channels, "-i", slow, "-map", "1:a:0"]);
+        ffmpeg(&[args, encode].concat())
+    })
+}
+
+// Sound (48 kHz, its channels in turn) at a slower speed and the same pitch. Where it jumps up or down (a beat, a clap, a
+// word), it plays as it is, at its exact place; what lies between two jumps is stretched by going back a little again and
+// again, each time to where the wave goes on alike.
+fn slow_sound(samples: &[f32], channels: usize, speed: f64, mut write: impl FnMut(f32) -> std::io::Result<()>) -> Result<()> {
+    let mono: Vec<f32> = samples.chunks_exact(channels).map(|moment| moment.iter().sum::<f32>() / channels as f32).collect();
+    let alike = |a: usize, b: usize, length: usize, step: usize| -> f32 {
+        let (mut both, mut one, mut other) = (0.0, 1e-9, 1e-9);
+        for n in (0..length).step_by(step) {
+            let (a, b) = (mono[a + n], mono[b + n]);
+            (both, one, other) = (both + a * b, one + a * a, other + b * b);
+        }
+        both / (one * other).sqrt()
+    };
+    // The place from `low` to `high` that goes on most like `from`.
+    let best = |from: usize, low: usize, high: usize, length: usize| {
+        let most = |places: &mut dyn Iterator<Item = usize>, step: usize| places.map(|at| (alike(from, at, length, step), at)).max_by(|a, b| a.0.total_cmp(&b.0)).map_or(low, |(_, at)| at);
+        let near = most(&mut (low..=high).step_by(2), 4);
+        most(&mut (near.max(low + 1) - 1..=(near + 1).min(high)), 1)
+    };
+    let mut written = 0;
+    for part in sound_jumps(&mono).windows(2) {
+        let (begin, end) = (part[0], part[1]);
+        // How long this part gets: up to the exact place of the next jump.
+        let long = ((end as f64 / speed).round() as usize).saturating_sub(written);
+        let piece = ((end - begin) * 2 / 3).min(2048);
+        let (fade, last) = (piece / 2, end - piece);
+        let sharp = begin + 480.min(last - begin); // its first 10 ms are heard once
+        let mut put = |at: usize| samples[at * channels..(at + 1) * channels].iter().try_for_each(|sample| write(*sample));
+        for at in begin..begin + fade {
+            put(at)?;
+        }
+        let (mut at, mut done) = (begin + fade, fade);
+        loop {
+            // (The last piece ends where the part ends, a few milliseconds sooner or later so that it fits.)
+            let closing = long.saturating_sub(done) <= piece;
+            let next = if closing {
+                let middle = end - long.saturating_sub(done).max(fade);
+                best(at, middle.saturating_sub(fade / 2).max(begin), (middle + fade / 2).min(end - fade), fade)
+            } else {
+                let middle = begin + ((done + fade) as f64 * (end - begin) as f64 / long as f64) as usize;
+                let low = middle.saturating_sub(fade + fade / 2).clamp(sharp, last);
+                best(at, low, middle.saturating_sub(fade / 2).clamp(low, last), fade)
+            };
+            // From one place to the other, as loud as before however alike they are.
+            let same = alike(at, next, fade, 1).max(0.0);
+            for n in 0..fade {
+                let new = 0.5 - 0.5 * ((n as f32 + 0.5) / fade as f32 * std::f32::consts::PI).cos();
+                let old = 1.0 - new;
+                let level = 1.0 / (old * old + new * new + 2.0 * old * new * same).sqrt();
+                for channel in 0..channels {
+                    write((samples[(at + n) * channels + channel] * old + samples[(next + n) * channels + channel] * new) * level)?;
+                }
+            }
+            (at, done) = (next + fade, done + fade);
+            if closing {
+                break;
+            }
+        }
+        for at in at..end {
+            samples[at * channels..(at + 1) * channels].iter().try_for_each(|sample| write(*sample))?;
+        }
+        written += done + end - at;
+    }
+    Ok(())
+}
+
+// Where a sound (48 kHz) gets at least 12 dB louder or quieter within a few milliseconds, with its begin and its end.
+fn sound_jumps(sound: &[f32]) -> Vec<usize> {
+    const STEP: usize = 120; // 2.5 ms
+    const LEAST: usize = 960; // jumps closer than this (20 ms) are one
+    let energy: Vec<f32> = sound.chunks(STEP).map(|part| part.iter().map(|sample| sample * sample).sum::<f32>() / STEP as f32).collect();
+    // How much louder the 10 ms after a step are than the 10 ms before it (below 0: quieter); under -60 dB is silence.
+    let louder: Vec<f32> = (0..energy.len()).map(|n| {
+        let level = |part: &[f32]| (part.iter().sum::<f32>() / 4.0 + 1e-6).ln();
+        level(&energy[n..(n + 4).min(energy.len())]) - level(&energy[n.saturating_sub(4)..n])
+    }).collect();
+    let mut jumps = vec![0];
+    let mut rose = true;
+    for n in 4..energy.len().saturating_sub(4) {
+        let change = louder[n];
+        if change.abs() < 2.8 || louder[n - 4..n].iter().any(|other| other.abs() >= change.abs()) || louder[n + 1..=n + 4].iter().any(|other| other.abs() > change.abs()) {
+            continue;
+        }
+        // To the sample: the first loud one, or the one after the last loud one.
+        let around = &sound[(n - 4) * STEP..(n + 4) * STEP];
+        let loud = around.iter().fold(0f32, |most, sample| most.max(sample.abs())) / 4.0;
+        let rises = change > 0.0;
+        let place = if rises { around.iter().position(|sample| sample.abs() > loud) } else { around.iter().rposition(|sample| sample.abs() > loud).map(|at| at + 1) };
+        let at = (n - 4) * STEP + place.unwrap_or(4 * STEP);
+        // Of two that are close, the first counts, but a rise more than a fall.
+        if rises && !rose && at < jumps[jumps.len() - 1] + LEAST {
+            jumps.pop();
+        }
+        if at >= jumps[jumps.len() - 1] + LEAST && at + LEAST <= sound.len() {
+            jumps.push(at);
+            rose = rises;
+        }
+    }
+    jumps.push(sound.len());
+    jumps
 }
 
 /// The sound filter for playing at `speed` (1 = normal; "" then): atempo, which takes 0.5 and up per step, so slower
@@ -574,13 +680,27 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
     // Clips made alike (cut from the same file, say) are joined as they are: at once, and without losing anything.
     // (On the way each picture lies in an .mp4 of its own, which holds these codecs.)
     let copies = |clip: &VideoInfo| picture_fits(clip, output) && ["h264", "hevc", "av1", "vp9"].contains(&clip.codec.as_str());
-    let held = inputs.par_iter().zip(&infos).map(|(input, clip)| held_whole(input, clip)).collect::<Result<Vec<_>>>()?;
+    let held = inputs.par_iter().map(|input| held_whole(input)).collect::<Result<Vec<_>>>()?;
     let copied = if infos.iter().all(copies) { alike(inputs)? } else { None };
     // (Not when a sound goes on after its picture: the last frame has to stay for it. The end of an AAC sound may be empty.)
     let copied = copied.filter(|lengths| !with_audio || held.iter().zip(lengths).all(|(held, length)| held.sound < length + 0.03));
     // How long each clip is: its sound is made exactly as long, so picture and sound stay together.
     let whole = |(clip, held): (&VideoInfo, &Held)| clip.duration.min(held.picture.max(held.sound));
-    let lengths = copied.clone().unwrap_or_else(|| infos.iter().zip(&held).map(whole).collect());
+    let mut lengths = copied.clone().unwrap_or_else(|| infos.iter().zip(&held).map(whole).collect());
+    // Everything takes the first clip's size and exact frame rate (24000/1001 stays 24000/1001, not 23.98). Every clip begins
+    // at the frame nearest to where its sound begins, however long the ones before it are. One too short for a frame of its
+    // own gets one, and its sound lasts as long.
+    let fps = if infos[0].fps > 0.0 { infos[0].rate.clone() } else { "30".to_string() };
+    let (mut end, mut drawn) = (0.0, 0);
+    let mut frames = Vec::new(); // of each clip
+    for length in lengths.iter_mut().filter(|_| copied.is_none()) {
+        let least = (drawn + 1) as f64 / fraction(&fps);
+        *length = length.max(least - end);
+        end += *length;
+        let last = js_round(end * fraction(&fps)) as u64;
+        frames.push(last - drawn);
+        drawn = last;
+    }
 
     let mut args: Vec<String> = inputs.iter().flat_map(|file| strings!["-i", file]).collect();
     let mut count = inputs.len(); // ffmpeg inputs so far (silences are added after the clips)
@@ -614,15 +734,8 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
             args.extend(strings!["-f", "concat", "-safe", "0", "-i", clips]);
             picture = strings!["-map", format!("{count}:v:0"), "-c:v", "copy"];
         } else {
-            // Everything takes the first clip's size and exact frame rate (24000/1001 stays 24000/1001, not 23.98).
             let (width, height) = (even(f64::from(infos[0].width)), even(f64::from(infos[0].height)));
-            let fps = if infos[0].fps > 0.0 { infos[0].rate.clone() } else { "30".to_string() };
-            // Every clip begins at the frame nearest to where its sound begins, however long the ones before it are.
-            let (mut end, mut drawn) = (0.0, 0);
-            for (n, ((clip, held), length)) in infos.iter().zip(&held).zip(&lengths).enumerate() {
-                end += length;
-                let frames = (js_round(end * fraction(&fps)) as u64).max(drawn + 1) - drawn;
-                drawn += frames;
+            for (n, ((clip, held), frames)) in infos.iter().zip(&held).zip(&frames).enumerate() {
                 parts.push(format!(
                     "[{n}:v]{}{}scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,{},tpad=stop_mode=clone:stop=-1,trim=end_frame={frames},format=yuv420p[v{n}]",
                     if held.timed { "" } else { "setpts=PTS-STARTPTS," },
@@ -631,7 +744,8 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
                 ));
             }
             let joined: String = (0..inputs.len()).map(|n| format!("[v{n}]")).collect();
-            parts.push(format!("{joined}concat=n={},{}[v]", inputs.len(), last_filters(output)));
+            // (Numbered again: joined, a clip of one frame has no length, and the next one would begin at the same time.)
+            parts.push(format!("{joined}concat=n={},setpts=N/({fps})/TB,{}[v]", inputs.len(), last_filters(output)));
             picture.extend(encoder_args(output));
         }
         if !parts.is_empty() {
@@ -762,7 +876,7 @@ const REVERSE_BYTES: u64 = 200_000_000;
 /// is encoded twice.
 pub fn reverse(input: &str, output: &str) -> Result<()> {
     let source = require_picture(input)?;
-    let held = held_whole(input, &source)?;
+    let held = held_whole(input)?;
     let fps = edit_fps(&source);
     let (width, height) = ((source.width & !1).max(2), (source.height & !1).max(2));
     let see_through = stays_see_through(&source, output);
@@ -913,6 +1027,7 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
     if zoom.is_some_and(|zoom| !(0.0..=0.5).contains(&zoom)) {
         bail!("--zoom is 0..0.5 (0.05 = 5% bigger).");
     }
+    held_whole(input)?;
     // Without a graphics chip: ffmpeg's deshake, which looks for shifts only (16, 32 or 48 pixels) and calms them less.
     if gpu::gpu().is_err() {
         let (search, zoom) = (16.0 * js_round(1.0 + strength * 2.0), zoom.unwrap_or(0.05));
@@ -925,7 +1040,19 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
     let fps = edit_fps(&source);
     let (width, height) = (f64::from(source.width & !1), f64::from(source.height & !1));
     let calm = 0.8 * 14f64.powf(strength); // seconds: movement quicker than this is shake
-    let moves = camera_moves(input, &source, fps, None)?;
+    let mut moves = camera_moves(input, &source, fps, None)?;
+    // A shot under half a second (or a flash) goes with the one before it: too short to be calmed and enlarged by itself.
+    let shortest = (fps / 2.0).ceil() as usize;
+    let mut begins = 0;
+    for n in 1..moves.len() {
+        if moves[n].is_none() {
+            if n - begins < shortest || moves.len() - n < shortest {
+                moves[n] = Some([0.0; 4]);
+            } else {
+                begins = n;
+            }
+        }
+    }
     let mut answer = Stabilized { shake: 0.0, zoom: 0.0, shots: 0 };
     let mut frames: Vec<Steadied> = Vec::with_capacity(moves.len());
     for shot in moves.chunk_by(|_, next| next.is_some()) {
@@ -1177,14 +1304,15 @@ impl Grey {
 // decides and not one busy thing in it.
 fn good_points(picture: &Grey) -> Vec<[f32; 2]> {
     const CELL: usize = 16;
+    const EDGE: usize = 9; // follow_point looks 8 pixels to every side
     let (width, height) = (picture.width, picture.height);
     let at = |x: usize, y: usize| picture.light[y * width + x];
     let mut points = Vec::new();
     for top in (CELL / 2..height.saturating_sub(CELL)).step_by(CELL) {
         for left in (CELL / 2..width.saturating_sub(CELL)).step_by(CELL) {
             let mut best = (4e-4, None); // flatter than this is noise
-            for y in (top..top + CELL).step_by(3) {
-                for x in (left..left + CELL).step_by(3) {
+            for y in (top..(top + CELL).min(height - EDGE)).step_by(3) {
+                for x in (left..(left + CELL).min(width - EDGE)).step_by(3) {
                     let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
                     for v in y - 3..=y + 3 {
                         for u in x - 3..=x + 3 {
@@ -1340,10 +1468,63 @@ fn jolt(before: &Grey, after: &Grey) -> [f32; 2] {
     best.map_or([0.0; 2], |(_, x, y)| [x as f32, y as f32])
 }
 
+// How a picture without points to follow (dark, blurred, hardly any detail) moved as a whole: the shift, in pixels, that
+// makes it most like the next one (from the smallest copy to the biggest). And how unlike they still are then, in their
+// smallest copies: 0 = the same, about 1 = another picture.
+fn whole_move(before: &[Grey], after: &[Grey]) -> ([f32; 2], f32) {
+    let smallest = before.len() - 1;
+    let mut moved = jolt(&before[smallest], &after[smallest]);
+    let mut unlike = 1.0;
+    for level in (0..before.len()).rev() {
+        let (from, to) = (&before[level], &after[level]);
+        let step = if level == 0 { 2 } else { 1 };
+        let light = |x: usize, y: usize| from.light[y * from.width + x];
+        let mean = from.light.iter().sum::<f32>() / from.light.len().max(1) as f32;
+        let contrast = from.light.iter().map(|light| (light - mean).abs()).sum::<f32>() / from.light.len().max(1) as f32;
+        let mut best = (f32::INFINITY, moved);
+        for _ in 0..12 {
+            // Light is compared from its middle (see follow_point): the rows are gradient across, gradient down, difference.
+            let mut seen: Vec<[f32; 3]> = Vec::new();
+            for y in (1..from.height.saturating_sub(1)).step_by(step) {
+                for x in (1..from.width.saturating_sub(1)).step_by(step) {
+                    let (u, v) = (x as f32 + moved[0], y as f32 + moved[1]);
+                    if to.holds(u, v, 0.0) {
+                        seen.push([(light(x + 1, y) - light(x - 1, y)) / 2.0, (light(x, y + 1) - light(x, y - 1)) / 2.0, light(x, y) - to.at(u, v)]);
+                    }
+                }
+            }
+            if seen.len() < 16 {
+                break;
+            }
+            let middle = [0, 1, 2].map(|n| seen.iter().map(|s| s[n]).sum::<f32>() / seen.len() as f32);
+            let (mut xx, mut xy, mut yy, mut bx, mut by, mut off) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            for s in &seen {
+                let [gx, gy, other] = [s[0] - middle[0], s[1] - middle[1], s[2] - middle[2]];
+                (xx, xy, yy, bx, by, off) = (xx + gx * gx, xy + gx * gy, yy + gy * gy, bx + gx * other, by + gy * other, off + other.abs());
+            }
+            off /= seen.len() as f32;
+            let whole = xx * yy - xy * xy;
+            if off >= best.0 * 0.999 || whole < 1e-9 {
+                break;
+            }
+            best = (off, moved);
+            moved = [moved[0] + (yy * bx - xy * by) / whole, moved[1] + (xx * by - xy * bx) / whole];
+        }
+        moved = best.1;
+        if level == smallest {
+            unlike = best.0 / contrast.max(0.004); // (less contrast than this is noise)
+        }
+        if level > 0 {
+            moved = moved.map(|v| v * 2.0);
+        }
+    }
+    (moved, unlike)
+}
+
 // How the camera moved up to each frame of a video (see camera_move), None where a new shot begins.
 fn camera_moves(input: &str, source: &VideoInfo, fps: f64, range: Option<[f64; 2]>) -> Result<Vec<Option<[f64; 4]>>> {
     let small = (640.0 / f64::from(source.width.max(source.height))).min(1.0);
-    let options = FrameOptions { fps: Some(fps), width: Some(even(f64::from(source.width) * small).max(64)), start: range.map(|r| r[0]), duration: range.map(|r| r[1] - r[0]), on_screen: true, whole: range.is_none(), ..Default::default() };
+    let options = FrameOptions { fps: Some(fps), width: Some(even(f64::from(source.width) * small).max(2)), start: range.map(|r| r[0]), duration: range.map(|r| r[1] - r[0]), on_screen: true, whole: range.is_none(), ..Default::default() };
     let mut frames = read_frames(input, &options)?.ahead(8);
     let mut moves = Vec::new();
     let mut last: Option<Vec<Grey>> = None;
@@ -1365,12 +1546,18 @@ fn camera_moves(input: &str, source: &VideoInfo, fps: f64, range: Option<[f64; 2
             moves.push(None);
         }
         moves.par_extend(sizes.par_windows(2).map(|pair| {
-            // Nothing to hold on to: another shot when the picture is another one, else a plain wall or a blur.
             // (After a jolt the points are too far away to be found, unless it is known about where to look.)
             camera_move(&pair[0], &pair[1], [0.0; 2]).or_else(|| camera_move(&pair[0], &pair[1], jolt(&pair[0][2], &pair[1][2]))).or_else(|| {
+                // Too few points to hold on to: the picture as a whole. Another picture is another shot, a fade is not.
+                let ([x, y], unlike) = whole_move(&pair[0], &pair[1]);
                 let (a, b) = (&pair[0][2].light, &pair[1][2].light);
-                let change = a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.len() as f32;
-                (change < 0.06).then_some([0.0; 4])
+                let change = a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.len().max(1) as f32;
+                if std::env::var("SHOW_MOVES").is_ok() { eprintln!("MOVE {x:.2} {y:.2} unlike {unlike:.3} change {change:.3}"); }
+                if unlike < 0.5 {
+                    Some([f64::from(x) / pair[0][0].width as f64, f64::from(y) / pair[0][0].height as f64, 0.0, 0.0])
+                } else {
+                    (change < 0.06).then_some([0.0; 4])
+                }
             })
         }));
         last = sizes.pop();
@@ -1427,8 +1614,8 @@ pub fn overlay(input: &str, layer: &str, output: &str, options: &OverlayOptions)
     let repeated = is_picture && !has_extension(layer, &["gif"]);
     let source = if repeated {
         strings!["-i", layer]
-    } else if is_picture {
-        strings!["-loop", "1", "-t", main.duration, "-i", layer]
+    } else if has_extension(layer, &["gif"]) {
+        strings!["-stream_loop", "-1", "-itsoffset", at, "-t", main.duration, "-i", layer] // it plays again and again
     } else {
         strings!["-itsoffset", at, "-i", layer]
     };
@@ -2586,6 +2773,7 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
         bail!("--every must be more than 0, --strength 0.1..4 and --pad 0..2.");
     }
     let details = require_picture(input)?;
+    held_whole(input)?;
     let checks = look::things_over_time(input, &["face".to_string()], every, options.min)?;
     let tracks = face_tracks(&checks);
     // Players need an even size: an odd one loses its last row or column.
@@ -2820,17 +3008,15 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
         let (width, height) = made.video().map(|v| (v.width, v.height)).unwrap_or_default();
         answer(json!({ "width": width, "height": height, "samples": path.len(), "found": found, "cached": cached, "path": path }))
     };
+    held_whole(input)?;
     // While the subject is found, the graphics chip starts.
     let (follow, chip) = rayon::join(|| follow_path(input, aspect, &options), || gpu::gpu().is_ok());
-    let follow = match follow {
-        Ok(follow) => follow,
-        Err(error) => return held_whole(input, &source).and(Err(error)), // (a cut-off file is told as such)
-    };
+    let follow = follow?;
     // Without a graphics chip, ffmpeg's crop: it moves in steps of 2 pixels.
     if !chip || has_extension(output, &["gif"]) {
         return with_temp_dir(|folder| {
             let folder = path_string(folder);
-            let follow = follow_filter(input, aspect, &folder, &options)?;
+            let follow = crop_filter(follow, edit_fps(&source), &folder)?;
             // ffmpeg runs inside the temp folder, so the filter names its command file without a "C:" path.
             let (input, output) = (path_string(std::path::absolute(input)?), path_string(std::path::absolute(output)?));
             let chain = picture_chain(&source, &format!("{}{scale},setsar=1", follow.filter), &output);
@@ -3145,12 +3331,13 @@ fn follow_path(input: &str, aspect: &str, options: &FollowOptions) -> Result<Fol
     Ok(FollowPath { width: crop_w, height: crop_h, frames: (0..frames).map(|n| corner(options.from + n as f64 / fps)).collect(), path: path.collect(), found, cached })
 }
 
-
 /// The follow filter for from..to of the input. Times in the filter start at 0 = `from` (the input is expected
 /// to be trimmed to from..to). It writes follow.txt into `folder`: run ffmpeg with that folder as its working folder.
 pub fn follow_filter(input: &str, aspect: &str, folder: &str, options: &FollowOptions) -> Result<Follow> {
-    let fps = edit_fps(&info(input)?);
-    let FollowPath { width, height, frames, path, found, cached } = follow_path(input, aspect, options)?;
+    crop_filter(follow_path(input, aspect, options)?, edit_fps(&info(input)?), folder)
+}
+
+fn crop_filter(FollowPath { width, height, frames, path, found, cached }: FollowPath, fps: f64, folder: &str) -> Result<Follow> {
     let lines = frames.iter().enumerate().map(|(n, [x, y])| format!("{} crop@follow x {}, crop@follow y {};", to_fixed(n as f64 / fps, 4), js_round(*x), js_round(*y)));
     fs::write(Path::new(folder).join("follow.txt"), lines.collect::<Vec<_>>().join("\n"))?;
     let [x, y] = frames[0].map(js_round);
@@ -3424,7 +3611,7 @@ fn frames_by_ai(
     filter: &str,
 ) -> Result<()> {
     let [rate, new_rate] = rates.map(fraction);
-    let held = held_whole(input, source)?;
+    let held = held_whole(input)?;
     let total = js_round(held.picture * new_rate).max(1.0) as usize;
     let started = Instant::now();
     let mut encode = strings!["-f", "image2pipe", "-c:v", "png", "-framerate", rates[1], "-i", "-", "-i", input, "-map", "0:v"];

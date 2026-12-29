@@ -2097,6 +2097,9 @@ pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: im
     // Footage that is yuv itself goes to the chip and to the encoder as it is, so ffmpeg converts no colours. Anything else
     // stays RGBA both ways: the chip would soften fine colour on the way out (and a GIF's palette needs the RGBA).
     let yuv = plain && !has_extension(output, &["gif"]);
+    if !is_picture(input) {
+        held_whole(input)?;
+    }
     let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, transparent, yuv, ..Default::default() })?.behind(3);
     let moment = |time: f64| Moment { time, progress: (time / duration).min(1.0), amount: None };
     let format = if yuv { Format::video(Packing::Yuv420p, Colour::VIDEO) } else { Format::RGBA };

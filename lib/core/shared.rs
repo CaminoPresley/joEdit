@@ -546,6 +546,28 @@ pub fn held(input: &str, data: &Probe) -> Result<Held> {
     Ok(Held { begins, picture, sound, end, timed, complaint: String::from_utf8_lossy(&output.stderr).trim().to_string() })
 }
 
+/// `held`, of a file that an edit puts together again: it is refused when it is cut off, before any work. The one rule for
+/// all of them: ffmpeg finds fault with it, and its picture or its sound is clearly shorter than the file says. Either alone
+/// is true of files with nothing wrong.
+pub fn held_whole(input: &str) -> Result<Held> {
+    let data = probe(input)?;
+    let held = held(input, &data)?;
+    let Some(complaint) = held.complaint.lines().last().map(|line| line.rsplit("] ").next().unwrap_or(line)) else { return Ok(held) };
+    let [picture, sound] = [data.video(), data.audio()].map(|track| track.and_then(|track| track.duration).map(|says| says.min(data.duration())));
+    // (Where only the file says how long it is, that is for all its tracks together, and counts from 0.)
+    let tracks = [("picture", held.picture, picture), ("sound", held.sound, sound), ("video", held.end, Some(data.duration()).filter(|_| picture.is_none()))];
+    for (track, there, says) in tracks {
+        if let Some(says) = says.filter(|says| there + 0.25 < *says) {
+            bail!(
+                "\"{input}\" is damaged: its {track} is cut off after {} of {} seconds ({complaint}). {CLI} video convert <file> <new.mp4> keeps what can be read.",
+                round(there), round(says)
+            );
+        }
+    }
+    warn(&format!("ffmpeg finds fault with \"{input}\", but all of its length is there ({complaint})."));
+    Ok(held)
+}
+
 /// ffmpeg's settings to say on its standard output how many frames it has written (see `check_encoded`).
 pub const COUNT_FRAMES: [&str; 4] = ["-progress", "pipe:1", "-stats_period", "100000"];
 
@@ -1566,12 +1588,10 @@ impl FrameReader {
         let read = self.index as f64 / self.fps;
         if read + few < wanted {
             // The picture may just end before the sound: look into the file.
-            let probed = probe(&self.input)?;
-            let (held, says) = (held(&self.input, &probed)?, probed.duration());
-            let cut = if held.end + 0.25 < says { format!(" (it is cut off after {} of {} seconds)", round(held.end), round(says)) } else { String::new() };
-            if !cut.is_empty() || read + few < held.picture - held.begins.max(self.start) {
+            let held = held_whole(&self.input)?;
+            if read + few < held.picture - held.begins.max(self.start) {
                 bail!(
-                    "ffmpeg failed: it read {} of {} seconds of \"{}\"{cut}. If the file is damaged, {CLI} video convert <file> <new.mp4> keeps what can be read. {}",
+                    "ffmpeg failed: it read {} of {} seconds of \"{}\". If the file is damaged, {CLI} video convert <file> <new.mp4> keeps what can be read. {}",
                     round(read), round(wanted), self.input, self.messages.read().trim()
                 );
             }
