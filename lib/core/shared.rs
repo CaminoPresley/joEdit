@@ -555,8 +555,14 @@ fn all_encoded(args: &[String], succeeded: bool, said: &str, messages: &str, fra
     Ok(())
 }
 
+// Where the output's options begin in an ffmpeg command: after its last input. The ones before an input say how to read it
+// (-c:v there is a decoder).
+fn after_inputs(args: &[String]) -> usize {
+    args.iter().rposition(|a| a == "-i").map_or(0, |at| at + 2).min(args.len())
+}
+
 fn encoder_name(args: &[String]) -> &str {
-    args.windows(2).find(|pair| pair[0] == "-c:v").map_or("the encoder", |pair| pair[1].as_str())
+    args[after_inputs(args)..].windows(2).find(|pair| pair[0] == "-c:v").map_or("the encoder", |pair| pair[1].as_str())
 }
 
 fn is_hardware(encoder: &str) -> bool {
@@ -600,14 +606,14 @@ struct ToEncode {
     drawn: bool, // see VideoOptions
 }
 
-// What an ffmpeg command makes: as wide as its last scale or crop says, or else as its first video, which is as long.
+// What an ffmpeg command makes: as big as its last scale or crop says, or else as its first video, which is as long.
 fn picture_of(args: &[String]) -> ToEncode {
-    static SIZE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:scale|crop)=(\d+):").expect("size pattern"));
-    let filters = args.windows(2).find(|pair| pair[0] == "-vf").map_or("", |pair| pair[1].as_str());
+    static SIZE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:scale|crop)=(\d+):(-?\d*)").expect("size pattern"));
+    let filters = args[after_inputs(args)..].windows(2).find(|pair| pair[0] == "-vf").map_or("", |pair| pair[1].as_str());
     let inputs: Vec<VideoFacts> = args.windows(2).filter(|pair| pair[0] == "-i").map(|pair| video_facts(&pair[1])).collect();
-    let made = SIZE.captures_iter(filters).last().and_then(|size| size[1].parse().ok());
-    let width = made.or_else(|| inputs.iter().map(|input| input.width).find(|width| *width > 0)).unwrap_or(0);
-    ToEncode { width, pixels: inputs.iter().map(|input| input.pixels).sum(), ..Default::default() }
+    let made = SIZE.captures_iter(filters).last().map(|size| (size[1].parse().unwrap_or(0), size[2].parse().unwrap_or(0)));
+    let (width, height) = made.or_else(|| inputs.iter().map(|input| (input.width, input.height)).find(|size| size.0 > 0)).unwrap_or_default();
+    ToEncode { width, height, pixels: inputs.iter().map(|input| input.pixels).sum(), ..Default::default() }
 }
 
 // Is a side of a picture (0: not known) one that the hardware takes, and is quicker with?
@@ -618,8 +624,7 @@ fn within(side: u32, least: u32, most: u32) -> bool {
 /// The same ffmpeg command with its finished H.264 (FINAL_PRESET, FINAL_CRF, yuv420p) written by the video hardware, or
 /// None where the processor should do it: there is no hardware, the command writes something else, or x264 is quicker.
 fn hardware_encoder(args: &[String], picture: &ToEncode) -> Option<Vec<String>> {
-    let after_inputs = args.iter().rposition(|a| a == "-i").map_or(0, |at| at + 2).min(args.len());
-    let (inputs, output) = args.split_at(after_inputs);
+    let (inputs, output) = args.split_at(after_inputs(args));
     let has = |flag: &str, value: &str| output.windows(2).any(|pair| pair[0] == flag && pair[1] == value);
     let finished = has("-c:v", "libx264") && has("-preset", FINAL_PRESET) && has("-crf", FINAL_CRF) && has("-pix_fmt", "yuv420p");
     if !finished {
@@ -798,13 +803,14 @@ fn nvenc_is_quicker(picture: &ToEncode) -> bool {
 /// chose its own pixel format; .mp4/.mov start playing before they are fully downloaded (+faststart); and an H.264
 /// encoder the command did not set up gets joEdit's settings (FINAL_PRESET, CRF 22: ffmpeg's medium CRF 23 quality,
 /// about 1.4 times faster). Copies (-c:v copy) are left alone, and files that choose their own colors keep them.
+/// Give it the whole command: the output's options alone look as if the first file among them brought the picture.
 pub fn bt709<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     let mut args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
     let output = args.last().cloned().unwrap_or_default();
-    let codec_at = args.iter().rposition(|a| a == "-c:v").max(args.iter().rposition(|a| a == "-c"));
-    let codec = codec_at.and_then(|at| args.get(at + 1)).cloned();
+    let options = &args[after_inputs(&args)..];
+    let codec = options.windows(2).rfind(|pair| pair[0] == "-c:v" || pair[0] == "-c").map(|pair| pair[1].clone());
     let copy = codec.as_deref() == Some("copy");
-    if copy || args.iter().any(|a| a == "-vn") || args.len() < 2 {
+    if copy || options.iter().any(|a| a == "-vn") || args.len() < 2 {
         return args;
     }
     if has_extension(&output, VIDEO_FILES) || has_extension(&output, &["gif", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "avif"]) {
@@ -817,9 +823,8 @@ pub fn bt709<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     // H.264: chosen, or ffmpeg's default for these files.
     let implicit = codec.is_none() && matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mkv");
     let h264 = codec.as_deref() == Some("libx264") || implicit;
-    // Only the options after the last input belong to the output.
-    let after_inputs = args.iter().rposition(|a| a == "-i").map_or(0, |at| at + 2);
-    let output_has = |flag: &str| args[after_inputs.min(args.len())..].iter().any(|a| a == flag);
+    let options = &args[after_inputs(&args)..];
+    let output_has = |flag: &str| options.iter().any(|a| a == flag);
     let mut extra = Vec::new();
     if implicit {
         extra.extend(strings!["-c:v", "libx264"]);
@@ -830,16 +835,16 @@ pub fn bt709<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     if h264 && !output_has("-preset") {
         extra.extend(strings!["-preset", FINAL_PRESET]);
     }
-    if h264 && !output_has("-pix_fmt") && !args.iter().any(|a| a.contains("format=yuva") || a.contains("format=yuv444")) {
+    if h264 && !output_has("-pix_fmt") && !options.iter().any(|a| a.contains("format=yuva") || a.contains("format=yuv444")) {
         extra.extend(strings!["-pix_fmt", "yuv420p"]);
     }
     if matches!(ext.as_str(), "mp4" | "m4v" | "mov") && !output_has("-movflags") && !output_has("-f") {
         extra.extend(strings!["-movflags", "+faststart"]);
     }
-    if !args.iter().any(|a| a == "-colorspace") {
+    if !output_has("-colorspace") {
         extra.extend(strings!["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
         // H.264 also needs the tags inside the stream.
-        if h264 && !args.iter().any(|a| a == "-x264-params") {
+        if h264 && !output_has("-x264-params") {
             extra.extend(strings!["-x264-params", "colorprim=bt709:transfer=bt709"]);
         }
     }
@@ -868,6 +873,7 @@ pub fn reading_alpha<S: AsRef<str>>(args: &[S]) -> Vec<String> {
 #[derive(Debug, Clone, Default)]
 struct VideoFacts {
     width: u32,
+    height: u32,
     hdr: bool,
     alpha_decoder: Option<&'static str>,
     front: Option<String>, // see front_filter
@@ -887,6 +893,7 @@ fn video_facts(path: &str) -> VideoFacts {
     let facts = |p: Probe| {
         p.video().map(|v| VideoFacts {
             width: v.width,
+            height: v.height,
             hdr: v.is_hdr(),
             alpha_decoder: v.alpha_decoder(),
             front: front_filter(v),
@@ -937,22 +944,23 @@ fn read_colors_right(args: &mut Vec<String>) {
         return;
     }
     // A plain picture: filter it if it comes from such an input (-map N:v, or else the first input).
-    let source = args
+    let output = after_inputs(args);
+    let source = args[output..]
         .windows(2)
         .find(|pair| pair[0] == "-map" && !pair[1].contains(":a") && !pair[1].starts_with('['))
         .and_then(|pair| pair[1].split(':').next().and_then(|n| n.parse::<usize>().ok()))
         .unwrap_or(0);
     let Some(facts) = inputs.into_iter().find(|(n, _)| *n == source).map(|(_, facts)| facts) else { return };
     let front = facts.front.unwrap_or_default();
-    match args.iter().position(|a| a == "-vf" || a == "-filter:v").map(|at| at + 1) {
+    match args[output..].iter().position(|a| a == "-vf" || a == "-filter:v").map(|at| output + at + 1) {
         Some(at) if at < args.len() => {
             if !(facts.hdr && (args[at].contains("tonemap") || args[at].contains("zscale"))) {
                 args[at] = format!("{front},{}", args[at]);
             }
         }
         _ => {
-            let output = args.len() - 1;
-            args.splice(output..output, strings!["-vf", front]);
+            let end = args.len() - 1;
+            args.splice(end..end, strings!["-vf", front]);
         }
     }
 }
@@ -1886,18 +1894,18 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     args.extend(strings!["-f", "rawvideo"]);
     args.extend(if options.yuv { strings!["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"] } else { strings!["-pix_fmt", "rgba"] });
     args.extend(strings!["-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"]);
-    let mut rest = Vec::new();
     if let Some(audio) = options.audio.as_ref().filter(|_| takes_audio(output)) {
         if let Some(end) = options.audio_end {
-            rest.extend(strings!["-t", end]);
+            args.extend(strings!["-t", end]);
         }
         // Only the first sound track (iPhones add a second, spatial one that other tools can't play).
-        rest.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
-        rest.extend(audio_encoder(output));
+        args.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
+        args.extend(audio_encoder(output));
     }
-    rest.extend(video_encoder(output, options.transparent, options.draft));
-    rest.push(output.to_string());
-    args.extend(bt709(&rest));
+    args.extend(video_encoder(output, options.transparent, options.draft));
+    args.push(output.to_string());
+    // (With the inputs: the file that brings the sound may have a picture of its own, whose colors are not those of the frames.)
+    let args = bt709(&args);
     let pixels = f64::from(options.width) * f64::from(options.height) * options.fps * options.audio_end.unwrap_or(0.0);
     let picture = ToEncode { width: options.width, height: options.height, pixels, drawn: options.drawn };
     let args = hardware_encoder(&args, &picture).unwrap_or(args);
@@ -2851,7 +2859,7 @@ pub fn describe_made(file: &str) -> Option<Answer> {
     let mut made = Answer::new();
     // A still's size is in its first bytes (.avif: ffprobe reads it).
     let still = has_extension(file, STILL_FILES);
-    if let Some((width, height)) = image::image_dimensions(file).ok().filter(|_| still) {
+    if let Some((width, height)) = still.then(|| image::image_dimensions(file).ok()).flatten() {
         made.insert("width".into(), json!(width));
         made.insert("height".into(), json!(height));
     } else {

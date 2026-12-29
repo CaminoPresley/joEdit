@@ -229,6 +229,17 @@ fn tiny_and_huge_videos_are_edited() {
         ok(&["video", "flip", &video, &flipped, "--direction", "horizontal"]);
         assert_eq!(colors_of(&flipped), vec!['r'; 10], "{size}");
     }
+    // Taller than the media engine takes: it is not even asked.
+    let (tall, flipped, scaled, asked) = (file("tall.mp4"), file("tall-flipped.mp4"), file("tall-scaled.mp4"), file("tall-asked.txt"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=720x4100:r=10:d=1", "-pix_fmt", "yuv420p", &tall]);
+    let _ = fs::remove_file(&asked);
+    let watched = BadFfmpeg::new("tall-ffmpeg", &[]);
+    for args in [vec!["video", "flip", &tall, &flipped, "--direction", "horizontal"], vec!["video", "resize", &tall, &scaled, "--width", "700", "--height", "4200"]] {
+        let run = watched.cli_with("", &args, &[("ASKED", &asked)]);
+        assert_eq!(run.code, 0, "{args:?}: {}", run.stderr);
+    }
+    let commands = fs::read_to_string(&asked).unwrap();
+    assert!(commands.contains("libx264") && !commands.contains("videotoolbox") && !commands.contains("nvenc"), "{commands}");
     // Frames handed over one by one, wider than the media engine takes (it refuses at the start).
     paint(&file("wide.png"), 4400, 64, |_, _| [255, 0, 0, 255]);
     ok(&["picture", "animate", &file("wide.png"), &file("wide.mp4"), "--duration", "0.5", "--fps", "10", "--width", "4400", "--height", "64"]);
@@ -250,6 +261,11 @@ fn big_video() -> String {
 fn when_the_video_hardware_fails_the_processor_does_the_work() {
     let input = big_video();
     paint(&file("red.png"), 640, 360, |_, _| [255, 0, 0, 255]);
+    let clear = file("clear.webm");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=1,format=yuva420p,colorchannelmixer=aa=0.5", "-c:v", "libvpx-vp9", "-cpu-used", "8",
+        "-pix_fmt", "yuva420p", &clear,
+    ]);
     let bad = BadFfmpeg::new("bad-hardware", &[]);
     let (apple, asked) = (has_media_engine(), file("asked.txt"));
     let run = |how: &str, args: &[String], more: &[(&str, &str)]| {
@@ -275,6 +291,11 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         let flip = |input: &str| strings!["video", "flip", input, edited, "--direction", "horizontal"];
         check("flip", &flip(&input), &edited, 90, false);
         check("flip in place", &flip(&edited), &edited, 90, false);
+        // See-through VP9 is read by a decoder of its own, which is named before the input like the encoder after it.
+        let (from_clear, under) = (file(&format!("from-clear{name}.mp4")), file(&format!("under{name}.mp4")));
+        check("flip of see-through VP9", &strings!["video", "flip", clear, from_clear, "--direction", "horizontal"], &from_clear, 25, false);
+        fs::copy(&input, &under).unwrap();
+        check("overlay of see-through VP9 in place", &strings!["video", "overlay", under, clear, under, "--width", "0.3"], &under, 90, false);
         check("animate", &animate(&animated), &animated, 30, true);
         if has_gpu() {
             let blurred = file(&format!("blurred{name}.mp4"));
@@ -402,8 +423,14 @@ fn colors_a_video_does_not_explain_are_read_like_players_read_them() {
         ok(&["video", "pip", &video, &video, &made("pip.mp4")]);
         near_color("video pip", &frame(&made("pip.mp4")));
         if has_gpu() {
-            ok(&["fx", "apply", &video, &made("fx.mp4"), "--effect", "sharpen"]);
-            near_color("fx apply", &frame(&made("fx.mp4")));
+            // The file brings the sound too, and its colors are not those of the frames that come through the pipe.
+            let loud = made("loud.mp4");
+            run_ffmpeg(&["-loglevel", "error", "-y", "-i", &video, "-f", "lavfi", "-i", "sine=d=1", "-c:v", "copy", &loud]);
+            for source in [&video, &loud] {
+                ok(&["fx", "apply", source, &made("fx.mp4"), "--effect", "sharpen"]);
+                near_color(&format!("fx apply {source}"), &frame(&made("fx.mp4")));
+                assert_eq!(probe(&made("fx.mp4")).unwrap().audio().is_some(), source == &loud, "{size}");
+            }
             fs::write(made("film.json"), json!({ "size": size, "fps": 10, "scenes": [{ "video": video, "duration": 1 }] }).to_string()).unwrap();
             ok(&["movie", "render", &made("film.json"), &made("film.mp4")]);
             near_color("movie render", &frame(&made("film.mp4")));
@@ -779,6 +806,9 @@ fn every_video_written_is_tagged_bt709_and_playable_everywhere() {
     assert!(chosen.contains(&"ultrafast".to_string()) && !chosen.contains(&"faster".to_string()), "{chosen:?}");
     let raw_in = bt709(&["-f", "rawvideo", "-pix_fmt", "rgba", "-i", "-", "-c:v", "libx264", "o.mp4"]);
     assert!(raw_in.windows(2).any(|w| w[0] == "-pix_fmt" && w[1] == "yuv420p"), "{raw_in:?}");
+    // What stands before an input says how to read it: here a decoder, and the colors of raw frames.
+    let read = ["-c:v", "copy", "-vn", "-colorspace", "bt709", "-i", "a.mkv"];
+    assert_eq!(bt709(&[&read[..], &["o.mp4"]].concat())[read.len()..], bt709(&["-i", "a.mkv", "o.mp4"])[2..]);
     let prores = bt709(&["-i", "a.png", "-c:v", "prores_ks", "o.mov"]);
     assert!(!prores.contains(&"-pix_fmt".to_string()) && !prores.contains(&"-preset".to_string()), "{prores:?}");
     assert_eq!(concat_line("O'Brien/clip.mp4"), r"file 'O'\''Brien/clip.mp4'");
@@ -857,6 +887,27 @@ fn hdr_video_is_tone_mapped_to_the_sdr_colors_everywhere() {
         for (k, colour) in colours.iter().enumerate() {
             let got = rgba(&still, Some(&format!("1x1+{}+32", k * 64 + 32)));
             assert!(got.iter().zip(colour).all(|(v, c)| (i32::from(*v) - i32::from(*c)).abs() <= 24), "{transfer} still bar {k}: {colour:?} came back as {got:?}");
+        }
+        // Frames that are SDR by now go beside the sound of the HDR file.
+        let loud = file(&format!("hdr-{transfer}-loud.mp4"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-i", &hdr, "-f", "lavfi", "-i", "sine=d=1", "-c:v", "copy", &loud]);
+        for source in [&hdr, &loud] {
+            if !has_gpu() {
+                continue;
+            }
+            for command in [["fx", "apply", "--effect", "sharpen", "--amount", "1"], ["video", "grade", "--look", "warm", "--strength", "0"]] {
+                let made = file(&format!("hdr-{transfer}-frames.mp4"));
+                ok(&[&command[..2], &[source, &made], &command[2..]].concat());
+                let facts = stream_facts(&made);
+                assert!(facts.contains("pix_fmt=yuv420p|color_space=bt709|color_transfer=bt709|color_primaries=bt709"), "{command:?} {source}: {facts}");
+                assert_eq!(probe(&made).unwrap().audio().is_some(), source == &loud, "{command:?} {source}");
+                let frame = grab_frame(&made, 0.5, None).unwrap().unwrap();
+                for (k, colour) in colours.iter().enumerate() {
+                    let at = (32 * 256 + k * 64 + 32) * 4;
+                    let got = &frame.pixels[at..at + 3];
+                    assert!(got.iter().zip(colour).all(|(v, c)| (i32::from(*v) - i32::from(*c)).abs() <= 24), "{command:?} {source} bar {k}: {colour:?} came back as {got:?}");
+                }
+            }
         }
     }
 }
