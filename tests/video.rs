@@ -1800,10 +1800,10 @@ fn remove_fillers_never_cuts_into_a_word_that_stays() {
 #[test]
 fn captions_go_on_a_recording_without_a_length() {
     run_ffmpeg(&[
-        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=3", "-f", "lavfi", "-i", "sine=f=300:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-live", "1", &file("live.mkv"),
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=3", "-f", "lavfi", "-i", "sine=f=300:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-live", "1", &file("live-talk.mkv"),
     ]);
     fs::write(file("live.json"), r#"{"words":[{"word":"Hello","start":0.5,"end":1},{"word":"there","start":1,"end":2.5}]}"#).unwrap();
-    ok(&["video", "captions", &file("live.mkv"), &file("live-captions.mp4"), "--transcript", &file("live.json")]);
+    ok(&["video", "captions", &file("live-talk.mkv"), &file("live-captions.mp4"), "--transcript", &file("live.json")]);
     near(probe(&file("live-captions.mp4")).unwrap().duration(), 3.0, 0.15);
 }
 
