@@ -13,6 +13,7 @@ use joedit::areas::music::{self, Score};
 use joedit::areas::sound;
 use serde_json::{Value, json};
 use std::fs;
+use std::path::{Path, PathBuf};
 
 fn has_instruments() -> bool {
     let packs = ok_json(&["packs"]);
@@ -848,6 +849,115 @@ fn a_song_mended_in_the_middle_is_the_original_everywhere_else() {
 }
 
 #[test]
+fn a_song_has_exactly_the_length_asked_for_and_an_ending() {
+    // Songs came with the model's own silence at the end, up to 6 s of it.
+    fs::create_dir_all(&*DIR).unwrap();
+    // 25 s of a tone that stops at a moment, with or without a ring after it.
+    let ended = |name: &str, stop: f64, ring: f64| {
+        let side = format!("0.3*sin(2*PI*330*t)*if(lt(t,{stop}),1,{ring}*exp(-(t-{stop})))");
+        let sound = format!("aevalsrc=exprs='{side}|{side}':s=48000:d=25");
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &sound, &file(&format!("{name}-made.wav"))]);
+        let (how, silent) = music::end_at(&file(&format!("{name}-made.wav")), &file(&format!("{name}.wav")), 20.0).unwrap();
+        let sound = sound::decode(&file(&format!("{name}.wav")), 0.0, None).unwrap().remove(0);
+        assert_eq!(sound.len(), 960_000, "{name}");
+        let level = move |from: f64, to: f64| {
+            let part = &sound[(from * 48000.0) as usize..(to * 48000.0) as usize];
+            (part.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / part.len() as f64).sqrt() / 0.3 * 2f64.sqrt()
+        };
+        (how, silent, level)
+    };
+    // Still playing at 20 s: it fades out over the last 2 s, and is untouched before.
+    let (how, silent, level) = ended("plays-on", 24.0, 0.0);
+    assert_eq!(how, "faded out over the last 2 s");
+    near(level(17.0, 18.0), 1.0, 0.01);
+    near(level(18.95, 19.05), 0.5, 0.02);
+    assert!(level(19.95, 20.0) < 0.01);
+    // Over at 18 s with a ring: that ring stays as it is.
+    let (how, silent_too, level) = ended("rings-out", 18.0, 0.2);
+    assert_eq!(how, "by itself");
+    near(level(18.9, 19.1), 0.2 * (-1f64).exp(), 0.01);
+    assert!(silent < 0.5 && silent_too < 0.5, "{silent} s and {silent_too} s");
+    // Over long before the end: the silence is told.
+    let (how, silent, _) = ended("stops", 15.0, 0.0);
+    assert_eq!(how, "by itself");
+    near(silent, 5.0, 0.1);
+}
+
+// A home with a stand-in song pack, or None (the test is skipped) when uv is missing.
+fn song_home(name: &str) -> Option<PathBuf> {
+    let home = fake_home(name);
+    if !joedit::core::shared::has_program("uv") || fake_song_pack(&home).is_none() {
+        skip("uv could not make a Python environment");
+        return None;
+    }
+    Some(home)
+}
+
+// Run a music command there. Answers its answer and what the pack was asked.
+fn song_in(home: &Path, args: &[&str]) -> (Value, Vec<String>) {
+    let _ = fs::remove_file(home.join("asked.txt"));
+    let run = cli_in(home, home, args, &[("JOEDIT_WORKER_IDLE", "5")]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    let asked = fs::read_to_string(home.join("asked.txt")).unwrap();
+    (serde_json::from_str(run.stdout.trim()).unwrap(), asked.lines().map(String::from).collect())
+}
+
+#[test]
+fn silence_before_the_cut_is_heard_whatever_comes_after_it() {
+    let Some(home) = song_home("song-hidden-silence") else { return };
+    // Silent from 7 to 11.5 s, then sound again after the cut at 10 s: that hid the silence.
+    let ask = |more: &[&str]| song_in(&home, &[&["music", "song", "out.wav", "--prompt", "1: 0-7 11.5-13", "--duration", "10", "--seed", "1"], more].concat());
+    // The second, longer try plays all through (the stand-in does from 14 s on).
+    let (answer, asked) = ask(&["--bpm", "14"]);
+    assert_eq!(asked, ["song seed 1 duration 13 start 0 end 0", "song seed 1 duration 21 start 0 end 0"]);
+    assert!(answer["ending"].as_str().unwrap().starts_with("faded out") && answer.get("warnings").is_none(), "{answer}");
+    // The second try is silent too: said in the answer.
+    let (answer, asked) = ask(&[]);
+    assert_eq!(asked.len(), 2);
+    assert!(answer["warnings"].to_string().contains("The music is over at 7"), "{answer}");
+    near(answer["duration"].as_f64().unwrap(), 10.0, 0.001);
+}
+
+#[test]
+fn only_the_take_that_is_kept_warns_of_its_silence() {
+    let Some(home) = song_home("song-takes-silence") else { return };
+    // Take 1 is silent from 4 s on, both times; take 2 plays all through.
+    let (answer, _) = song_in(&home, &["music", "song", "out.wav", "--prompt", "1: 0-4", "--duration", "10", "--seed", "1", "--takes", "2"]);
+    assert_eq!(answer["kept"], 2, "{answer}");
+    assert!(answer.get("warnings").is_none(), "{answer}");
+    assert!(answer["takes"][0]["music"].to_string().contains("The music is over at 4"), "{answer}");
+    // Both are silent: one warning, of the one that is kept.
+    let (answer, _) = song_in(&home, &["music", "song", "out.wav", "--prompt", "1: 0-4,2: 0-6", "--duration", "10", "--seed", "1", "--takes", "2"]);
+    let warnings = answer["warnings"].as_array().unwrap();
+    let kept = if answer["kept"] == 1 { "over at 4" } else { "over at 6" };
+    assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().contains(kept), "{answer}");
+}
+
+#[test]
+fn the_end_of_a_recording_over_ten_minutes_can_be_made_again() {
+    let Some(home) = song_home("song-long-repaint") else { return };
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=330:duration=605", &home.join("long.wav").to_string_lossy()]);
+    // The limit for new songs cut the end that was asked for: 602 to 600 s.
+    let (answer, asked) = song_in(&home, &["music", "repaint", "long.wav", "out.wav", "--start", "602", "--end", "605", "--prompt", "x", "--seed", "1"]);
+    assert_eq!(asked, ["repaint seed 1 duration 605 start 602 end 620"]);
+    near(answer["duration"].as_f64().unwrap(), 605.0, 0.001);
+    // The model can't play one that long again: said before it tries.
+    let produce = cli_in(&home, &home, &["music", "produce", "long.wav", "out.wav", "--prompt", "x"], &[]);
+    assert!(produce.code != 0 && produce.stderr.contains("at most 600 s"), "{}", produce.stderr);
+}
+
+#[test]
+fn a_movie_that_asks_for_a_longer_song_than_there_are_repeats_it() {
+    let Some(home) = song_home("song-long-movie") else { return };
+    let movie = json!({ "size": "64x64", "scenes": [{ "color": "#000000", "duration": 610 }], "music": { "song": { "prompt": "x", "duration": 700, "seed": 1 }, "fadeOut": 0 } });
+    fs::write(home.join("movie.json"), movie.to_string()).unwrap();
+    let (_, asked) = song_in(&home, &["movie", "render", "movie.json", "out.wav"]);
+    assert_eq!(asked, ["song seed 1 duration 595 start 0 end 0"]);
+    let sound = sound::decode(&home.join("out.wav").to_string_lossy(), 606.0, Some(609.0)).unwrap();
+    assert!(sound[0].iter().any(|v| v.abs() > 0.05), "the film is silent after its song");
+}
+
+#[test]
 fn many_notes_at_once_never_cut_a_sounding_note() {
     // One note held from the start; then 300 more at once (rustysynth alone stops the oldest note after 256).
     fs::create_dir_all(&*DIR).unwrap();
@@ -885,6 +995,8 @@ fn sing_and_repaint_explain_what_they_need() {
     assert!(model.stderr.contains("--model must be one of"), "{}", model.stderr);
     let takes = cli(&["music", "song", &file("x.wav"), "--prompt", "x", "--takes", "20"]);
     assert!(takes.stderr.contains("--takes is 1 to 8"), "{}", takes.stderr);
+    let endless = cli(&["music", "song", &file("x.wav"), "--prompt", "x", "--duration", "9000"]);
+    assert!(endless.stderr.contains("--duration is 1 to 600"), "{}", endless.stderr);
 }
 
 #[test]
@@ -916,8 +1028,10 @@ fn song_makes_music_from_a_description() {
     if !has_pack("song") {
         return skip("song pack not installed");
     }
-    let result = ok_json(&["music", "song", &file("song.wav"), "--prompt", "calm acoustic guitar instrumental", "--duration", "10", "--seed", "1"]);
-    near(sound::info(&file("song.wav")).unwrap().duration, 10.0, 1.0);
+    let result = ok_json(&["music", "song", &file("song.wav"), "--prompt", "calm acoustic guitar instrumental", "--duration", "10.5", "--seed", "1"]);
+    near(sound::info(&file("song.wav")).unwrap().duration, 10.5, 0.001);
+    let ending = result["ending"].as_str().unwrap();
+    assert!(ending == "by itself" || ending.starts_with("faded out over the last"), "{result}");
     assert_eq!(ok_json(&["listen", "loudness", &file("song.wav")])["verdict"], "good");
     assert!(result.get("seed").is_some());
 }
@@ -1796,7 +1910,7 @@ fn takes_keeps_every_take_to_choose_from() {
     let takes = result["takes"].as_array().unwrap();
     assert_eq!(takes.len(), 2, "{result}");
     for take in takes {
-        assert!(fs::metadata(take["file"].as_str().unwrap()).is_ok(), "{take}");
+        near(sound::info(take["file"].as_str().unwrap()).unwrap().duration, 10.0, 0.001);
         assert!(take.get("score").is_none() && take["mix"].is_array() && take["music"].is_array(), "{take}");
     }
     assert!(fs::metadata(file("takes.wav")).is_ok() && result["choose"].as_str().unwrap().contains("listen"));
@@ -1831,9 +1945,9 @@ fn drum_machine_sounds_ring_out_instead_of_being_cut() {
     // The 909 kick stopped at -13 dB and the 808 at -15 dB: a click at the end of every kick.
     for kit in ["synth", "synth808"] {
         let drums = json!({ "kit": kit, "pattern": { "kick": "x..............." }, "crash": false });
-        write_json("ring.json", &json!({ "tempo": 60, "bars": 1, "feel": "exact", "space": false, "ending": "cut", "tail": 0, "master": false, "drums": drums }));
-        ok(&["music", "compose", &file("ring.json"), &file("ring.wav")]);
-        let kick = sound::decode(&file("ring.wav"), 0.0, None).unwrap().remove(0);
+        write_json("ring-kick.json", &json!({ "tempo": 60, "bars": 1, "feel": "exact", "space": false, "ending": "cut", "tail": 0, "master": false, "drums": drums }));
+        ok(&["music", "compose", &file("ring-kick.json"), &file("ring-kick.wav")]);
+        let kick = sound::decode(&file("ring-kick.wav"), 0.0, None).unwrap().remove(0);
         let level = |part: &[f32]| part.iter().fold(0f32, |m, x| m.max(x.abs()));
         let last = kick.iter().rposition(|x| x.abs() > 0.0001).unwrap();
         let end = 20.0 * (level(&kick[last.saturating_sub(960)..=last]) / level(&kick)).log10();

@@ -438,7 +438,7 @@ fn program_path(program: &str) -> String {
     }
 }
 
-fn not_installed(program: &str, error: std::io::Error) -> Error {
+pub fn not_installed(program: &str, error: std::io::Error) -> Error {
     if error.kind() == std::io::ErrorKind::NotFound && (program == "ffmpeg" || program == "ffprobe") {
         anyhow!("This needs the ffmpeg add-on (video, sound and most commands). Run: {CLI} setup")
     } else if error.kind() == std::io::ErrorKind::NotFound {
@@ -642,6 +642,17 @@ fn may_be_replaced(file: &str) -> Result<()> {
         bail!("\"{file}\" is damaged: {cut}, so it is not replaced. {CLI} video convert <file> <new.mp4> keeps what can be read.");
     }
     Ok(())
+}
+
+/// Where the picture of a file really ends, whatever it says, in seconds from its start. That a file is cut off is told, as
+/// other damage is.
+pub fn real_picture_end(file: &str) -> Option<f64> {
+    let data = probe(file).ok()?;
+    let held = held(file, &data).ok()?;
+    if let Some(cut) = cut_off(file, &data, &held) {
+        note_damaged(file, &cut);
+    }
+    Some(held.picture).filter(|end| *end > 0.0)
 }
 
 /// The settings an ffmpeg command starts with that says only errors, and on its standard output how many frames it has
@@ -1321,13 +1332,36 @@ pub fn read_json_as<T: DeserializeOwned>(path: &str) -> Result<T> {
 /// Write a JSON file in one step (a reader never sees half of it). Every write has a temporary file of its own, so
 /// threads and programs writing the same file at once never mix their text.
 pub fn write_json_file(path: impl AsRef<Path>, data: &impl Serialize) -> Result<()> {
-    let path = path.as_ref();
-    let temporary = PathBuf::from(format!("{}.{}-{}.tmp", path.display(), std::process::id(), random_id(8)));
-    if let Err(error) = fs::write(&temporary, json_text(data)) {
-        let _ = fs::remove_file(&temporary);
-        return Err(anyhow!("Could not write {}: {error}", path.display()));
+    write_text_file(path, &json_text(data))
+}
+
+/// Write a text file in one step, like write_json_file. As with any other write, a link stays a link (the file it points
+/// at gets the text), the file keeps its permissions, and a read-only file is left alone.
+pub fn write_text_file(path: impl AsRef<Path>, text: &str) -> Result<()> {
+    let path = PathBuf::from(link_target(&path_string(path)));
+    let failed = |error: std::io::Error| anyhow!("Could not write {}: {error}", path.display());
+    let now = fs::metadata(&path).ok().map(|file| file.permissions());
+    // Whether this user may write it only the system knows (its owner, groups, access lists), so it is asked first.
+    if now.is_some() && fs::OpenOptions::new().write(true).open(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
+        bail!("Could not write {}: the file is read-only.", path.display());
     }
-    put_in_place(&temporary, path).map_err(|error| anyhow!("Could not write {}: {error}", path.display()))
+    let temporary = PathBuf::from(format!("{}.{}-{}.tmp", path.display(), std::process::id(), random_id(8)));
+    let write = || {
+        let mut file = fs::File::create(&temporary)?;
+        if let Some(now) = &now {
+            fs::set_permissions(&temporary, now.clone())?; // before the text, which not everyone may read
+        }
+        file.write_all(text.as_bytes())
+    };
+    match write() {
+        Ok(()) => put_in_place(&temporary, &path).map_err(failed),
+        // The folder takes no new files, but this one may be written.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && now.is_some() => fs::write(&path, text).map_err(failed),
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            Err(failed(error))
+        }
+    }
 }
 
 // Give a file written under a temporary name its real one. Windows refuses while another program (a virus scanner, say)
@@ -1714,6 +1748,8 @@ pub struct Stream {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Disposition {
     pub attached_pic: u8, // 1 = cover art inside a music file (not a real video)
+    #[serde(default)]
+    pub default: u8, // 1 = players take this track when a file has several
 }
 
 /// The ffmpeg filters that turn HDR video (PQ or HLG, BT.2020) into the SDR BT.709 picture every other step and
@@ -1920,7 +1956,7 @@ fn probe_now(input: &str) -> Result<Probe> {
             bits: text(&s["bits_per_raw_sample"]).map(|b| js_number(&b) as u32).or(s["bits_per_sample"].as_u64().map(|b| b as u32)).filter(|b| *b > 0 && codec_type == "audio"),
             layout: text(&s["channel_layout"]).filter(|name| name != "unknown"),
             start: s["start_time"].as_str().zip(data["format"]["start_time"].as_str()).map_or(0.0, |(stream, file)| (js_number(stream) - js_number(file)).max(0.0)),
-            disposition: Disposition { attached_pic: s["disposition"]["attached_pic"].as_u64().unwrap_or(0) as u8 },
+            disposition: Disposition { attached_pic: s["disposition"]["attached_pic"].as_u64().unwrap_or(0) as u8, default: s["disposition"]["default"].as_u64().unwrap_or(0) as u8 },
             avg_frame_rate: text(&s["avg_frame_rate"]).filter(|rate| rate != "0/0").unwrap_or_default(),
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
             start_time: s["start_time"].as_str().map(js_number).filter(|start| start.is_finite()),
@@ -1960,6 +1996,8 @@ pub struct Frame {
 /// on_screen (with start and fps): frame n is the one on screen at start + n / fps, also when it began before `start`
 /// (normally the first frame is the first one that begins there). So a clip read in two goes gives the frames it gives
 /// in one, and a clip shorter than a frame still gives its one picture.
+/// pick (instead of fps): a filter that goes first and chooses the frames; those before `start` reach it too, at times
+/// below 0.
 /// yuv: the frames in 4:2:0 as the video holds them, not RGBA, for the graphics chip to read: `Stream::yuv_frames`, which only
 /// some videos have. Width and height are even (an odd row or column of the video is left out).
 /// whole: every frame to the end is needed (with fps): fails when ffmpeg stops early, or the file is cut off.
@@ -1974,6 +2012,7 @@ pub struct FrameOptions {
     pub graph: Option<String>,
     pub inputs: Vec<String>,
     pub on_screen: bool,
+    pub pick: Option<String>,
     pub yuv: bool,
     pub whole: bool,
 }
@@ -2087,6 +2126,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(f) = on_screen {
         filters.push(fps_on_screen(f));
     }
+    filters.extend(options.pick.clone());
     if let Some(f) = options.fps.filter(|_| on_screen.is_none()) {
         filters.push(format!("fps={f}"));
     }
@@ -2110,7 +2150,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     }
     filters.push(format!("format={}", yuv.unwrap_or("rgba")));
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
-    if on_screen.is_some() {
+    if on_screen.is_some() || options.pick.is_some() {
         args.push("-noaccurate_seek".to_string());
     }
     if let Some(start) = options.start.filter(|s| *s != 0.0) {
@@ -2320,6 +2360,8 @@ pub struct VideoOptions {
     /// The frames come as yuv420p in BT.709 (width * height * 3 / 2 bytes, both even), which the graphics chip makes
     /// (gpu's Format::video): ffmpeg then has no colours to convert, and gets less than half the bytes.
     pub yuv: bool,
+    /// The frames come as JPEG pictures.
+    pub jpeg: bool,
 }
 
 /// Writes RGBA frames into a video: `write(pixels)` for every frame, then `finish()`.
@@ -2336,9 +2378,13 @@ pub struct VideoWriter {
 /// Start writing a video.
 pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> {
     let mut args = counted_ffmpeg();
-    args.extend(strings!["-f", "rawvideo"]);
-    args.extend(if options.yuv { strings!["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"] } else { strings!["-pix_fmt", "rgba"] });
-    args.extend(strings!["-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"]);
+    if options.jpeg {
+        args.extend(strings!["-f", "image2pipe", "-c:v", "mjpeg", "-framerate", options.fps, "-i", "-"]);
+    } else {
+        args.extend(strings!["-f", "rawvideo"]);
+        args.extend(if options.yuv { strings!["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"] } else { strings!["-pix_fmt", "rgba"] });
+        args.extend(strings!["-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"]);
+    }
     if let Some(audio) = options.audio.as_ref().filter(|_| takes_audio(output)) {
         if let Some(end) = options.audio_end {
             args.extend(strings!["-t", end]);
@@ -2347,7 +2393,13 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
         args.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
         args.extend(if options.audio_copy { strings!["-c:a", "copy"] } else { audio_encoder(output, channels_of(audio)) });
     }
-    args.extend(video_encoder(output, options.transparent, options.draft));
+    let mut encoder = video_encoder(output, options.transparent, options.draft);
+    if encoder.iter().any(|arg| arg == "prores_ks") && options.width.is_multiple_of(2) {
+        // The same picture in the same size for a quarter of the work; it takes only even widths. A thread holds about
+        // 60 MB in full HD, and more than 6 are hardly faster.
+        encoder = strings!["-c:v", "prores_aw", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-threads", "6"];
+    }
+    args.extend(encoder);
     if !options.yuv {
         args.extend(strings!["-sws_flags", "area+accurate_rnd"]); // a 2x2 block's color is its average (see read_frames)
     }
@@ -4708,8 +4760,12 @@ pub struct AiModel {
     pub license: &'static str,
     /// The repo's commit the files come from: "main" (the newest), or a pinned commit.
     pub revision: &'static str,
-    /// Another model that is installed with this one (clone: the watermark it puts on every voice).
-    pub with: Option<&'static str>,
+    /// The SHA-256 of each file, in order; a download that differs is refused. Empty: not checked.
+    pub sums: &'static [&'static str],
+    /// Who made it and what was changed, for licences that ask to say so.
+    pub credit: Option<&'static str>,
+    /// Other models that are installed with this one (clone: the watermark it puts on every voice).
+    pub with: &'static [&'static str],
     /// The add-on that runs it: "onnxruntime", or "audio" (audio.cpp: sounds, the expressive voice, talking photos).
     pub engine: &'static str,
 }
@@ -4723,12 +4779,34 @@ fn whisper_files(encoder: &str) -> Vec<String> {
 
 /// Every AI model joEdit can add, by name.
 pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(|| {
-    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license, revision: "main", with: None, engine: "onnxruntime" };
+    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license, revision: "main", sums: &[], credit: None, with: &[], engine: "onnxruntime" };
     IndexMap::from([
         ("whisper", model("onnx-community/whisper-base_timestamped", whisper_files("encoder_model"), "listen transcribe, captions: speech to text with the time of every word (~100 languages). 210 MB", "MIT")),
         ("whisper-tiny", model("onnx-community/whisper-tiny_timestamped", whisper_files("encoder_model"), "transcribe --model tiny: fastest, rougher. 120 MB", "MIT")),
         ("whisper-small", model("onnx-community/whisper-small_timestamped", whisper_files("encoder_model"), "transcribe --model small: more accurate. 590 MB", "MIT")),
         ("whisper-turbo", model("onnx-community/whisper-large-v3-turbo_timestamped", whisper_files("encoder_model_q4"), "transcribe --model turbo: most accurate. 760 MB", "MIT")),
+        (
+            "speech",
+            // NVIDIA's Parakeet TDT 0.6B v3 as ONNX, in 8 bits. Whisper comes with it: it says which language is spoken,
+            // and hears the languages this one does not. So does the model that hears where somebody speaks: it finds
+            // speech that got no words.
+            AiModel {
+                revision: "14bad591109f9512ad41f964d38c55b3c5d4a67e",
+                sums: &[
+                    "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+                    "9aae7296cc0207f48dab8f983a8a359ec21cf7bdc224d0e70af1a817681cc441",
+                    "4a4a463225c6fb65618ce2d26b4a38e825a372a170b7dcbc1cd23a3e6d6dc5b0",
+                ],
+                credit: Some("Parakeet TDT 0.6B v3 by NVIDIA (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changed: converted to ONNX and to 8 bits by istupakov"),
+                with: &["whisper", "speaker-turns"],
+                ..model(
+                    "istupakov/parakeet-tdt-0.6b-v3-onnx",
+                    strings!["vocab.txt", "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx"],
+                    "listen transcribe, captions, speakers: far fewer wrong words and better word times in 25 European languages (NVIDIA Parakeet). 660 MB",
+                    "CC-BY-4.0",
+                )
+            },
+        ),
         (
             "kokoro",
             model(
@@ -4782,18 +4860,46 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
         ),
         (
             "read",
-            model(
-                "onnx-community/Florence-2-base-ft",
-                strings![
-                    "config.json", "generation_config.json", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json",
-                    "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt",
-                    "onnx/vision_encoder.onnx", "onnx/embed_tokens.onnx", "onnx/encoder_model_q4.onnx", "onnx/decoder_model_merged_q4.onnx"
-                ],
-                "look read, look index: read the text in pictures and video, with where it is (Florence-2). 620 MB",
-                "MIT",
-            ),
+            AiModel {
+                revision: "b8f84f0b80c529de40b4fbb3544b84fa7233a513",
+                with: &["read-boxes"],
+                ..model("PaddlePaddle/PP-OCRv6_small_rec_onnx", strings!["inference.onnx", "inference.yml"], "look read, look watch, look index, look review: read the text in pictures and video, with where it is, in 50 languages (PP-OCRv6). 31 MB", "Apache-2.0")
+            },
         ),
-        ("speakers", model("Xenova/wavlm-base-plus-sv", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "listen speakers: who speaks when, from voice fingerprints (WavLM). 400 MB", "MIT")),
+        (
+            "read-boxes",
+            AiModel {
+                revision: "28fe5895c24fd108c19eb3e8479f4ab385fbfc62",
+                ..model("PaddlePaddle/PP-OCRv6_small_det_onnx", strings!["inference.onnx"], "look read: where the lines of text are (installed with read). 10 MB", "Apache-2.0")
+            },
+        ),
+        (
+            "speakers",
+            // WeSpeaker's ResNet34-LM (voice prints), with pyannote's segmentation (which voice speaks at every moment).
+            AiModel {
+                revision: "6a61a1833ff2583aabeba044f5c8221f00b67ceb",
+                sums: &["3955447b0499dc9e0a4541a895df08b03c69098eba4e56c02b5603e9f7f4fcbb"],
+                credit: Some("WeSpeaker ResNet34-LM by the WeSpeaker project (https://github.com/wenet-e2e/wespeaker), CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changed: converted to ONNX by onnx-community"),
+                with: &["speaker-turns"],
+                ..model("onnx-community/wespeaker-voxceleb-resnet34-LM", strings!["onnx/model.onnx"], "listen speakers: who speaks when, also when two talk at once (WeSpeaker and pyannote). 33 MB", "CC-BY-4.0")
+            },
+        ),
+        (
+            "speaker-turns",
+            AiModel {
+                revision: "733a93b6473d019a773298e08cefa686894b1854",
+                sums: &["057ee564753071c0b09b5b611648b50ac188d50846bff5f01e9f7bbf1591ea25"],
+                ..model("onnx-community/pyannote-segmentation-3.0", strings!["onnx/model.onnx"], "listen speakers, transcribe: where each voice speaks (installed with speakers and speech). 6 MB", "MIT")
+            },
+        ),
+        (
+            "beats",
+            AiModel {
+                revision: "1677583e5382330c61ea206c5b84a1460f5cbe0a",
+                sums: &["74b5d843cf6ace5fd67045b3fa3825a1ed1d4c04ccc6063631484efa2455846d"],
+                ..model("openmirlab/beat-this-onnx", strings!["beat_this_small0.onnx"], "listen beats, beatSync: the beats and bars of any music, also without drums (Beat This!). 11 MB", "MIT")
+            },
+        ),
         ("faces", model("opencv/face_detection_yunet", strings!["face_detection_yunet_2023mar.onnx"], "look faces, look track --what face, video blur-faces: find faces (YuNet). 0.2 MB", "MIT")),
         (
             "denoise",
@@ -4816,7 +4922,7 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
                 // Resemble AI's Chatterbox, exported to ONNX by onnx-community (pinned: voice.rs reads one table of
                 // embed_tokens.onnx_data at a fixed place).
                 revision: "3cab09af388d3f02bba43443fce88c1f4525ac43",
-                with: Some("watermark"),
+                with: &["watermark"],
                 ..model(
                     "onnx-community/chatterbox-ONNX",
                     ["tokenizer.json", "onnx/speech_encoder.onnx", "onnx/embed_tokens.onnx", "onnx/language_model.onnx", "onnx/conditional_decoder.onnx"]
@@ -4929,7 +5035,7 @@ pub fn is_model_installed(name: &str) -> bool {
     if LICENCE_CONDITIONS.iter().any(|(n, _)| *n == name) && !is_licence_accepted(name, &MODELS.join("licences.json")) {
         return false;
     }
-    model.files.iter().all(|file| folder.join(file).exists()) && model.with.is_none_or(is_model_installed)
+    model.files.iter().all(|file| folder.join(file).exists()) && model.with.iter().all(|with| is_model_installed(with))
 }
 
 /// The model's folder, or a clear message saying how to add it.
@@ -4940,9 +5046,16 @@ pub fn require_model(name: &str) -> Result<PathBuf> {
     model_folder(name)
 }
 
-/// Every model: { name, does, license, installed }.
+/// Every model: { name, does, license, credit?, installed }.
 pub fn list_models() -> Vec<Value> {
-    AI_MODELS.iter().map(|(name, m)| json!({ "name": name, "does": m.does, "license": m.license, "installed": is_model_installed(name) })).collect()
+    let entry = |(name, m): (&&str, &AiModel)| {
+        let mut entry = json!({ "name": name, "does": m.does, "license": m.license, "installed": is_model_installed(name) });
+        if let Some(credit) = m.credit {
+            entry["credit"] = json!(credit);
+        }
+        entry
+    };
+    AI_MODELS.iter().map(entry).collect()
 }
 
 /// Download a file for an install (models, assets and updates; commands never do this).
@@ -4997,16 +5110,22 @@ fn install_model(name: &str, accept_licence: bool) -> Result<Answer> {
     if !(find_add_on(model.engine)?.current)() && !is_source_checkout() {
         install_add_on(model.engine)?;
     }
-    if let Some(with) = model.with {
+    for with in model.with {
         install_model(with, false)?; // its own conditions are asked on their own
     }
-    for file in &model.files {
+    for (n, file) in model.files.iter().enumerate() {
         let target = folder.join(file);
-        if target.exists() {
+        let is_right = || model.sums.get(n).is_none_or(|sum| sha256_of(&target).is_ok_and(|have| have == *sum));
+        if target.exists() && is_right() {
             continue;
         }
         eprintln!("Adding {name}: {file}");
-        download(&format!("https://huggingface.co/{}/resolve/{}/{file}", model.repo, model.revision), &target)?;
+        let url = format!("https://huggingface.co/{}/resolve/{}/{file}", model.repo, model.revision);
+        download(&url, &target)?;
+        if !is_right() {
+            fs::remove_file(&target)?;
+            bail!("{url} is not the file joEdit {VERSION} knows (its checksum differs), so it was not kept.");
+        }
     }
     answer(json!({ "model": name, "installed": true }))
 }
@@ -5026,6 +5145,14 @@ pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Re
     kept.downcast::<T>().map_err(|_| anyhow!("The model \"{key}\" was loaded as another type."))
 }
 
+/// Let go of a model that is not needed any more in this run, so its memory is free for the next one. key: as in
+/// `load_model`; name: the AI model whose files it runs. (Asked for again, it is loaded again.)
+pub fn forget_model(key: &str, name: &str) {
+    let Ok(folder) = require_model(name) else { return };
+    let files = format!("onnx:{}", folder.display());
+    LOADED_MODELS.lock().unwrap_or_else(|e| e.into_inner()).retain(|loaded, _| loaded != key && !loaded.starts_with(&files));
+}
+
 /// Let go of every loaded model, before long work that needs none (one still at work goes when it is done).
 pub fn forget_models() {
     LOADED_MODELS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -5039,10 +5166,9 @@ pub fn forget_models() {
 const GPU_MODELS: &[(&str, &str)] = &[
     ("depth", "onnx/model.onnx"),            // 127 → 59
     ("objects", "onnx/model.onnx"),          // 42 → 21
-    ("read", "onnx/vision_encoder.onnx"),    // 375 → 194
-    ("read", "onnx/encoder_model_q4.onnx"),  // 100 → 27
+    ("read-boxes", "inference.onnx"),        // reading a whole 16 s film: 1510 → 1000
     ("whisper", "onnx/encoder_model.onnx"),  // 77 → 35
-    ("speakers", "onnx/model.onnx"),         // 68 → 31
+    ("speakers", "onnx/model.onnx"),         // `listen speakers` on 26 minutes of talk: 31.8 s → 9.2 s
 ];
 
 /// How every ONNX model is run. Its threads wait for more work by spinning for 20 millionths of a second, not for the

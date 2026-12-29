@@ -1222,8 +1222,38 @@ impl Checker<'_> {
     }
 }
 
-/// Find every mistake in a movie (the raw JSON), each with a hint on how to fix it.
+/// Find every mistake in a movie (the raw JSON) and everything it needs that is not installed here, each with a hint on
+/// how to fix it.
 pub fn validate(movie: &Value, base: &str) -> Validation {
+    validate_for(movie, base, true, true)
+}
+
+// What a movie needs that is not installed here: said before any work, not when the render gets to it.
+fn look_for_missing(check: &mut Checker, movie: &Value) {
+    for (n, scene) in Checker::items(movie.get("scenes")).iter().enumerate() {
+        if truthy(scene.get("html"))
+            && let Err(error) = graphics::find_chrome()
+        {
+            check.error(format!("scene {}: {error}", n + 1));
+        }
+        if scene.get("motion").and_then(Value::as_str).is_some_and(|motion| motion.starts_with("parallax"))
+            && truthy(scene.get("image"))
+            && let Err(error) = require_model("depth").and_then(|_| require_add_on("onnxruntime"))
+        {
+            check.error(format!("scene {}: a parallax move finds the picture's depth. {error}", n + 1));
+        }
+    }
+    // Captions listen to the film, unless their words are known: from a transcript or the voice-over.
+    let captions = movie.get("captions").filter(|captions| captions.is_object() || **captions == Value::Bool(true));
+    if let Some(captions) = captions.filter(|captions| !truthy(captions.get("transcript")) && !truthy(movie.get("voiceover")))
+        && let Err(error) = listen::require_whisper(captions.get("model").and_then(Value::as_str).unwrap_or("base"))
+    {
+        check.error(format!("captions: the words have to be heard first. {error}. Or give a \"transcript\"."));
+    }
+}
+
+// seen: the render has a picture (a sound-only one needs less). installed: look for what is not installed here too.
+fn validate_for(movie: &Value, base: &str, seen: bool, installed: bool) -> Validation {
     if !movie.is_object() {
         return Validation { valid: false, errors: vec!["The movie must be a JSON object with a \"scenes\" list.".into()] };
     }
@@ -1364,13 +1394,18 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
             }
         }
         let options = voice::SpeakOptions { voice: words("voice"), style: words("style"), engine: words("engine"), ..Default::default() };
-        if let Err(error) = voice::choose_engine(&words("text").unwrap_or_default(), &options) {
+        let text = words("text").unwrap_or_default();
+        let spoken = if installed { voice::require_voice(&text, &options) } else { voice::choose_engine(&text, &options).map(|_| ()) };
+        if let Err(error) = spoken {
             check.error(format!("voiceover: {error}"));
         }
         if truthy(voiceover.get("reverb")) && voiceover["reverb"].as_str().and_then(sound::room).is_none() {
             check.error(format!("voiceover: unknown reverb \"{}\". Rooms: {}.", shown(voiceover.get("reverb")), sound::room_names().join(", ")));
         }
         check.sound_settings("voiceover", voiceover);
+    }
+    if seen && installed {
+        look_for_missing(&mut check, movie);
     }
     Validation { valid: check.errors.is_empty(), errors: check.errors }
 }
@@ -1585,11 +1620,32 @@ fn used_files(file: &Path, found: &mut Vec<String>) {
     }
 }
 
-// A canvas module that reacts to sound (it reads info.audio or info.level) gets the movie's music at the scene's moment.
-fn listens(script: &str) -> bool {
+// A film without `music` of its own has its music in the tracks that duck (`joedit film` writes it so): laid out as they
+// play, for the drawings that listen. None: it has none.
+fn music_of_tracks(movie: &Movie, ctx: &Ctx) -> Result<Option<String>> {
+    let tracks: Vec<&Track> = movie.audio.iter().flatten().filter(|track| track.duck == Some(true)).collect();
+    if tracks.is_empty() {
+        return Ok(None);
+    }
+    let length = film_length(movie, &plan_times(movie, &ctx.base, ctx.fps, &[])?);
+    let stamps = tracks.iter().map(|track| file_stamp(&ctx.base, &track.file)).collect::<Result<Vec<_>>>()?;
+    let file = ctx.cache_file(&format!("heard-{}.wav", fingerprint(json_text(&json!([tracks, stamps, length])))));
+    let clips: Vec<sound::Clip> = tracks.iter().map(|track| track_clip(track, path_from(&ctx.base, &track.file), Some("music"))).collect();
+    make_once(&file, ctx, |file| sound::mix_clips(&clips, file, &sound::MixOptions { length: Some(length), duck: None }))?;
+    touch(&file);
+    Ok(Some(file))
+}
+
+/// A canvas module that reacts to sound (it reads info.audio or info.level) gets the movie's music at the scene's moment.
+pub fn listens(script: &str) -> bool {
+    mentions(script, &["audio", "level"])
+}
+
+/// Whether a drawing's script, or a module it uses, has one of these words in it.
+pub fn mentions(script: &str, words: &[&str]) -> bool {
     let mut files = vec![script.to_string()];
     used_files(Path::new(script), &mut files);
-    files.iter().filter(|f| has_extension(f, &["mjs", "js", "cjs"])).any(|f| fs::read_to_string(f).is_ok_and(|text| text.contains("audio") || text.contains("level")))
+    files.iter().filter(|f| has_extension(f, &["mjs", "js", "cjs"])).any(|f| fs::read_to_string(f).is_ok_and(|text| words.iter().any(|word| text.contains(word))))
 }
 
 // How many seconds of its footage a video scene plays. With a `duration` of its own that is longer than from..to, the
@@ -3060,6 +3116,14 @@ struct Stretch {
     filters: String,
     cut: Option<f64>,
     length: f64,
+    slow: Option<Slow>, // still to be done before the filters
+}
+
+// Sound slower than half speed, which ffmpeg only slows down in steps that smear every beat: video::slow_sound does it.
+struct Slow {
+    filters: String, // what makes it ready to be slowed down
+    reads: f64,      // how many seconds of it
+    speed: f64,
 }
 
 impl Stretch {
@@ -3129,8 +3193,11 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                 input.extend(strings!["-i", clip]);
                 // A sound that starts late is silent until then. (Its samples are counted anew before the silence at the end:
                 // where none are left at another speed, ffmpeg gives some without a time, and `trimmed` would never end.)
-                filters += &format!("aresample=async=1:first_pts=0,{}{AUDIO_FORMAT},volume={},asetpts=N/SR/TB,apad,{}", tempo_filter(speed), num(volume), trimmed(*long));
-                stretches.push(Stretch { input, filters, cut: *cut, length: *long });
+                filters += "aresample=async=1:first_pts=0,";
+                let slow = (speed < 0.5).then(|| Slow { filters: format!("{}{AUDIO_FORMAT}", std::mem::take(&mut filters)), reads: footage_read(scene, *long), speed });
+                let ready = if slow.is_some() { String::new() } else { format!("{}{AUDIO_FORMAT},", tempo_filter(speed)) };
+                filters += &format!("{ready}volume={},asetpts=N/SR/TB,apad,{}", num(volume), trimmed(*long));
+                stretches.push(Stretch { input, filters, cut: *cut, length: *long, slow });
                 silent = false;
             }
             _ => {
@@ -3138,7 +3205,7 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                 // Silent scenes in a row are one silence (unless a sound still fades out when the next one comes).
                 match stretches.last_mut().filter(|last| silent && last.stands_clear(*cut)) {
                     Some(last) => last.length += long - cut.unwrap_or(0.0),
-                    None => stretches.push(Stretch { input: Vec::new(), filters: String::new(), cut: *cut, length: *long }),
+                    None => stretches.push(Stretch { input: Vec::new(), filters: String::new(), cut: *cut, length: *long, slow: None }),
                 }
                 silent = true;
                 if let Some(last) = stretches.last_mut() {
@@ -3152,6 +3219,17 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
     if kept(&file).is_some() {
         touch(&file);
         return Ok(file);
+    }
+    for (n, stretch) in stretches.iter_mut().enumerate() {
+        let Some(slow) = stretch.slow.take() else { continue };
+        let (as_it_is, slowed) = (ctx.temp_file(&format!("as-it-is-{n}.f32")), ctx.temp_file(&format!("slow-{n}.f32")));
+        let graph = format!("[0:a:0]{},apad,atrim=end={}[sound]", slow.filters, num(round_to(slow.reads, 6)));
+        ffmpeg(&[&stretch.input[..], &strings!["-filter_complex", graph, "-map", "[sound]", "-ac", 2, "-c:a", "pcm_f32le", "-f", "f32le", as_it_is]].concat())?;
+        let samples: Vec<f32> = fs::read(&as_it_is)?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let mut file = std::io::BufWriter::new(fs::File::create(&slowed)?);
+        video::slow_sound(&samples, 2, slow.speed, |sample| file.write_all(&sample.to_le_bytes()))?;
+        file.flush()?;
+        stretch.input = strings!["-f", "f32le", "-ar", 48000, "-ac", 2, "-i", slowed];
     }
     // -copyts (see reading_from) counts for everything one ffmpeg reads. So a clip that needs it is read by one of its own.
     for (n, stretch) in stretches.iter_mut().enumerate().filter(|(_, stretch)| stretch.input.iter().any(|arg| arg == "-copyts")) {
@@ -3172,7 +3250,7 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                 files += 1;
                 join_stretches(&few, &strings!["-c:a", "pcm_f32le", file])?;
                 let length = few.iter().map(|one| one.length).sum::<f64>() - few.iter().skip(1).filter_map(|one| one.cut).sum::<f64>();
-                let joined = Stretch { input: strings!["-i", file], filters: "anull".into(), cut: few[0].cut, length };
+                let joined = Stretch { input: strings!["-i", file], filters: "anull".into(), cut: few[0].cut, length, slow: None };
                 few.clear();
                 if stretch.stands_clear(cuts.get(n + 1).copied().flatten()) { longer.push(joined) } else { few.push(joined) }
             }
@@ -3261,7 +3339,7 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
     }
     let tracks = speech_tracks(movie);
     let stamps = tracks.iter().map(|t| Ok(json!({ "track": t, "file": file_stamp(&ctx.base, &t.file)? }))).collect::<Result<Vec<Value>>>()?;
-    let recipe = json!({ "sound": fingerprint(fs::read(scene_sound)?), "tracks": stamps, "length": length, "model": options.model, "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
+    let recipe = json!({ "sound": fingerprint(fs::read(scene_sound)?), "tracks": stamps, "length": length, "model": listen::hearing_model(options.model.as_deref().unwrap_or("")), "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
     let transcript = ctx.cache_file(&format!("words-{}.json", fingerprint(json_text(&recipe))));
     if words_of(&transcript).is_err() {
         let speech = ctx.temp_file("speech.wav");
@@ -3273,7 +3351,7 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
         if options.speakers == Some(true) {
             listen::speakers(&speech, &partial, &listen::SpeakersOptions { model: options.model.clone(), ..Default::default() })?;
         } else {
-            listen::transcribe(&speech, &partial, options.model.as_deref().unwrap_or("base"), "")?;
+            listen::transcribe(&speech, &partial, options.model.as_deref().unwrap_or(""), "")?;
         }
         move_into_place(&partial, &transcript, || words_of(&transcript).is_ok())?;
         forget_models(); // the pictures need the memory more
@@ -3627,7 +3705,7 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
     }
     let Some(song) = &spec.song else { bail!("music: give exactly one of \"score\", \"song\" or \"file\".") };
     let file = ctx.cache_file(&format!("song-{}.wav", fingerprint(json_text(song))));
-    let options = music::SongOptions { lyrics: song.lyrics.clone(), duration: song.duration, seed: song.seed, bpm: song.bpm, ..Default::default() };
+    let options = music::SongOptions { lyrics: song.lyrics.clone(), duration: song.duration.map(music::film_song), seed: song.seed, bpm: song.bpm, ..Default::default() };
     make_once(&file, ctx, |file| music::song(file, &song.prompt, &options))?;
     Ok(Backing { file, beats: None })
 }
@@ -3641,7 +3719,8 @@ struct Spoken {
 
 // Speak the voice-over (cached like scenes).
 fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
-    let key = fingerprint(json_text(&spec.recipe()?));
+    // (With the model that hears its words, so words kept by an older joEdit are made again.)
+    let key = fingerprint(json_text(&json!([spec.recipe()?, listen::hearing_model("")])));
     let file = ctx.cache_file(&format!("voice-{key}.wav"));
     let words_file = ctx.cache_file(&format!("voice-{key}.json"));
     if !Path::new(&file).exists() || read_json(&words_file).is_err() {
@@ -3680,13 +3759,15 @@ const SOUND_ONLY: &[&str] = &["m4a", "wav", "mp3"];
 /// Render a movie file. Answers { duration, size, draft, scenes, rendered, cached, picture, seconds, check, warnings?, sheet? }.
 pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
     let loaded = load_movie(file)?;
-    let Validation { valid, errors } = validate(&loaded.movie, &loaded.base);
+    let sound_only = has_extension(output, SOUND_ONLY);
+    // (A film that was rendered before can have its voice, its captions' words and its pages in the cache.)
+    let first = !Path::new(&loaded.base).join(".joedit-cache").is_dir();
+    let Validation { valid, errors } = validate_for(&loaded.movie, &loaded.base, !sound_only, first);
     if !valid {
         bail!("The movie has {} problem(s):\n- {}", errors.len(), errors.join("\n- "));
     }
     let base = loaded.base;
     let mut movie: Movie = serde_json::from_value(loaded.movie).map_err(|error| anyhow!("{file}: {error}"))?;
-    let sound_only = has_extension(output, SOUND_ONLY);
     let codec = Codec::named(options.codec.as_deref().unwrap_or("h264"))?;
     if codec == Codec::ProRes && !sound_only && !has_extension(output, &["mov", "mkv"]) {
         bail!("--codec prores goes in a .mov file.");
@@ -3783,13 +3864,17 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         let listening = movie.scenes.iter().any(|scene| scene.canvas.as_ref().is_some_and(|script| listens(&path_from(&base, script))));
         let music_first = movie.music.is_some() && (movie.beat_sync.is_some() || listening);
         let mut backing = if music_first { movie.music.as_ref().map(|m| make_music(m, &ctx)).transpose()? } else { None };
-        ctx.music = backing.as_ref().map(|b| b.file.clone());
+        ctx.music = match &backing {
+            Some(backing) => Some(backing.file.clone()),
+            None if listening => music_of_tracks(&movie, &ctx)?,
+            None => None,
+        };
         let beats = match (&movie.beat_sync, &backing) {
             (Some(BeatSync::On(true)), Some(backing)) => match &backing.beats {
                 Some(beats) => beats.clone(),
-                None => listen::beats(&backing.file, 4)?.beats,
+                None => listen::beats(&backing.file, 0)?.beats,
             },
-            (Some(BeatSync::File(sync)), _) => listen::beats(&path_from(&base, sync), 4)?.beats,
+            (Some(BeatSync::File(sync)), _) => listen::beats(&path_from(&base, sync), 0)?.beats,
             _ => Vec::new(),
         };
         let lengths = plan_times(&movie, &base, fps, &beats)?;
@@ -3853,11 +3938,13 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
                 // Between the words, music at 0.8 would be louder than a voice.
                 let voiced = movie.voiceover.is_some() || tracks.iter().any(|track| track.role.as_deref() == Some("voice"));
                 if let (Some(backing), Some(m)) = (&backing, &movie.music) {
+                    // A song asked longer than songs get is repeated.
+                    let short = m.song.as_ref().and_then(|song| song.duration).is_some_and(|seconds| seconds > music::LONGEST_SONG);
                     tracks.push(Track {
                         file: backing.file.clone(),
                         volume: Some(m.volume.unwrap_or(if voiced && !ctx.as_given { 0.4 } else { 0.8 })),
                         duck: Some(m.duck.unwrap_or(!ctx.as_given)),
-                        repeat: m.repeat,
+                        repeat: m.repeat.or(short.then_some(true)),
                         fade_in: m.fade_in,
                         fade_out: Some(m.fade_out.unwrap_or(2.0)),
                         ..Track::default()
@@ -4104,7 +4191,7 @@ pub fn templates() -> [(&'static str, &'static str, Value); 6] {
             "short",
             "Vertical social video (9:16): hook title, two clips with a name tag, call to action, ducked music, karaoke captions",
             json!({
-                "notes": "Replace clip1.mp4, clip2.mp4 and music.mp3 with your files. Captions transcribe the sound (needs: install whisper).",
+                "notes": "Replace clip1.mp4, clip2.mp4 and music.mp3 with your files. Captions transcribe the sound (needs: install speech).",
                 "size": "1080x1920",
                 "fps": 30,
                 "look": "vivid",

@@ -376,6 +376,13 @@ pub fn cli_in(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> R
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 
+/// A fake home that has the real ffmpeg and no AI models.
+pub fn fake_home_with_ffmpeg(name: &str) -> PathBuf {
+    let home = fake_home(name);
+    copy_folder(&lib().join("libs").join("ffmpeg"), &home.join("libs").join("ffmpeg"));
+    home
+}
+
 /// A stand-in audio engine with a model in a fake home (macOS and Linux: it is a shell script): every sound it is asked
 /// for is a copy of `sound`, and a talking photo is one second of black frames of `width` x `height`.
 #[cfg(unix)]
@@ -412,12 +419,74 @@ done
 /// It also notes where it ran (seen-from.txt, written to a relative path) and the file it was asked to make
 /// (asked-for.txt, in the home). None when uv cannot make an environment here.
 pub fn fake_image_pack(home: &Path) -> Option<()> {
-    let recipe = home.join("packs").join("image");
+    fake_pack(home, "image", FAKE_IMAGE_RUN)
+}
+
+/// A stand-in "song" pack in a fake home, with FFmpeg: a tone at the seconds its prompt gives for the seed, such as
+/// "1: 0-7 11.5-13, 2: 0-30" (all the time for a seed that is not there). A song asked longer than `--bpm` seconds is
+/// a tone all through. Notes what it was asked, a line each, in asked.txt in the home.
+pub fn fake_song_pack(home: &Path) -> Option<()> {
+    fake_pack(home, "song", FAKE_SONG_RUN)?;
+    std::fs::create_dir_all(home.join(".packs").join("song").join("checkpoints").join("acestep-v15-turbo")).ok()?;
+    let ffmpeg = home.join("libs").join("ffmpeg");
+    std::fs::create_dir_all(&ffmpeg).ok()?;
+    for file in std::fs::read_dir(lib().join("libs").join("ffmpeg")).ok()?.flatten().filter(|file| file.path().is_file()) {
+        let copy = ffmpeg.join(file.file_name());
+        std::fs::hard_link(file.path(), &copy).or_else(|_| std::fs::copy(file.path(), &copy).map(|_| ())).ok()?;
+    }
+    Some(())
+}
+
+const FAKE_SONG_RUN: &str = r#"import argparse, array, math, os, sys, wave
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import joedit_pack
+
+parser = argparse.ArgumentParser()
+parser.add_argument("folder")
+parser.add_argument("--prompt")
+parser.add_argument("--task", default="song")
+parser.add_argument("--source")
+for name in ("duration", "start", "end", "bpm"):
+    parser.add_argument("--" + name, type=float, default=0)
+parser.add_argument("--seed", type=int, default=1)
+
+
+def make(models, args, progress):
+    with open(os.path.join(joedit_pack.LIB, "asked.txt"), "a") as file:
+        file.write(f"{args.task} seed {args.seed} duration {args.duration:g} start {args.start:g} end {args.end:g}\n")
+    length = max(args.duration, args.end)
+    parts = dict(part.split(":") for part in args.prompt.split(",") if ":" in part)
+    spans = parts.get(str(args.seed), "").split()
+    if not spans or (args.bpm and length > args.bpm):
+        spans = [f"0-{length}"]
+    rate = 8000
+    tone = array.array("h", [round(9000 * math.sin(2 * math.pi * n / 20)) for n in range(20)]).tobytes()
+    sound = bytearray(int(length * rate) * 2)
+    for span in spans:
+        start, end = (min(float(at), length) for at in span.split("-"))
+        steps = int((end - start) * rate) // 20
+        at = int(start * rate) * 2
+        sound[at:at + steps * 40] = tone * steps
+    path = os.path.join(args.folder, f"made-{args.seed}-{length:g}.wav")
+    with wave.open(path, "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(rate)
+        file.writeframes(sound)
+    return {"file": path, "seed": args.seed}
+
+
+joedit_pack.main("song", parser, lambda: {}, lambda: {}, make)
+"#;
+
+// A pack in a fake home that needs nothing but Python.
+fn fake_pack(home: &Path, name: &str, run: &str) -> Option<()> {
+    let recipe = home.join("packs").join(name);
     std::fs::create_dir_all(&recipe).ok()?;
-    let toml = "[project]\nname = \"fake-image\"\nversion = \"0.1.0\"\ndescription = \"A stand-in image pack for tests.\"\nrequires-python = \">=3.8\"\ndependencies = []\n";
+    let toml = format!("[project]\nname = \"fake-{name}\"\nversion = \"0.1.0\"\ndescription = \"A stand-in {name} pack for tests.\"\nrequires-python = \">=3.8\"\ndependencies = []\n");
     std::fs::write(recipe.join("pyproject.toml"), toml).ok()?;
-    std::fs::write(recipe.join("run.py"), FAKE_IMAGE_RUN).ok()?;
-    let environment = home.join(".packs").join("image");
+    std::fs::write(recipe.join("run.py"), run).ok()?;
+    let environment = home.join(".packs").join(name);
     let made = Command::new("uv").args(["venv", "--quiet"]).arg(&environment).output().ok()?;
     if !made.status.success() {
         return None;

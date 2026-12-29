@@ -204,8 +204,11 @@ def picture(path, width, height):
     import numpy
     from PIL import Image, ImageOps
 
-    with Image.open(path) as image:
-        image = ImageOps.fit(ImageOps.exif_transpose(image).convert("RGB"), (width, height), Image.LANCZOS)
+    try:
+        with Image.open(path) as image:
+            image = ImageOps.fit(ImageOps.exif_transpose(image).convert("RGB"), (width, height), Image.LANCZOS)
+    except OSError as error:
+        raise SystemExit(f"This picture can't be read (give a PNG or a JPEG): {path} ({error})")
     return numpy.asarray(image, dtype=numpy.float32)[None] / 127.5 - 1
 
 

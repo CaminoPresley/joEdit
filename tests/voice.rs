@@ -231,6 +231,28 @@ fn speak_with_macos_say() {
 }
 
 #[test]
+fn every_word_of_a_voice_over_lies_inside_the_speech() {
+    if !has_model("kokoro") || !has_whisper() {
+        return skip("kokoro or whisper model not installed");
+    }
+    // Kokoro leaves a little silence before and after what it says.
+    for (voice, text) in [("af_heart", "The old man walked slowly to the door."), ("am_michael", "The rain stopped, and she opened the door.")] {
+        ok(&["voice", "speak", &file("door.wav"), "--text", text, "--voice", voice, "--words", &file("door.json")]);
+        let energy = ok_json(&["listen", "energy", &file("door.wav"), "--every", "0.05"]);
+        let loud: Vec<bool> = energy["full"].as_array().unwrap().iter().map(|level| level.as_f64().unwrap() > -45.0).collect();
+        let first = loud.iter().position(|loud| *loud).unwrap() as f64 * 0.05;
+        let last = (loud.iter().rposition(|loud| *loud).unwrap() + 1) as f64 * 0.05;
+        let words: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file("door.json")).unwrap()).unwrap();
+        let words = words["words"].as_array().unwrap();
+        assert_eq!(words.len(), text.split(' ').count());
+        for word in words {
+            let [start, end] = ["start", "end"].map(|key| word[key].as_f64().unwrap());
+            assert!(start > first - 0.1 && end < last + 0.1 && end - start > 0.02, "{word} is not inside {first}-{last}");
+        }
+    }
+}
+
+#[test]
 fn voices_lists_kokoro_and_say() {
     let result = ok_json(&["voice", "voices"]);
     let kokoro = result["kokoro"].as_array().unwrap();
