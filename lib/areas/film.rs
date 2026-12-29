@@ -13,7 +13,7 @@ use crate::core::shared::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -757,7 +757,7 @@ impl Project {
 
     // A file of the film: names in film.json and state.json are relative to its folder.
     fn path(&self, name: &str) -> String {
-        if Path::new(name).is_absolute() { name.to_string() } else { path_string(Path::new(&self.base).join(name)) }
+        if Path::new(name).is_absolute() { name.to_string() } else { native(Path::new(&self.base).join(name)) }
     }
 
     // Change the record: read it again first, one program at a time, so a job running beside this one loses nothing.
@@ -923,6 +923,11 @@ fn names_of_files(value: &Value) -> Vec<String> {
 fn is_file_name(text: &str) -> bool {
     let end = extension(text);
     !end.is_empty() && end.len() <= 5 && end.chars().all(|c| c.is_ascii_alphanumeric()) && !text.ends_with('.')
+}
+
+// A path as this system writes it: names in film.json and state.json have / on every system, Windows' paths have \.
+fn native(path: impl AsRef<Path>) -> String {
+    path_string(path.as_ref().components().collect::<PathBuf>())
 }
 
 // A path or name as it is typed in a shell.
@@ -3616,7 +3621,7 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
         let worse = (this.p0, this.p1) > (before.p0, before.p1);
         let mut compared = json!({ "round": before.round, "counts": { "P0": before.p0, "P1": before.p1, "P2": before.p2 }, "worse": worse });
         if worse && Path::new(&project.path(&format!("{}/film.json", before.folder))).is_file() {
-            compared["goBack"] = json!(format!("copy {}/film.json over film.json if that cut was better", project.path(&before.folder)));
+            compared["goBack"] = json!(format!("copy {} over film.json if that cut was better", project.path(&format!("{}/film.json", before.folder))));
         }
         out.insert("before".into(), compared);
     }
@@ -3895,7 +3900,7 @@ fn next_step(project: &Project, engines: &Engines) -> String {
         return format!("give {} a picture: `canvas`, `image`, `video` or `scene3d` in film.json, or {}{install}. Then: {}", names(&bare), command(&format!("pick {folder} {} <your file> --why \"...\"", bare[0].id)), command(&format!("render {folder} --draft")));
     }
     let last = state.reviews.last().cloned().unwrap_or_default();
-    let findings = file_in(&project.folder, &format!("{}/findings.json", last.folder));
+    let findings = native(Path::new(&project.folder).join(&last.folder).join("findings.json"));
     if last.p0 > 0 && last.draft {
         return match current {
             Some(_) => format!("fix the {} P0 in {findings}, then: {}", last.p0, command(&format!("render {folder} --draft"))),
