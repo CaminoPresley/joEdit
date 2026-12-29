@@ -252,7 +252,9 @@ fn big_video() -> String {
     if !std::path::Path::new(&video).exists() {
         let made = file(&format!("big-{:?}.mp4", std::thread::current().id()));
         run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3", "-f", "lavfi", "-i", "sine=d=3", "-pix_fmt", "yuv420p", &made]);
-        fs::rename(&made, &video).unwrap();
+        // (Windows refuses when another test made it first and is reading it.)
+        let placed = fs::rename(&made, &video);
+        assert!(placed.is_ok() || std::path::Path::new(&video).exists(), "{placed:?}");
     }
     video
 }
