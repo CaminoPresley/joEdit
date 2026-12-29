@@ -3667,7 +3667,8 @@ pub fn install_pack(name: &str, extra: &str) -> Result<Answer> {
     let project = path_string(&folder);
     let script = path_string(folder.join("run.py"));
     // Progress is shown on stderr so the person waiting can see something is happening.
-    let steps: [Vec<String>; 2] = [strings!["sync", "--project", project], strings!["run", "--project", project, "--no-sync", "python", script, "--download"]];
+    // (Python's libraries are compiled here, 10 to 25 s: else the pack's first start does it, half a minute longer.)
+    let steps: [Vec<String>; 2] = [strings!["sync", "--project", project, "--compile-bytecode"], strings!["run", "--project", project, "--no-sync", "python", script, "--download"]];
     for step in steps {
         let mut uv = Process::new("uv");
         uv.args(&step).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
