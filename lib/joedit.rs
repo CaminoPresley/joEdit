@@ -261,23 +261,10 @@ pub fn picture_moments(file: &str) -> Result<PictureMoments> {
     Ok(PictureMoments { black, frozen })
 }
 
-/// How loud a file's sound is, and its long silences.
-#[derive(Debug, Clone)]
-pub struct SoundMoments {
-    pub level: listen::Loudness,
-    pub gaps: Vec<listen::Silence>,
-}
-
-/// The long silences of a sound whose loudness is known (none when all of it is silent: the loudness says so).
-pub fn sound_moments(file: &str, level: listen::Loudness) -> Result<SoundMoments> {
-    let gaps = if level.lufs > -60.0 { listen::silences(file, -50.0, 2.0)?.silences } else { Vec::new() };
-    Ok(SoundMoments { level, gaps })
-}
-
 /// Look for black picture, frozen picture, long silence and bad loudness. Every problem comes with a joEdit
-/// command that fixes it. moments, heard: the picture's black and frozen stretches and the sound's loudness and silences
-/// when already known (movie render finds them as it makes them).
-pub fn check(file: &str, moments: Option<PictureMoments>, heard: Option<SoundMoments>) -> Result<Report> {
+/// command that fixes it. moments: the picture's black and frozen stretches when already known (movie render
+/// reuses them with a cached picture).
+pub fn check(file: &str, moments: Option<PictureMoments>) -> Result<Report> {
     let data = probe(file)?;
     let duration = data.duration();
     // Cover art inside music files counts as a "video" stream, so it is ignored here.
@@ -294,9 +281,11 @@ pub fn check(file: &str, moments: Option<PictureMoments>, heard: Option<SoundMom
             None if has_video => picture_moments(file),
             None => Ok(PictureMoments::default()),
         });
-        let sound = has_audio.then(|| match heard {
-            Some(heard) => Ok(heard),
-            None => sound_moments(file, listen::loudness(file)?),
+        let sound = has_audio.then(|| -> Result<_> {
+            let level = listen::loudness(file)?;
+            // Long silences, unless the whole sound is silent (already reported by loudness).
+            let gaps = if level.lufs > -60.0 { listen::silences(file, -50.0, 2.0)?.silences } else { Vec::new() };
+            Ok((level, gaps))
         });
         (picture.join().unwrap_or_else(|_| Err(anyhow!("the picture check crashed"))), sound)
     });
@@ -325,7 +314,7 @@ pub fn check(file: &str, moments: Option<PictureMoments>, heard: Option<SoundMom
     }
 
     if let Some(sound) = sound {
-        let SoundMoments { level, gaps } = sound?;
+        let (level, gaps) = sound?;
         for issue in &level.issues {
             // For a video, the fixed sound also has to be put back into the video.
             let put_back = format!(", then: {CLI} video add-audio {} fixed.mp4 --audio fixed-sound.wav", json_text(&file));
@@ -656,7 +645,7 @@ fn tools() -> Commands {
             "setup",
             Command::new("setup  → installs what every install needs (the ffmpeg add-on) and brings add-ons and packs up to this version (offline when all match)", |_| setup_folder()),
         ),
-        ("check", Command::new("check <file>", |a| answer(check(&require_file(a.arg(0))?, None, None)?))),
+        ("check", Command::new("check <file>", |a| answer(check(&require_file(a.arg(0))?, None)?))),
         (
             "packs",
             Command::new("packs  → add-ons, AI models, assets and packs, and which are installed", |_| {

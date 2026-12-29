@@ -887,6 +887,12 @@ pub struct Stream {
     /// This stream's own length in seconds, when the file says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// When it starts in its file, in seconds (sound and picture can start apart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<f64>,
+    /// The file has its picture turned or mirrored when it is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turned: bool,
     /// How the picture's light is stored: "bt709", "smpte2084" (HDR10, PQ), "arib-std-b67" (HLG: iPhone HDR) ...
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_transfer: Option<String>,
@@ -916,6 +922,8 @@ pub struct Format {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>, // seconds (None for single pictures)
     pub format_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<f64>, // when its first stream starts, in the file's own seconds
 }
 
 impl Probe {
@@ -1021,6 +1029,8 @@ pub fn probe(input: &str) -> Result<Probe> {
             disposition: Disposition { attached_pic: s["disposition"]["attached_pic"].as_u64().unwrap_or(0) as u8 },
             avg_frame_rate: text(&s["avg_frame_rate"]).filter(|rate| rate != "0/0").unwrap_or_default(),
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
+            start_time: s["start_time"].as_str().map(js_number).filter(|start| start.is_finite()),
+            turned: s["side_data_list"].as_array().into_iter().flatten().any(|side| !side["displaymatrix"].is_null()),
             color_transfer: text(&s["color_transfer"]).filter(|t| t != "unknown"),
             color_primaries: text(&s["color_primaries"]).filter(|p| p != "unknown"),
             color_space: text(&s["color_space"]).filter(|p| p != "unknown"),
@@ -1029,7 +1039,8 @@ pub fn probe(input: &str) -> Result<Probe> {
         });
     }
     let duration = data["format"]["duration"].as_str().map(js_number).filter(|d| *d > 0.0);
-    Ok(Probe { streams, format: Format { duration, format_name: text(&data["format"]["format_name"]).unwrap_or_default() } })
+    let start_time = data["format"]["start_time"].as_str().map(js_number).filter(|start| start.is_finite());
+    Ok(Probe { streams, format: Format { duration, format_name: text(&data["format"]["format_name"]).unwrap_or_default(), start_time } })
 }
 
 // ---------- Frames: raw pixels in and out ----------
@@ -1087,6 +1098,15 @@ pub struct FrameReader {
 /// clip that ends in the first half of a frame.) A frame may begin a millisecond late: file times are rounded.
 pub fn fps_on_screen(fps: f64) -> String {
     format!("settb=AVTB,setpts=PTS-1000,fps={fps}:start_time=0:round=up:eof_action=pass,trim=start=0")
+}
+
+/// Footage can change size on its way (a shared screen, joined clips). ffmpeg then starts its filters again, and frames are
+/// repeated or lost where it does. So `-reinit_filter 0` (before -i) and this first filter: every frame at the size the
+/// file says (frames that have it pass through untouched). None when that is not possible: ffmpeg turns a turned video before
+/// the first filter, which fails when the size changes.
+pub fn same_size(stream: &Stream) -> Option<String> {
+    let format = stream.pix_fmt.as_ref().filter(|_| !stream.turned)?.replace("yuvj", "yuv");
+    Some(format!("scale={}:{},format={format}", stream.width, stream.height))
 }
 
 /// Read a video's frames (see `FrameOptions`).
@@ -2544,7 +2564,7 @@ pub fn final_output(path: &str) -> String {
 
 // A new name next to a file, with the same extension (so programs still know its format): "clip.mp4" →
 // ".joedit-k3x9q2-clip.mp4".
-fn temporary_sibling(output: &str) -> String {
+pub fn temporary_sibling(output: &str) -> String {
     let folder = Path::new(output).parent().unwrap_or(Path::new(""));
     let name = Path::new(output).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     path_string(folder.join(format!(".joedit-{}-{name}", random_id(6))))

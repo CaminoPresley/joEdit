@@ -417,7 +417,7 @@ impl Upload {
             if result.is_ok() {
                 uploads.push(self);
             }
-            while uploads.iter().map(|upload| upload.open.size()).sum::<u64>() > MOST_UPLOADS {
+            while uploads.iter().map(|upload| upload.open.size() + upload.near.as_ref().map_or(0, wgpu::Buffer::size)).sum::<u64>() > MOST_UPLOADS {
                 uploads.remove(0);
             }
         });
@@ -500,11 +500,6 @@ impl Packing {
             Packing::Yuv444p10 => planes(10, 0, (1, 1), false, false),
             Packing::Yuva444p10 => planes(10, 0, (1, 1), false, true),
         }
-    }
-
-    /// 2 bytes for each value instead of 1.
-    pub fn deep(self) -> bool {
-        !matches!(self, Packing::Rgba8) && self.planes().is_none_or(|planes| planes.bits > 8)
     }
 
     /// The bytes of one frame.

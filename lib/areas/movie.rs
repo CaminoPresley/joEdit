@@ -16,7 +16,7 @@ use crate::areas::look::{self, TrackPoint};
 use crate::areas::sound::{self, Clip, MixOptions};
 use crate::areas::video::{self, Effects, Look, LookPainter, LookSpec};
 use crate::areas::{fx, listen, music, picture, voice};
-use crate::cli::{PictureMoments, Problem, SoundMoments, check, picture_moments, sound_moments};
+use crate::cli::{PictureMoments, Problem, check, picture_moments};
 use crate::core::gpu::{self, Blend, Colour, Curve, Format, Gamut, Matrix, Packing, Picture, Place, Reader, Shader};
 use crate::core::shared::*;
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -495,7 +495,7 @@ const LAYER_KEYS: &[&str] = &[
 const KEY_VALUES: &[&str] = &["x", "y", "width", "scale", "rotate", "opacity", "amount"];
 const FX_KEYS: &[&str] = &["effect", "set", "amount", "lut", "keys"];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 11; // bump to throw away old cached parts after changing how films are drawn
+const CACHE_VERSION: u32 = 12; // bump to throw away old cached parts after changing how films are drawn
 
 // Flat moves (Ken Burns) and 2.5D moves that use the picture's depth.
 fn image_motions() -> Vec<String> {
@@ -527,29 +527,188 @@ fn file_stamp(base: &str, path: &str) -> Result<String> {
     Ok(format!("{path}:{}:{modified}", stats.len()))
 }
 
-// What a clip holds (video::info), read once: a movie asks about the same files many times, and each ffprobe run
-// takes a moment. Keyed by the file's stamp, so a changed file is read again.
-fn clip_info(path: &str) -> Result<video::VideoInfo> {
-    static SEEN: LazyLock<Mutex<HashMap<String, video::VideoInfo>>> = LazyLock::new(Default::default);
+// What is known of the files read so far, by their stamps: a changed file is read again.
+type Known<T> = LazyLock<Mutex<HashMap<String, T>>>;
+
+// Read something of a file once: a movie asks about the same files many times, and each ffprobe run takes a moment.
+fn once<T: Clone>(known: &Known<T>, path: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {
     let key = file_stamp("", path)?;
-    if let Some(info) = SEEN.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
-        return Ok(info.clone());
+    if let Some(found) = known.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        return Ok(found.clone());
     }
-    let info = video::info(path)?;
-    SEEN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, info.clone());
-    Ok(info)
+    let found = read()?;
+    known.lock().unwrap_or_else(PoisonError::into_inner).insert(key, found.clone());
+    Ok(found)
 }
 
-// Move a finished file into place. A rename, or a copy when the temporary folder is on another drive.
-fn move_file(from: &str, to: &str) -> Result<()> {
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
+// A clip's streams.
+fn clip_streams(path: &str) -> Result<Probe> {
+    static KNOWN: Known<Probe> = LazyLock::new(Default::default);
+    once(&KNOWN, path, || probe(path))
+}
+
+// The filter that turns or mirrors a clip's pictures as its file asks ("" when they are upright): what ffmpeg does by
+// itself, but before every other filter, and that goes wrong when the pictures change size on their way.
+fn turning(path: &str, stream: &Stream) -> Result<String> {
+    static KNOWN: Known<String> = LazyLock::new(Default::default);
+    if !stream.turned {
+        return Ok(String::new());
     }
-    let part = format!("{to}.part");
-    fs::copy(from, &part)?;
-    fs::rename(&part, to)?;
+    once(&KNOWN, path, || {
+        let asked = run("ffprobe", &strings!["-v", "error", "-select_streams", stream.index, "-show_entries", "stream_side_data=displaymatrix", "-of", "json", path])?;
+        let asked: Value = serde_json::from_str(&asked)?;
+        let sides = asked["streams"][0]["side_data_list"].as_array().cloned().unwrap_or_default();
+        let matrix = sides.iter().find_map(|side| side["displaymatrix"].as_str()).unwrap_or("");
+        // Three lines like "00000000:  0  -65536  0": where a step to the right goes (a across, b down), and a step down (c, d).
+        let numbers: Vec<f64> = matrix.split_whitespace().filter(|word| !word.ends_with(':')).map(js_number).collect();
+        let [a, b, _, c, d, ..] = numbers[..] else { return Ok(String::new()) };
+        Ok(match (a == 0.0 && d == 0.0, b == 0.0 && c == 0.0) {
+            (true, _) => format!("transpose={}", match (b < 0.0, c < 0.0) {
+                (true, false) => "cclock",
+                (false, true) => "clock",
+                (true, true) => "clock_flip",
+                (false, false) => "cclock_flip",
+            }),
+            (_, true) => [(a, "hflip"), (d, "vflip")].iter().filter(|(step, _)| *step < 0.0).map(|(_, flip)| *flip).collect::<Vec<_>>().join(","),
+            _ => format!("rotate={}", round_to(b.atan2(a), 6)),
+        })
+    })
+}
+
+// What a clip holds, and how long it is.
+fn clip_info(path: &str) -> Result<video::VideoInfo> {
+    static KNOWN: Known<video::VideoInfo> = LazyLock::new(Default::default);
+    once(&KNOWN, path, || {
+        let mut info = video::info(path)?;
+        if info.duration == 0.0 && info.width > 0 {
+            // A stream without a length (raw H.264, a browser's recording): its pictures tell. One alone is a still.
+            let pictures = pictures_in(path, "v:0", None)?;
+            let end = pictures.iter().map(|picture| picture.time + picture.long).fold(0.0, f64::max);
+            let start = pictures.iter().map(|picture| picture.time).fold(end, f64::min);
+            info.duration = if pictures.len() > 1 { end - start } else { 0.0 };
+        }
+        Ok(info)
+    })
+}
+
+// A picture in a video file, without decoding it: when it shows and for how long (in the file's own seconds), and a
+// checksum of its data.
+#[derive(Debug, PartialEq)]
+struct Pictured {
+    time: f64,
+    long: f64,
+    data: String,
+}
+
+// The pictures of a file's video stream. between: only those around these times (from the key frame before the first).
+fn pictures_in(file: &str, stream: &str, between: Option<[f64; 2]>) -> Result<Vec<Pictured>> {
+    let mut args = strings!["-v", "error", "-select_streams", stream];
+    if let Some([from, to]) = between {
+        args.extend(strings!["-read_intervals", format!("{}%{}", num(from), num(to))]);
+    }
+    args.extend(strings!["-show_data_hash", "CRC32", "-show_entries", "packet=pts_time,duration_time,flags,data_hash", "-of", "json", file]);
+    let listed: Value = match run("ffprobe", &args) {
+        Ok(text) => serde_json::from_str(&text)?,
+        Err(_) if between.is_some() => return pictures_in(file, stream, None), // a raw stream cannot be searched
+        Err(error) => return Err(error),
+    };
+    let number = |packet: &Value, key: &str| packet[key].as_str().map(js_number).filter(|n| n.is_finite());
+    // The file can ask for some of them not to be shown (D: discard), as in a clip cut without encoding it again.
+    let packets: Vec<&Value> = listed["packets"].as_array().into_iter().flatten().filter(|p| !p["flags"].as_str().unwrap_or("").contains('D')).collect();
+    if packets.is_empty() && between.is_some() {
+        return pictures_in(file, stream, None);
+    }
+    let timed = packets.iter().all(|packet| number(packet, "pts_time").is_some());
+    let mut pictures: Vec<Pictured> = Vec::new();
+    let (mut latest, mut end, mut moved) = (f64::MIN, f64::MIN, 0.0);
+    for (n, packet) in packets.iter().enumerate() {
+        let long = number(packet, "duration_time").unwrap_or(0.0);
+        let mut time = number(packet, "pts_time").filter(|_| timed).unwrap_or(n as f64 * long) + moved;
+        if time < latest && packet["flags"].as_str().unwrap_or("").contains('K') {
+            // Recordings put one after another: the times begin again, and ffmpeg goes on from where it was.
+            moved += end - time;
+            time = end;
+        }
+        latest = latest.max(time);
+        end = end.max(time + long);
+        pictures.push(Pictured { time, long, data: packet["data_hash"].as_str().unwrap_or("").to_string() });
+    }
+    Ok(pictures)
+}
+
+// The pictures of a video joEdit made, which must hold every frame at its time: an encoder can end well without having
+// written them all.
+fn made_whole(file: &str, count: i64, fps: f64) -> Result<Vec<Pictured>> {
+    let pictures = pictures_in(file, "v:0", None)?;
+    if pictures.len() as i64 != count {
+        bail!("The encoder wrote {} of {count} frames. Render again; if it happens again, run: {CLI} doctor", pictures.len());
+    }
+    let mut times: Vec<f64> = pictures.iter().map(|picture| picture.time).collect();
+    times.sort_by(f64::total_cmp);
+    if let Some(n) = (0..times.len()).find(|n| ((times[*n] - times[0]) * fps - *n as f64).abs() > 0.25) {
+        bail!("The encoder wrote frame {} of {count} frames at {}s instead of {}s.", n + 1, num(round(times[n] - times[0])), num(round(n as f64 / fps)));
+    }
+    Ok(pictures)
+}
+
+// Where to begin reading a clip whose streams may not start together. ffmpeg cannot seek to a moment before one of them
+// starts (it lands on the first key frame of the picture, and loses the sound before that), and moves the times of some
+// files. Such a clip is read from its beginning, with the times in the file. late: how long after the file's start the
+// stream starts. Answers the arguments before "-i", and what makes `from` the zero of the times ("" when it is already).
+fn reading_from(from: f64, late: f64, file_start: f64) -> (Vec<String>, String) {
+    if late > from {
+        return (strings!["-copyts"], format!("PTS-{}/TB", num(round_to(file_start + from, 6))));
+    }
+    // (A raw stream cannot seek at all, not even to 0.)
+    (if from > 0.0 { strings!["-ss", num(from)] } else { Vec::new() }, String::new())
+}
+
+// How long after the file's start a stream starts. Less than 0.1 s is how files are written, not how they were meant.
+fn lateness(stream: &Stream, file: &Probe) -> f64 {
+    let late = stream.start_time.unwrap_or(0.0) - file.format.start_time.unwrap_or(0.0);
+    if late < 0.1 { 0.0 } else { late }
+}
+
+// Move a finished file into place: a rename, or onto another drive a copy that gets its name when it is whole.
+fn move_file(from: &str, to: &str) -> Result<()> {
+    match fs::rename(from, to) {
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
+        moved => return moved.with_context(|| format!("Could not write {to}")),
+    }
+    let part = temporary_sibling(to);
+    let mut copy = fs::File::create_new(&part).with_context(|| format!("Could not write {to}"))?;
+    let copied = std::io::copy(&mut fs::File::open(from)?, &mut copy).and_then(|_| fs::rename(&part, to));
+    if copied.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    copied.with_context(|| format!("Could not write {to}"))?;
     let _ = fs::remove_file(from);
     Ok(())
+}
+
+// What is written beside a cached part or picture: how to know the file again, and what the check saw in the picture.
+#[derive(Debug, Serialize, Deserialize)]
+struct Kept {
+    sha256: String,
+    seen: Option<PictureMoments>,
+}
+
+fn card_of(file: &str) -> String {
+    path_string(Path::new(file).with_extension("json"))
+}
+
+// Put a video into the cache, once it is known to be whole. Its card comes last: without one that fits, it is not cached.
+fn keep(made: &str, file: &str, count: i64, fps: f64) -> Result<()> {
+    made_whole(made, count, fps)?;
+    let sha256 = sha256_of(Path::new(made))?;
+    move_file(made, file)?;
+    write_json_file(card_of(file), &Kept { sha256, seen: None })
+}
+
+// The card of a cached video, when the file is there and still the one that was put there.
+fn kept(file: &str) -> Option<Kept> {
+    let card: Kept = read_json_as(&card_of(file)).ok()?;
+    (sha256_of(Path::new(file)).ok()? == card.sha256).then_some(card)
 }
 
 /// A scene's transition with its defaults filled in.
@@ -1321,24 +1480,19 @@ impl Codec {
     }
 }
 
-// The CRF of a finished H.264 film.
-const H264_CRF: &str = "18";
-
 // The encoder's settings. Every part starts with a whole frame and stands on its own, so parts can be joined as they are.
-// H.264 is x264 "faster" with two changes, measured on four films. -subq 7 weighs what each block costs against how it looks
-// (psy-rd, at half strength: whole strength was worse on graphics), so CRF 18 keeps as much grain and fine detail as
-// "faster" does at CRF 17, in files 15 to 30% smaller. Not splitting moving blocks (-partitions) pays for that time, and
-// costs 1% of the size.
-// HEVC is x265 "fast" at CRF 22, tagged hvc1 so Apple's players open it. ProRes is
-// 422 HQ, for finishing in another program.
+// H.264 is x264 "faster" without splitting moving blocks (-partitions): measured on four films, that takes 9 to 14% less
+// of the processor for files 1 to 3% bigger, at the same quality.
+// HEVC is x265 "fast" at CRF 22, tagged hvc1 so Apple's players open it. ProRes is 422 HQ, for finishing in another
+// program.
 fn encoder(ctx: &Ctx) -> Vec<String> {
     let format = ctx.codec.packing().ffmpeg();
     let crf = |normal: &str, draft: &str| if ctx.draft { draft.to_string() } else { ctx.quality.map_or_else(|| normal.to_string(), num) };
     match ctx.codec {
         Codec::H264 => {
-            let mut args = strings!["-c:v", "libx264", "-preset", if ctx.draft { "ultrafast" } else { FINAL_PRESET }, "-crf", crf(H264_CRF, "28"), "-pix_fmt", format];
+            let mut args = strings!["-c:v", "libx264", "-preset", if ctx.draft { "ultrafast" } else { FINAL_PRESET }, "-crf", crf(FINAL_CRF, "28"), "-pix_fmt", format];
             if !ctx.draft {
-                args.extend(strings!["-subq", "7", "-psy-rd", "0.5:0", "-partitions", "i8x8,i4x4"]);
+                args.extend(strings!["-partitions", "i8x8,i4x4"]);
             }
             args
         }
@@ -1547,11 +1701,12 @@ impl Running {
     }
 
     // Wait for ffmpeg to end; its messages say what went wrong.
-    fn finish(mut self) -> Result<()> {
-        if !self.child.wait()?.success() {
-            bail!("ffmpeg failed: {}", self.messages.read().trim());
+    fn finish(mut self) -> Result<String> {
+        let (ended, messages) = (self.child.wait()?, self.messages.read());
+        if !ended.success() {
+            bail!("ffmpeg failed: {}", messages.trim());
         }
-        Ok(())
+        Ok(messages)
     }
 
     // Stop ffmpeg (the frames are no longer wanted).
@@ -1561,185 +1716,79 @@ impl Running {
     }
 }
 
-// Read at most `count` frames of `bytes` bytes from ffmpeg and send them on. Buffers that come back through `spare`
-// are filled again (no new memory per frame). A failure is sent as the last item.
-fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, frames: mpsc::SyncSender<Result<Vec<u8>>>, spare: mpsc::Receiver<Vec<u8>>) {
-    let result = (|| -> Result<()> {
-        let mut running = Running::start(args, cwd, false)?;
-        let mut stdout = running.child.stdout.take().context("ffmpeg gave no frames")?;
-        for _ in 0..count {
-            let mut buffer = spare.try_recv().unwrap_or_else(|_| vec![0u8; bytes]);
-            match stdout.read_exact(&mut buffer) {
-                Ok(()) => {
-                    if frames.send(Ok(buffer)).is_err() {
-                        running.stop(); // nobody wants more frames
-                        return Ok(());
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(error) => {
-                    running.stop();
-                    return Err(error.into());
-                }
-            }
+// Read `count` frames of `bytes` bytes from ffmpeg and send them on; answers how many came (a clip may be over before) and
+// ffmpeg's messages. Buffers that come back through `spare` are filled again (no new memory per frame). The last frame
+// goes on when ffmpeg has ended well.
+fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, frames: &mpsc::SyncSender<Result<Vec<u8>>>, spare: &mpsc::Receiver<Vec<u8>>) -> Result<(i64, String)> {
+    let mut running = Running::start(args, cwd, false)?;
+    let mut stdout = running.child.stdout.take().context("ffmpeg gave no frames")?;
+    let mut last: Option<Vec<u8>> = None;
+    let mut came = 0;
+    while came < count {
+        let mut buffer = spare.try_recv().unwrap_or_else(|_| Vec::with_capacity(bytes));
+        buffer.clear();
+        stdout.by_ref().take(bytes as u64).read_to_end(&mut buffer)?;
+        if buffer.is_empty() {
+            break;
         }
-        running.finish()
-    })();
-    if let Err(error) = result {
-        let _ = frames.send(Err(error));
-    }
-}
-
-// The black and still stretches of a part, in its own frames [first, after the last]: what `check` looks for in the
-// picture, seen on the way to the encoder, so the finished film need not be read again. It goes by the same rules as
-// joedit::cli::picture_moments. Kept beside the part in the cache.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Seen {
-    count: i64,
-    black: Vec<[i64; 2]>,
-    still: Vec<[i64; 2]>, // the last one goes on to the end of the part (it may be a single frame)
-    first: String,        // fingerprints of the first frame and of the one the last still stretch began with
-    last: String,
-}
-
-struct Watcher {
-    packing: Packing,
-    luma: usize, // brightness values in a frame: they come first
-    seen: Seen,
-    held: Option<Vec<u8>>, // the frame the current still stretch began with
-}
-
-impl Watcher {
-    fn new(ctx: &Ctx) -> Watcher {
-        Watcher { packing: ctx.codec.packing(), luma: ctx.width as usize * ctx.height as usize, seen: Seen::default(), held: None }
-    }
-
-    // Look at the next frame, keeping it when it begins a stretch. Answers the memory that is free again.
-    fn look(&mut self, frame: Vec<u8>) -> Option<Vec<u8>> {
-        let n = self.seen.count;
-        self.seen.count += 1;
-        if self.is_black(&frame) {
-            match self.seen.black.last_mut() {
-                Some(last) if last[1] == n => last[1] = n + 1,
-                _ => self.seen.black.push([n, n + 1]),
-            }
+        if buffer.len() < bytes {
+            bail!("ffmpeg stopped in the middle of frame {}. {}", came + 1, running.finish()?.trim());
         }
-        let same = self.held.as_ref().is_some_and(|held| self.is_same(held, &frame));
-        match self.seen.still.last_mut() {
-            None => self.seen.first = fingerprint(&frame),
-            Some(last) if same => {
-                last[1] = n + 1;
-                return Some(frame);
-            }
-            Some(last) if last[1] - last[0] == 1 => drop(self.seen.still.pop()),
-            Some(_) => {}
-        }
-        self.seen.still.push([n, n + 1]);
-        self.held.replace(frame)
-    }
-
-    // A 10-bit value from its 2 bytes (p010 keeps it in the upper bits).
-    fn value(&self, bytes: &[u8]) -> u16 {
-        u16::from_le_bytes([bytes[0], bytes[1]]) >> if self.packing == Packing::P010 { 6 } else { 0 }
-    }
-
-    // 99.9% of the picture is near black (3% of the way up to white, in video range).
-    fn is_black(&self, frame: &[u8]) -> bool {
-        let allowed = self.luma / 1000;
-        let mut lit = 0;
-        if self.packing.deep() {
-            frame[..self.luma * 2].chunks(8192).all(|some| { lit += some.chunks_exact(2).filter(|v| self.value(v) > 90).count(); lit <= allowed })
-        } else {
-            frame[..self.luma].chunks(4096).all(|some| { lit += some.iter().filter(|v| **v > 22).count(); lit <= allowed })
+        came += 1;
+        if let Some(ready) = last.replace(buffer)
+            && frames.send(Ok(ready)).is_err()
+        {
+            running.stop(); // nobody wants more frames
+            return Ok((count, String::new()));
         }
     }
-
-    // Nothing moves: the values are a thousandth of the way from black to white apart on average, or less.
-    fn is_same(&self, a: &[u8], b: &[u8]) -> bool {
-        let deep = self.packing.deep();
-        let most = a.len() as u64 * 255 / 1000;
-        let mut apart = 0u64;
-        // Most frames of a film are told apart by their first rows.
-        a.chunks(8192).zip(b.chunks(8192)).all(|(a, b)| {
-            apart += if deep {
-                // 10 bits: a value is 4 times as big, in 2 bytes.
-                a.chunks_exact(2).zip(b.chunks_exact(2)).map(|(a, b)| u64::from(self.value(a).abs_diff(self.value(b)))).sum::<u64>() / 2
-            } else {
-                u64::from(a.iter().zip(b).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>())
-            };
-            apart <= most
-        })
+    drop(stdout);
+    let messages = running.finish()?;
+    if let Some(ready) = last {
+        let _ = frames.send(Ok(ready));
     }
-
-    fn finish(mut self) -> Seen {
-        self.seen.last = self.held.map(fingerprint).unwrap_or_default();
-        self.seen
-    }
+    Ok((came, messages.trim().to_string()))
 }
 
-// The film's black (half a second or more) and still (two seconds or more) stretches, from what its parts showed.
-fn film_moments(parts: &[Seen], fps: f64) -> PictureMoments {
-    let (mut black, mut still): (Vec<[i64; 2]>, Vec<[i64; 2]>) = Default::default();
-    let mut start = 0;
-    let mut before: Option<&Seen> = None;
-    for part in parts {
-        let add = |all: &mut Vec<[i64; 2]>, stretches: &[[i64; 2]], goes_on: bool| {
-            for [from, to] in stretches {
-                match all.last_mut() {
-                    Some(last) if goes_on && *from == 0 && last[1] == start => last[1] = start + to,
-                    _ => all.push([start + from, start + to]),
-                }
-            }
-        };
-        add(&mut black, &part.black, true);
-        add(&mut still, &part.still, before.is_some_and(|before| before.last == part.first));
-        start += part.count;
-        before = Some(part);
-    }
-    let seconds = |[from, to]: [i64; 2]| [from as f64 / fps, to as f64 / fps];
-    PictureMoments {
-        black: black.into_iter().map(seconds).filter(|[from, to]| to - from >= 0.5 - 1e-6).collect(),
-        frozen: still.into_iter().filter(|[from, to]| (to - 1 - from) as f64 / fps >= 2.0 - 1e-6).map(seconds).collect(),
-    }
-}
-
-// Encode `count` frames as they arrive; each buffer goes back through `spare` once written. Answers what they showed.
-// failed: the frames stopped coming because drawing them failed (the half-made file is not wanted).
-fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>, failed: &AtomicBool, mut watcher: Watcher) -> Result<Seen> {
+// Encode `count` frames as they arrive; each buffer goes back through `spare` once written.
+fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>) -> Result<()> {
     let mut running = Running::start(args, None, true)?;
     let mut stdin = running.child.stdin.take().context("ffmpeg takes no frames")?;
     let mut written = 0;
-    let mut stopped = false;
     for buffer in frames.iter() {
         if stdin.write_all(&buffer).is_err() {
-            stopped = true; // the encoder stopped: its messages say why
-            break;
+            drop(stdin);
+            bail!("ffmpeg failed: it stopped after {written} of {count} frames. {}", running.finish()?.trim());
         }
         written += 1;
-        if let Some(free) = watcher.look(buffer) {
-            let _ = spare.send(free);
-        }
+        let _ = spare.send(buffer);
     }
     drop(stdin);
-    if written < count && !stopped && failed.load(Ordering::Relaxed) {
-        running.stop();
-        bail!("The video stopped after {written} of {count} frames.");
+    if written < count {
+        running.stop(); // drawing them failed: the half-made file is not wanted
+        bail!("The picture stopped after {written} of {count} frames.");
     }
-    running.finish()?;
-    Ok(watcher.finish())
+    // An encoder can stop early, say why and still end as if all went well (`keep` counts what is in the file).
+    let messages = running.finish()?;
+    if !messages.trim().is_empty() {
+        bail!("ffmpeg failed: {}", messages.trim());
+    }
+    Ok(())
 }
 
 // ffmpeg's arguments to encode `count` composed frames from its input pipe. cores: how many processor cores it may
 // count on. (Left alone, x264 starts 1.5 threads for each core of the machine, and holds a frame or more for each.)
 fn writer_args(output: &str, count: i64, cores: usize, ctx: &Ctx) -> Vec<String> {
     let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", ctx.codec.packing().ffmpeg()];
-    args.extend(strings!["-s", format!("{}x{}", ctx.width, ctx.height), "-r", num(ctx.fps), "-color_range", "tv", "-colorspace", "bt709", "-i", "-"]);
+    args.extend(strings!["-s", format!("{}x{}", ctx.width, ctx.height), "-r", num(ctx.fps), "-color_range", "tv"]);
+    args.extend(strings!["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-i", "-"]);
     let mut rest = strings!["-an"];
     rest.extend(encoder(ctx));
     if ctx.codec == Codec::H264 {
         rest.extend(strings!["-threads", (cores * 3 / 2).clamp(2, 16)]);
     }
-    rest.extend(strings!["-frames:v", count, output]);
+    // Lengths in the file are exact: in ffmpeg's milliseconds, the parts of a film with many would drift.
+    rest.extend(strings!["-movie_timescale", "120000", "-frames:v", count, output]);
     args.extend(bt709(&rest));
     args
 }
@@ -1834,6 +1883,7 @@ struct Footage {
     format: Format,
     size: (u32, u32),
     contain: bool, // the whole picture over a soft copy of itself, instead of filling the frame
+    begins: i64,   // the scene's first frame with a picture: those before it are black
     next: i64,     // the scene's frame that comes next out of `frames`
     shown: Option<Picture>,
 }
@@ -1851,44 +1901,109 @@ struct Playing<'a> {
 impl Footage {
     // skip: how many of the scene's frames are not wanted; count: how many the scene has.
     fn open<'scope>(threads: Threads<'scope, '_>, play: Playing, skip: i64, count: i64, ctx: &Ctx) -> Result<Footage> {
-        let probed = probe(play.file)?;
+        let probed = clip_streams(play.file)?;
         let stream = probed.video().with_context(|| format!("{} has no picture.", play.file))?;
         let format = footage_format(stream);
         let mut size = (stream.width, stream.height);
         // Reading starts at the key frame before `from` (at times below 0): the frame on screen at `from` may have
         // begun before it, and is all there is when `to` comes before the next one.
-        let mut filters = vec![format!("trim=end={}", num(round_to(play.reads, 4)))];
+        let file_start = probed.format.start_time.unwrap_or(0.0);
+        let late = lateness(stream, &probed);
+        let (seek, times) = reading_from(play.from, late, file_start);
+        let mut args = strings!["-hide_banner", "-loglevel", "error"];
+        let mut filters = Vec::new();
+        let stored = if stream.rotation.abs() % 180 == 90 { (stream.height, stream.width) } else { (stream.width, stream.height) };
+        if let Some(same_size) = same_size(&Stream { turned: false, width: stored.0, height: stored.1, ..stream.clone() }) {
+            args.extend(strings!["-reinit_filter", "0", "-noautorotate"]);
+            filters.push(same_size);
+            filters.extend(Some(turning(play.file, stream)?).filter(|turn| !turn.is_empty()));
+        }
+        if !times.is_empty() {
+            filters.push(format!("setpts={times}"));
+        }
+        filters.push(format!("trim=end={}", num(round_to(play.reads, 4))));
         let (crop, folder) = play.crop.unzip();
         filters.extend(crop);
         if play.speed != 1.0 {
             filters.push(format!("setpts=PTS/{}", num(play.speed)));
         }
         filters.push(fps_on_screen(ctx.fps));
-        if skip > 0 {
-            // A clip that is over before then still has a last frame to hold.
-            filters.push(format!("tpad=stop=-1:stop_mode=clone,trim=start_frame={skip}"));
-        }
+        let mut shape = Vec::new();
         if folder.is_some() {
             size = (ctx.width, ctx.height);
-            filters.push(format!("scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int", size.0, size.1));
+            shape.push(format!("scale={}:{}:flags=lanczos+accurate_rnd+full_chroma_int", size.0, size.1));
         }
         if format.colour.full && format != Format::RGBA {
-            filters.push("scale=in_range=pc:out_range=pc".into());
+            shape.push("scale=in_range=pc:out_range=pc".into());
         }
-        filters.push(format!("format={}", format.packing.ffmpeg()));
-        let mut args = strings!["-hide_banner", "-loglevel", "error"];
-        // A few threads keep up with any clip; more only hold more frames.
-        args.extend(strings!["-threads", 4, "-noaccurate_seek", "-ss", num(play.from), "-i", play.file]);
-        args.extend(strings!["-map", format!("0:{}", stream.index), "-vf", filters.join(","), "-frames:v", count - skip, "-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
+        shape.push(format!("format={}", format.packing.ffmpeg()));
+        // A picture that starts after the file's sound: black until then.
+        let begins = match late - play.from {
+            wait if wait <= 0.0 => 0,
+            wait if wait >= play.reads => i64::MAX,
+            wait => (wait / play.speed * ctx.fps - 0.01).ceil() as i64,
+        };
         let bytes = format.packing.bytes(size.0, size.1);
+        let stream_start = stream.start_time.unwrap_or(0.0);
+        // How long the file says it goes on after `from`.
+        let stated = stream.duration.map(|long| long + late).or(probed.format.duration).unwrap_or(0.0) - play.from;
         let (frames_in, frames) = mpsc::sync_channel(3);
         let (spare, spare_out) = mpsc::channel();
-        threads.spawn(move || read_source(&args, folder.as_deref(), bytes, count - skip, frames_in, spare_out));
-        Ok(Footage { frames, spare, format, size, contain: play.contain, next: skip, shown: None })
+        let (file, stream, from, reads, speed, fps) = (play.file.to_string(), stream.index.to_string(), play.from, play.reads, play.speed, ctx.fps);
+        threads.spawn(move || {
+            // The scene's last frame before the clip is over: the last picture it has in the seconds it plays begins there or
+            // earlier. (Played faster, that picture can be over before a frame would show it.)
+            let last_frame = || -> Result<i64> {
+                // (ffmpeg takes a picture that starts a little late in some files, MPEG-TS for one, as their start.)
+                let start = (file_start + from).max(if late > from { 0.0 } else { stream_start });
+                let pictures = pictures_in(&file, &stream, Some([round_to(start.max(0.0), 4), round_to(start + reads + 1.0, 4)]))?;
+                let shown = |time: f64| ((time / speed - 0.001) * fps - 0.01).ceil() as i64; // as fps_on_screen counts
+                let last = pictures.iter().filter(|picture| picture.time - start < reads - 0.0005).max_by(|a, b| a.time.total_cmp(&b.time));
+                Ok(last.map_or(0, |last| match last.time - start {
+                    begins if last.long > 0.0 => shown(begins).min(shown(begins + last.long) - 1),
+                    begins => shown(begins),
+                }).max(0))
+            };
+            let read = || -> Result<()> {
+                // A clip that is over before `skip` still has a last frame to hold.
+                let first = if skip > 0 { skip.min(last_frame()?) } else { 0 };
+                if first > 0 {
+                    filters.push(format!("trim=start_frame={first}"));
+                }
+                filters.extend(shape);
+                // A few threads keep up with any clip; more only hold more frames.
+                args.extend(strings!["-threads", 4, "-noaccurate_seek"]);
+                args.extend(seek);
+                args.extend(strings!["-i", file]);
+                args.extend(strings!["-map", format!("0:{stream}"), "-vf", filters.join(","), "-frames:v", count - first, "-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
+                let (came, messages) = read_source(&args, folder.as_deref(), bytes, count - first, &frames_in, &spare_out)?;
+                if came == count - first {
+                    return Ok(());
+                }
+                // Fewer is right when the clip is over (its last frame is held then). It is wrong when the file has more,
+                // and when it is cut off: ffmpeg says so, and the file was meant to be longer.
+                let seconds = |frames: i64| frames as f64 / fps * speed;
+                let (read, mut wanted) = (seconds(first + came), seconds(last_frame()? + 1));
+                if !messages.is_empty() && read + 0.25 < stated.min(reads) {
+                    wanted = wanted.max(stated.min(reads));
+                }
+                if read + 1e-6 < wanted {
+                    bail!("ffmpeg failed: it read {} of {} seconds of the video. If the file is damaged, {CLI} video convert <file> <new.mp4> keeps what can be read. {messages}", num(round(read)), num(round(wanted)));
+                }
+                Ok(())
+            };
+            if let Err(error) = read() {
+                let _ = frames_in.send(Err(anyhow!("Could not read {file}: {error}")));
+            }
+        });
+        Ok(Footage { frames, spare, format, size, contain: play.contain, begins, next: skip, shown: None })
     }
 
     // The picture at the scene's frame n, filling the frame. A clip that is over holds its last frame.
     fn at(&mut self, n: i64, ctx: &Ctx) -> Result<Picture> {
+        if n < self.begins {
+            return Picture::filled(ctx.width, ctx.height, [0.0, 0.0, 0.0, 1.0]);
+        }
         while self.next <= n || self.shown.is_none() {
             let Ok(frame) = self.frames.recv() else { break };
             let frame = frame?;
@@ -2695,17 +2810,15 @@ impl<'a> Stage<'a> {
 
 // ---------- A part of the film ----------
 
-// Compose part n of the film and encode it; answers what its frames showed. writer: ffmpeg's arguments for the encoder.
+// Compose part n of the film and encode it. writer: ffmpeg's arguments for the encoder.
 // ahead: how many frames are on their way back from the graphics chip at once.
-fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, writer: &[String], ahead: usize, ctx: &Ctx) -> Result<Seen> {
+fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, writer: &[String], ahead: usize, ctx: &Ctx) -> Result<()> {
     let frames = plan.part(n);
     let count = frames.end - frames.start;
     let (done, to_encode) = mpsc::sync_channel::<Vec<u8>>(3);
     let (spare_out, spare) = mpsc::channel::<Vec<u8>>();
-    let failed = AtomicBool::new(false);
     std::thread::scope(|threads| {
-        let failed = &failed;
-        let encoder = threads.spawn(move || write_frames(writer, count, to_encode, spare_out, failed, Watcher::new(ctx)));
+        let encoder = threads.spawn(move || write_frames(writer, count, to_encode, spare_out));
         let drawn = (|| -> Result<()> {
             let mut reader = Reader::new(ctx.width, ctx.height, &Format::video(ctx.codec.packing(), Colour::VIDEO), ahead)?;
             let film_length = plan.total as f64 / ctx.fps;
@@ -2776,7 +2889,6 @@ fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, write
             }
             Ok(())
         })();
-        failed.store(drawn.is_err(), Ordering::Relaxed);
         drop(done);
         let written = encoder.join().unwrap_or_else(|_| Err(anyhow!("The encoder thread failed.")));
         drawn.and(written)
@@ -2789,14 +2901,14 @@ fn parts_at_once(cores: usize) -> usize {
 }
 
 // Make every part of the film that is not in the cache yet, a few at the same time. Answers the parts' files in order,
-// how many were there already, and the film's black and still stretches.
-fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &CaptionWords, ctx: &Ctx) -> Result<(Vec<String>, usize, PictureMoments)> {
+// and how many were there already.
+fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &CaptionWords, ctx: &Ctx) -> Result<(Vec<String>, usize)> {
     let files: Vec<Option<String>> = keys.iter().map(|key| key.as_ref().map(|key| ctx.cache_file(&format!("part-{key}.{}", ctx.codec.extension())))).collect();
     let mut cached = 0;
     let mut wanted = Vec::new();
     for (n, file) in files.iter().enumerate() {
         match file {
-            Some(file) if !Path::new(file).exists() || !Path::new(&seen_file(file)).exists() => wanted.push((n, file)),
+            Some(file) if kept(file).is_none() => wanted.push((n, file)),
             Some(file) => {
                 touch(file)?;
                 cached += 1;
@@ -2831,11 +2943,9 @@ fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &Cap
                     let partial = ctx.temp_file(&format!("part-{n}.{}", ctx.codec.extension()));
                     // The last ones have more of the processor to themselves.
                     let share = cores / at_once.min(wanted.len() - turn);
-                    let writer = writer_args(&partial, plan.part(*n).count() as i64, share, ctx);
-                    let made = render_part(movie, *n, plan, words, &writer, ahead, ctx).and_then(|seen| {
-                        write_json_file(seen_file(file), &seen)?;
-                        move_file(&partial, file)
-                    });
+                    let frames = plan.part(*n).count() as i64;
+                    let writer = writer_args(&partial, frames, share, ctx);
+                    let made = render_part(movie, *n, plan, words, &writer, ahead, ctx).and_then(|()| keep(&partial, file, frames, ctx.fps));
                     if let Err(error) = made {
                         // The first scene that failed is the one to tell about.
                         let mut trouble = trouble.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2853,14 +2963,7 @@ fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &Cap
     if let Some((_, error)) = trouble.into_inner().unwrap_or_else(PoisonError::into_inner) {
         return Err(error);
     }
-    let files: Vec<String> = files.into_iter().flatten().collect();
-    let seen = files.iter().map(|file| read_json_as(&seen_file(file))).collect::<Result<Vec<Seen>>>()?;
-    Ok((files, cached, film_moments(&seen, ctx.fps)))
-}
-
-// Where a part's black and still stretches are kept, beside it.
-fn seen_file(part: &str) -> String {
-    path_string(Path::new(part).with_extension("json"))
+    Ok((files.into_iter().flatten().collect(), cached))
 }
 
 // The parts one after another in one file, copied as they are.
@@ -2952,8 +3055,21 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                 let (from, volume) = (scene.from.unwrap_or(0.0), scene.volume.unwrap_or(1.0));
                 let reads = footage_read(scene, *long);
                 recipe.push(json!([file_stamp("", &clip)?, from, reads, speed, volume]));
-                let filters = format!("{}{AUDIO_FORMAT},volume={},apad,{}", tempo_filter(speed), num(volume), trimmed(*long));
-                stretches.push(Stretch { input: strings!["-ss", num(from), "-t", num(round_to(reads, 4)), "-i", clip], filters, cut: *cut, length: *long });
+                let probed = clip_streams(&clip)?;
+                let file_start = probed.format.start_time.unwrap_or(0.0);
+                let late = [probed.video(), probed.audio()].into_iter().flatten().map(|stream| lateness(stream, &probed)).fold(0.0, f64::max);
+                let (mut input, times) = reading_from(from, late, file_start);
+                let reads = num(round_to(reads, 4));
+                let mut filters = if times.is_empty() {
+                    input.extend(strings!["-t", reads]);
+                    String::new()
+                } else {
+                    format!("asetpts={times},atrim=0:{reads},")
+                };
+                input.extend(strings!["-i", clip]);
+                // A sound that starts late is silent until then.
+                filters += &format!("aresample=async=1:first_pts=0,{}{AUDIO_FORMAT},volume={},apad,{}", tempo_filter(speed), num(volume), trimmed(*long));
+                stretches.push(Stretch { input, filters, cut: *cut, length: *long });
                 silent = false;
             }
             _ => {
@@ -3080,7 +3196,7 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
     let stamps = tracks.iter().map(|t| Ok(json!({ "track": t, "file": file_stamp(&ctx.base, &t.file)? }))).collect::<Result<Vec<Value>>>()?;
     let recipe = json!({ "sound": fingerprint(fs::read(scene_sound)?), "tracks": stamps, "length": length, "model": options.model, "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
     let transcript = ctx.cache_file(&format!("words-{}.json", fingerprint(json_text(&recipe))));
-    if !Path::new(&transcript).exists() {
+    if words_of(&transcript).is_err() {
         let speech = ctx.temp_file("speech.wav");
         let mut clips = vec![Clip { file: scene_sound.to_string(), role: Some("voice".into()), ..Clip::default() }];
         clips.extend(tracks.iter().map(|track| track_clip(track, path_from(&ctx.base, &track.file), Some("voice"))));
@@ -3357,15 +3473,16 @@ fn sfx_file(effect: &SfxSpec, ctx: &Ctx) -> Result<String> {
 
 // The film's sound as it goes into the finished file, compressed once: AAC, or what a sound-only .mp3 or .wav asks for.
 // The mix was limited with room for AAC; if the result still peaks above -1.2 dB, it is limited lower and made again. A
-// mix kept as given is left alone. Answers how loud it is and where it is silent, for the check.
-fn finish_sound(mixed: &str, output: &str, length: f64, ctx: &Ctx) -> Result<SoundMoments> {
+// mix kept as given is left alone.
+fn finish_sound(mixed: &str, output: &str, length: f64, ctx: &Ctx) -> Result<()> {
     encode_sound(mixed, output, length, None, ctx)?;
-    let mut level = listen::loudness(output)?;
-    if !ctx.as_given && level.peak > -1.2 {
-        encode_sound(mixed, output, length, Some(-2.0 - (level.peak + 1.5)), ctx)?;
-        level = listen::loudness(output)?;
+    if !ctx.as_given {
+        let peak = listen::loudness(output)?.peak;
+        if peak > -1.2 {
+            encode_sound(mixed, output, length, Some(-2.0 - (peak + 1.5)), ctx)?;
+        }
     }
-    sound_moments(output, level)
+    Ok(())
 }
 
 // ceiling: hold the peaks under this many dB (a limiter at 4x the sample rate, so peaks between samples count too).
@@ -3396,6 +3513,28 @@ fn mux(picture: &str, sound: &str, output: &str, length: f64, ctx: &Ctx) -> Resu
     }
     args.extend(strings!["-t", num(round_to(length, 3)), output]);
     ffmpeg(&args)
+}
+
+// Put picture and sound together, and look at the picture for the check meanwhile. A cached picture is looked at once: what
+// it showed is on its card. That goes for the film as long as its pictures are the same ones, byte for byte.
+fn finish_film(picture: &str, sound: &str, output: &str, count: i64, ctx: &Ctx) -> Result<PictureMoments> {
+    std::thread::scope(|scope| {
+        let looked = scope.spawn(|| -> Result<PictureMoments> {
+            let mut card: Kept = read_json_as(&card_of(picture))?;
+            if card.seen.is_none() {
+                card.seen = Some(picture_moments(picture)?);
+                write_json_file(card_of(picture), &card)?;
+            }
+            Ok(card.seen.unwrap_or_default())
+        });
+        let made = mux(picture, sound, output, count as f64 / ctx.fps, ctx).and_then(|()| made_whole(output, count, ctx.fps));
+        if made.is_err() {
+            let _ = fs::remove_file(output); // half a film is none
+        }
+        let same = made?.iter().map(|one| &one.data).eq(pictures_in(picture, "v:0", None)?.iter().map(|one| &one.data));
+        let seen = looked.join().unwrap_or_else(|_| Err(anyhow!("Looking at the picture failed.")))?;
+        if same { Ok(seen) } else { picture_moments(output) }
+    })
 }
 
 // The movie's music: its file, and the exact beat times of a composed score.
@@ -3443,7 +3582,7 @@ fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
     let key = fingerprint(json_text(&spec.recipe()?));
     let file = ctx.cache_file(&format!("voice-{key}.wav"));
     let words_file = ctx.cache_file(&format!("voice-{key}.json"));
-    if !Path::new(&file).exists() || !Path::new(&words_file).exists() {
+    if !Path::new(&file).exists() || read_json(&words_file).is_err() {
         let made = voice::speak(&file, &spec.text, &voice::SpeakOptions { words: Some(words_file.clone()), ..spec.options() })?;
         // Kept with the words, so a render from the cache says it too.
         if let Some(warnings) = made.get("warnings") {
@@ -3488,7 +3627,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         bail!("--codec prores goes in a .mov file.");
     }
     if options.quality.is_some_and(|q| !(0.0..=51.0).contains(&q)) {
-        bail!("--quality is the encoder's CRF, 0 (lossless) to 51 (lower is sharper; joEdit's default is {H264_CRF} for h264, 22 for hevc).");
+        bail!("--quality is the encoder's CRF, 0 (lossless) to 51 (lower is sharper; joEdit's default is {FINAL_CRF} for h264, 22 for hevc).");
     }
     let most = if has_extension(output, &["mp3"]) { 320.0 } else { 512.0 }; // MP3 goes no higher
     if options.audio_bitrate.is_some_and(|k| !(32.0..=most).contains(&k)) {
@@ -3623,8 +3762,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
             (0..movie.scenes.len()).map(key).collect::<Result<Vec<_>>>()?
         };
         let picture_file = ctx.cache_file(&format!("picture-{}.{}", fingerprint(json_text(&keys)), codec.extension()));
-        let moments_file = path_string(Path::new(&picture_file).with_extension("json"));
-        let picture_cached = !sound_only && Path::new(&picture_file).exists();
+        let picture_cached = !sound_only && kept(&picture_file).is_some();
         if !sound_only && !picture_cached {
             gpu::gpu()?;
         }
@@ -3633,11 +3771,11 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         let mixed = ctx.temp_file("mix-final.wav");
         let finished = ctx.temp_file(&format!("sound.{}", if sound_only { extension(output) } else { "m4a".into() }));
         let mut tracks = movie.audio.clone().unwrap_or_default();
-        let (cached, moments, heard) = std::thread::scope(|scope| -> Result<(usize, Option<PictureMoments>, SoundMoments)> {
+        let cached = std::thread::scope(|scope| -> Result<usize> {
             let helper = std::thread::Builder::new().stack_size(16 << 20);
             let (backing, spoken, tracks) = (&mut backing, &mut spoken, &mut tracks);
             let (movie, ctx, lengths, scene_sound, mixed, finished, speak) = (&movie, &ctx, &lengths, &scene_sound, &mixed, &finished, &speak);
-            let sounds = helper.spawn_scoped(scope, move || -> Result<SoundMoments> {
+            let sounds = helper.spawn_scoped(scope, move || -> Result<()> {
                 if let Some(music) = movie.music.as_ref().filter(|_| !music_first) {
                     *backing = Some(make_music(music, ctx)?);
                 }
@@ -3663,32 +3801,25 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
                 mix_sound(movie, tracks, lengths, scene_sound, length, mixed, ctx)?;
                 finish_sound(mixed, finished, length, ctx)
             })?;
-            let picture = (|| -> Result<(usize, Option<PictureMoments>)> {
+            let picture = (|| -> Result<usize> {
                 if sound_only {
-                    return Ok((0, None));
+                    return Ok(0);
                 }
-                let mut cached = movie.scenes.len();
                 if picture_cached {
                     touch(&picture_file)?;
-                } else {
-                    let (parts, ready, moments) = render_parts(movie, &plan, &keys, &words, ctx)?;
-                    cached = ready;
-                    write_json_file(&moments_file, &moments)?;
-                    job_progress("movie: finishing the picture");
-                    let partial = ctx.temp_file(&format!("picture.{}", codec.extension()));
-                    join_parts(&parts, &partial, ctx)?;
-                    move_file(&partial, &picture_file)?; // only finished pictures go into the cache
+                    return Ok(movie.scenes.len());
                 }
-                // The picture's part of the check is saved with the cached picture (without it, every frame is read again).
-                let moments = read_json_as(&moments_file).or_else(|_| picture_moments(&picture_file))?;
-                Ok((cached, Some(moments)))
+                let (parts, cached) = render_parts(movie, &plan, &keys, &words, ctx)?;
+                job_progress("movie: finishing the picture");
+                let partial = ctx.temp_file(&format!("picture.{}", codec.extension()));
+                join_parts(&parts, &partial, ctx)?;
+                keep(&partial, &picture_file, plan.total, fps)?;
+                Ok(cached)
             })();
             let sounds = sounds.join().unwrap_or_else(|_| Err(anyhow!("Making the sound failed.")));
-            let ((cached, moments), mut heard) = (picture?, sounds?);
-            for issue in &mut heard.level.issues {
-                issue.fix = issue.fix.replace(&json_text(&finished), &json_text(&output)); // measured before it was in the film
-            }
-            Ok((cached, moments, heard))
+            let cached = picture?;
+            sounds?;
+            Ok(cached)
         })?;
         tidy_cache(&ctx.cache, movie.scenes.len())?;
         warnings.extend(spoken.iter().flat_map(|spoken| spoken.warnings.iter().map(|warning| format!("voiceover: {warning}"))));
@@ -3713,16 +3844,16 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
             }
         }
 
-        // 4. Picture and sound together.
-        if sound_only {
+        // 4. Picture and sound together, and the quality check of the finished file.
+        let report = if sound_only {
             move_file(&finished, output)?;
+            check(output, None)?
         } else {
-            mux(&picture_file, &finished, output, length, &ctx)?;
-        }
-
-        // 5. Quality check. A picture that holds still inside a title, canvas, page, color or unmoving picture scene,
-        // or is black inside a color scene, is how it was designed; so is silence where nothing was meant to sound.
-        let report = check(output, moments, Some(heard))?;
+            let seen = finish_film(&picture_file, &finished, output, plan.total, &ctx)?;
+            check(output, Some(seen))?
+        };
+        // A picture that holds still inside a title, canvas, page, color or unmoving picture scene, or is black inside a
+        // color scene, is how it was designed; so is silence where nothing was meant to sound.
         let designed = designed_scenes(&movie, &lengths);
         let quiet = quiet_by_design(&movie, &lengths, &tracks, length, &ctx)?;
         // A film with nothing to hear (no video scenes, audio, sfx, music or voice-over) is silent on purpose.
