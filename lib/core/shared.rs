@@ -1323,7 +1323,9 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     }
     rest.extend(video_encoder(output, options.transparent, options.draft));
     rest.push(output.to_string());
-    args.extend(bt709(&rest));
+    // With the inputs: the sound may come from an HDR video, whose tone-map is not for these frames.
+    args.extend(rest);
+    args = bt709(&args);
     let (messages, stderr) = Messages::new()?;
     let mut command = Process::new(FFMPEG.as_str());
     command.args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(stderr);

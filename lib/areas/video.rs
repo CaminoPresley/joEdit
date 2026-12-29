@@ -12,7 +12,9 @@ use crate::core::shared::*;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::process::{Child, Command as Process, Stdio};
 use std::sync::LazyLock;
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -37,6 +39,8 @@ pub struct VideoInfo {
     pub pix_fmt: String,
     pub audio_codec: String, // e.g. "aac" ("" when there is no sound)
     #[serde(skip)]
+    pub alpha: bool, // see-through
+    #[serde(skip)]
     pub picture_duration: f64, // how long the picture lasts (the sound can be longer); 0 when unknown
 }
 
@@ -52,14 +56,23 @@ fn fraction(text: &str) -> f64 {
     if den != 0.0 && num.is_finite() && num > 0.0 { num / den } else { 0.0 }
 }
 
+// When a file's last picture or sound ends, in seconds.
+fn last_moment(input: &str) -> Result<f64> {
+    let packets = run("ffprobe", &strings!["-v", "error", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", input])?;
+    let ends = packets.lines().map(|line| line.split(',').map(js_number).filter(|n| n.is_finite()).sum::<f64>());
+    Ok(ends.fold(0.0, f64::max))
+}
+
 /// Duration, size, frame rate and whether there is sound (see `VideoInfo`). All from shared's probe.
 pub fn info(input: &str) -> Result<VideoInfo> {
     let data = probe(input)?;
     let video = data.video();
     let rate = video.map(|v| v.r_frame_rate.clone()).filter(|r| fraction(r) > 0.0).unwrap_or_else(|| "0/1".to_string());
     let fps = fraction(&rate);
+    // A live recording or a piped file does not say how long it is: its last packet does.
+    let duration = if data.duration() > 0.0 || has_extension(input, PICTURE_TYPES) { data.duration() } else { last_moment(input)? };
     Ok(VideoInfo {
-        duration: data.duration(),
+        duration,
         width: video.map(|v| v.width).unwrap_or(0),
         height: video.map(|v| v.height).unwrap_or(0),
         fps,
@@ -68,6 +81,7 @@ pub fn info(input: &str) -> Result<VideoInfo> {
         // Phone footage: the average rate is clearly below the stated one.
         vfr: video.is_some_and(Stream::is_vfr),
         hdr: video.is_some_and(Stream::is_hdr),
+        alpha: video.is_some_and(Stream::has_alpha),
         codec: video.map(|v| v.codec_name.clone()).unwrap_or_default(),
         pix_fmt: video.and_then(|v| v.pix_fmt.clone()).unwrap_or_default(),
         audio_codec: data.audio().map(|a| a.codec_name.clone()).unwrap_or_default(),
@@ -85,11 +99,17 @@ pub fn info(input: &str) -> Result<VideoInfo> {
 // The filters at the start of every picture chain: HDR footage (iPhone HLG, PQ) becomes normal BT.709 colours
 // with shared's HDR_TO_SDR (the same tone-map as every other joEdit output), so it is not washed out and grey,
 // and phone footage whose frame rate changes (vfr) gets a steady one (its stated rate), which every editor and
-// player handles. Empty for normal video. Ends with "," when not empty.
+// player handles. A see-through picture is laid over black. Empty for normal video. Ends with "," when not empty.
 fn first_filters(source: &VideoInfo) -> String {
     let hdr = if source.hdr { format!("{HDR_TO_SDR},") } else { String::new() };
     let steady = if source.vfr { format!("fps={},", edit_rate(source)) } else { String::new() };
-    format!("{hdr}{steady}")
+    let flat = if source.alpha { "format=gbrap,premultiply=inplace=1,format=gbrp," } else { "" };
+    format!("{hdr}{steady}{flat}")
+}
+
+// True when an edit keeps a see-through picture see-through: in a .mov (ProRes 4444), a .webm (VP9 with alpha) or a .png.
+fn stays_see_through(source: &VideoInfo, output: &str) -> bool {
+    source.alpha && has_extension(output, &["mov", "webm", "png"])
 }
 
 // The usual frame rates of cameras, phones and screens.
@@ -132,7 +152,21 @@ fn last_filters(output: &str) -> &'static str {
 // A whole -vf chain: HDR conversion, the command's filters (may be empty), then the output's end filters.
 fn picture_chain(source: &VideoInfo, filters: &str, output: &str) -> String {
     let middle = if filters.is_empty() { String::new() } else { format!("{filters},") };
+    if stays_see_through(source, output) {
+        let first = first_filters(&VideoInfo { alpha: false, ..source.clone() });
+        let last = match extension(output).as_str() {
+            "webm" => last_filters(output).replace("yuv420p", "yuva420p"),
+            "mov" => last_filters(output).replace("yuv420p", "yuva444p10le"),
+            _ => "format=rgba".to_string(),
+        };
+        return format!("{first}{middle}{last}");
+    }
     format!("{}{middle}{}", first_filters(source), last_filters(output))
+}
+
+// The encoder that goes with picture_chain.
+fn picture_encoder(source: &VideoInfo, output: &str) -> Vec<String> {
+    if stays_see_through(source, output) && !has_extension(output, PICTURE_TYPES) { video_encoder(output, true, false) } else { encoder_args(output) }
 }
 
 // Encoder settings for a video output: shared's video_encoder (H.264 FINAL_PRESET at FINAL_CRF with yuv420p and
@@ -195,7 +229,7 @@ fn copy_or_encode(source: &VideoInfo, output: &str) -> Vec<String> {
         strings!["-c:v", "copy"]
     } else {
         let mut args = strings!["-vf", picture_chain(source, "", output)];
-        args.extend(encoder_args(output));
+        args.extend(picture_encoder(source, output));
         args
     }
 }
@@ -217,7 +251,7 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
     let length = end.min(source.duration) - start;
     let mut args = strings!["-ss", start, "-i", input, "-t", length, "-map", "0:v:0", "-vf", picture_chain(&source, "", output)];
     args.extend(sound_map(output));
-    args.extend(encoder_args(output));
+    args.extend(picture_encoder(&source, output));
     args.extend(sound_args(&source, output, true)); // encoded: the sound is cut to the sample, like the picture
     args.push(output.to_string());
     ffmpeg(&args)
@@ -228,7 +262,7 @@ fn edit_picture(input: &str, output: &str, filters: &str) -> Result<()> {
     let source = require_picture(input)?;
     let mut args = strings!["-i", input, "-map", "0:v:0", "-vf", picture_chain(&source, filters, output)];
     args.extend(sound_map(output));
-    args.extend(encoder_args(output));
+    args.extend(picture_encoder(&source, output));
     args.extend(sound_args(&source, output, false));
     args.push(output.to_string());
     ffmpeg(&args)
@@ -295,7 +329,7 @@ pub fn speed(input: &str, output: &str, factor: f64) -> Result<()> {
     if source.has_audio && takes_audio(output) {
         args.extend(strings!["-filter:a", format!("{},atrim=end={}", tempo_filter(factor), round_to(source.duration / factor, 4))]);
     }
-    args.extend(encoder_args(output));
+    args.extend(picture_encoder(&source, output));
     args.extend(sound_args(&source, output, true));
     args.push(output.to_string());
     ffmpeg(&args)
@@ -471,55 +505,117 @@ pub fn fade(input: &str, output: &str, fade_in: f64, fade_out: f64, color: &str)
     if source.has_audio && takes_audio(output) {
         args.extend(strings!["-af", sound.join(",")]);
     }
-    args.extend(encoder_args(output));
+    args.extend(picture_encoder(&source, output));
     args.extend(sound_args(&source, output, true));
     args.push(output.to_string());
     ffmpeg(&args)
 }
 
-/// Play backwards, picture and sound. Long videos are reversed 5 seconds at a time, so memory stays small.
+// How many bytes of decoded picture `reverse` holds at once.
+const REVERSE_BYTES: u64 = 400_000_000;
+
+/// Play backwards, picture and sound. The picture is decoded a few frames at a time, from the end, straight into the
+/// encoder: memory stays small however long the video is, and nothing is encoded twice.
 pub fn reverse(input: &str, output: &str) -> Result<()> {
     let source = require_picture(input)?;
-    let VideoInfo { duration, has_audio, .. } = source;
-    let sound = if has_audio { strings!["-af", "areverse"] } else { vec![] };
-    if duration <= 10.0 {
-        let mut args = strings!["-i", input, "-map", "0:v:0", "-vf", picture_chain(&source, "reverse", output)];
-        args.extend(sound_map(output));
-        if takes_audio(output) {
-            args.extend(sound);
-        }
-        args.extend(encoder_args(output));
-        args.extend(sound_args(&source, output, true));
-        args.push(output.to_string());
-        return ffmpeg(&args);
-    }
+    let fps = edit_fps(&source);
+    let (width, height) = ((source.width & !1).max(2), (source.height & !1).max(2));
+    let frames = ((source.duration.max(source.picture_duration) * fps - 0.05).ceil() as u64).max(1);
+    let see_through = stays_see_through(&source, output);
+    let (raw, bits) = if see_through { ("yuva444p10le", 64) } else { ("yuv420p", 12) };
+    let together = (REVERSE_BYTES * 8 / (u64::from(width) * u64::from(height) * bits)).clamp(8, 1000);
+    let first_filters = first_filters(&VideoInfo { vfr: false, alpha: source.alpha && !see_through, ..source.clone() });
+    let decode = |piece: u64| -> Result<(Child, Messages)> {
+        let first = piece * together;
+        let count = together.min(frames - first);
+        // Where the sound is longer than the picture, the last frame stays.
+        let filters = format!(
+            "{},{first_filters}crop={width}:{height}:0:0,scale=out_color_matrix=bt709:out_range=tv,format={raw},tpad=stop_mode=clone:stop=-1,trim=end_frame={count},reverse",
+            fps_on_screen(fps)
+        );
+        let mut args = strings!["-hide_banner", "-loglevel", "error", "-noaccurate_seek", "-ss", first as f64 / fps, "-i", input];
+        args.extend(strings!["-map", "0:v:0", "-vf", filters, "-f", "rawvideo", "-"]);
+        let (messages, stderr) = Messages::new()?;
+        let child = spawn_safely(Process::new(FFMPEG.as_str()).args(reading_alpha(&args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr))?;
+        Ok((child, messages))
+    };
     with_temp_dir(|folder| {
-        // Each piece reversed (near-lossless, so the final encode is the only real one), then joined last piece first.
-        let mut pieces = Vec::new();
-        let mut start = 0.0;
-        while start < duration {
-            let piece = file_in(folder, &format!("piece-{}.mkv", pieces.len()));
-            let mut args = strings!["-ss", start, "-t", "5", "-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-vf", format!("{}reverse", first_filters(&source))];
-            args.extend(sound.clone());
-            args.extend(strings!["-c:v", "libx264", "-crf", "10", "-preset", "veryfast", "-pix_fmt", "yuv420p"]);
-            if has_audio {
-                args.extend(strings!["-c:a", "pcm_s16le"]);
-            }
-            args.push(piece.clone());
-            ffmpeg(&args)?;
-            pieces.push(piece);
-            start += 5.0;
+        let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", raw];
+        args.extend(strings!["-colorspace", "bt709", "-color_range", "tv", "-s", format!("{width}x{height}"), "-r", fps, "-i", "-"]);
+        if source.has_audio && takes_audio(output) {
+            args.extend(reversed_sound(input, &file_in(folder, "sound.raw"), frames as f64 / fps)?);
+            args.extend(strings!["-map", "0:v", "-map", "1:a"]);
+            args.extend(sound_args(&source, output, true));
         }
-        let list = file_in(folder, "list.txt");
-        let lines: Vec<String> = pieces.iter().rev().map(|piece| concat_line(piece)).collect();
-        fs::write(&list, lines.join("\n"))?;
-        let rate = if source.fps > 0.0 { source.rate.clone() } else { "30".to_string() };
-        let mut args = strings!["-f", "concat", "-safe", "0", "-i", list, "-vf", format!("fps={rate},{}", last_filters(output))];
-        args.extend(encoder_args(output));
-        args.extend(sound_args(&VideoInfo { audio_codec: "pcm_s16le".into(), ..source.clone() }, output, true));
+        let ready_made = VideoInfo { vfr: false, hdr: false, alpha: see_through, ..source.clone() };
+        args.extend(strings!["-vf", picture_chain(&ready_made, "", output)]);
+        args.extend(picture_encoder(&ready_made, output));
         args.push(output.to_string());
-        ffmpeg(&args)
+        let (messages, stderr) = Messages::new()?;
+        let mut encoder = spawn_safely(Process::new(FFMPEG.as_str()).args(bt709(&args)).stdin(Stdio::piped()).stderr(stderr))?;
+        let mut into = encoder.stdin.take().context("ffmpeg takes no input")?;
+        // While a piece is encoded, the one before it is decoded.
+        let last = (frames - 1) / together;
+        let mut ready = Some(decode(last)?);
+        for piece in (0..=last).rev() {
+            let Some((mut decoder, problems)) = ready.take() else { break };
+            if piece > 0 {
+                ready = Some(decode(piece - 1)?);
+            }
+            let mut from = BufReader::with_capacity(1 << 20, decoder.stdout.take().context("ffmpeg gave no output")?);
+            let sent = std::io::copy(&mut from, &mut into);
+            drop(from);
+            let decoded = decoder.wait()?.success();
+            if sent.is_err() || !decoded {
+                if let Some((mut other, _)) = ready {
+                    let _ = other.kill();
+                    let _ = other.wait();
+                }
+                if sent.is_err() {
+                    break; // the encoder stopped, and says why below
+                }
+                bail!("ffmpeg failed: {}", problems.read().trim());
+            }
+        }
+        drop(into);
+        if !encoder.wait()?.success() {
+            bail!("ffmpeg failed: {}", messages.read().trim());
+        }
+        Ok(())
     })
+}
+
+// Writes the sound of a video backwards, exactly `length` seconds of it, as bare samples; returns the ffmpeg input
+// that reads them. They change places in the file, a block from each end at a time, so an hour needs no memory.
+fn reversed_sound(input: &str, file: &str, length: f64) -> Result<Vec<String>> {
+    let probed = probe(input)?;
+    let audio = probed.audio().context("no sound")?;
+    let (channels, rate) = (audio.channels.unwrap_or(2).max(1), audio.sample_rate.clone().unwrap_or_else(|| "48000".to_string()));
+    // From the start of the video, also when the sound begins later.
+    let filters = format!("aresample={rate}:async=1:first_pts=0,apad=whole_dur={length},atrim=end={length}");
+    ffmpeg(&strings!["-i", input, "-map", "0:a:0", "-af", filters, "-ac", channels, "-c:a", "pcm_f32le", "-f", "f32le", file])?;
+    let moment = channels as usize * 4; // bytes: one sample of every channel
+    let block = moment * 65_536;
+    let mut samples = fs::File::options().read(true).write(true).open(file)?;
+    let (mut left, mut right) = (0, samples.metadata()?.len() as usize / moment * moment);
+    let turned = |bytes: Vec<u8>| -> Vec<u8> { bytes.chunks_exact(moment).rev().flatten().copied().collect() };
+    while left < right {
+        // The middle is one block turned around; before it, two blocks change places.
+        let size = if right - left <= 2 * block { right - left } else { block };
+        let mut read = |at: usize| -> Result<Vec<u8>> {
+            let mut bytes = vec![0; size];
+            samples.seek(SeekFrom::Start(at as u64))?;
+            samples.read_exact(&mut bytes)?;
+            Ok(turned(bytes))
+        };
+        let (first, last) = (read(left)?, read(right - size)?);
+        samples.seek(SeekFrom::Start(left as u64))?;
+        samples.write_all(&last)?;
+        samples.seek(SeekFrom::Start((right - size) as u64))?;
+        samples.write_all(&first)?;
+        (left, right) = (left + size, right - size);
+    }
+    Ok(strings!["-f", "f32le", "-ar", rate, "-ac", channels, "-i", file])
 }
 
 /// What `stabilize` did: how far the shake moved the picture (pixels, at its worst), how much each shot was enlarged
@@ -547,11 +643,17 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
     if zoom.is_some_and(|zoom| !(0.0..=0.5).contains(&zoom)) {
         bail!("--zoom is 0..0.5 (0.05 = 5% bigger).");
     }
+    // Without a graphics chip: ffmpeg's deshake, which looks for shifts only (16, 32 or 48 pixels) and calms them less.
+    if gpu::gpu().is_err() {
+        let (search, zoom) = (16.0 * js_round(1.0 + strength * 2.0), zoom.unwrap_or(0.05));
+        let crop = if zoom > 0.0 { format!(",crop=iw/{0}:ih/{0},scale={1}:{2}", 1.0 + zoom, even(f64::from(source.width)), even(f64::from(source.height))) } else { String::new() };
+        edit_picture(input, output, &format!("deshake=rx={search}:ry={search}:edge=mirror{crop},setsar=1"))?;
+        return Ok(Stabilized { shake: search, zoom, shots: 1 });
+    }
     let fps = edit_fps(&source);
     let (width, height) = (f64::from(source.width & !1), f64::from(source.height & !1));
     let calm = 0.8 * 14f64.powf(strength); // seconds: movement quicker than this is shake
     let moves = camera_moves(input, &source, fps)?;
-    if std::env::var_os("DEBUG_MOVES").is_some() { for m in &moves { println!("{m:?}"); } }
     let mut answer = Stabilized { shake: 0.0, zoom: 0.0, shots: 0 };
     let mut frames: Vec<Steadied> = Vec::with_capacity(moves.len());
     for shot in moves.chunk_by(|_, next| next.is_some()) {
@@ -560,6 +662,11 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
         answer.zoom = steadied.iter().map(|s| round_to(s.zoom, 3)).fold(answer.zoom, f64::max);
         answer.shots += 1;
         frames.extend(steadied);
+    }
+    // Nothing shakes: the picture as it is.
+    if frames.iter().all(|frame| *frame == Steadied::default()) {
+        edit_picture(input, output, "")?;
+        return Ok(answer);
     }
     let shader = Shader::wgsl("steady", STEADY_SHADER, &["source"], &[("shift", "vec2"), ("turn", "vec2"), ("size", "float")])?;
     fx::on_every_frame(input, output, None, |picture, number, _| {
@@ -575,10 +682,11 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
 // A frame moved by `shift` (pixels) and `turn` around its middle, `size` times bigger; mirrored past its edges.
 // Catmull-Rom on display values: as sharp as it was, without dark lines along bright edges.
 const STEADY_SHADER: &str = "
-fn pixel(at: vec2i) -> vec3f {
+fn pixel(at: vec2i) -> vec4f {
   let size = vec2i(textureDimensions(source));
   let turned = ((at % (2 * size)) + 2 * size) % (2 * size);
-  return toDisplay(max(textureLoad(source, min(turned, 2 * size - 1 - turned), 0).rgb, vec3f(0.0)));
+  let light = textureLoad(source, min(turned, 2 * size - 1 - turned), 0);
+  return vec4f(toDisplay(max(light.rgb, vec3f(0.0)) / max(light.a, 0.0001)) * light.a, light.a);
 }
 fn weights(t: f32) -> vec4f {
   return vec4f(((-0.5 * t + 1.0) * t - 0.5) * t, (1.5 * t - 2.5) * t * t + 1.0, ((-1.5 * t + 2.0) * t + 0.5) * t, (0.5 * t - 0.5) * t * t);
@@ -590,11 +698,12 @@ fn shade(uv: vec2f) -> vec4f {
   let first = vec2i(floor(p));
   let across = weights(fract(p.x));
   let down = weights(fract(p.y));
-  var sum = vec3f(0.0);
+  var sum = vec4f(0.0);
   for (var y = 0; y < 4; y++) {
     for (var x = 0; x < 4; x++) { sum += pixel(first + vec2i(x - 1, y - 1)) * across[x] * down[y]; }
   }
-  return vec4f(toLight(max(sum, vec3f(0.0))), 1.0);
+  let alpha = clamp(sum.a, 0.0, 1.0);
+  return vec4f(toLight(max(sum.rgb, vec3f(0.0)) / max(alpha, 0.0001)) * alpha, alpha);
 }";
 
 // Where a steadied frame goes: moved by `shift` (pixels), turned (radians) and grown (a part), then the shot's zoom.
@@ -637,7 +746,7 @@ fn steady_shot(moves: &[Option<[f64; 4]>], width: f64, height: f64, stiff: f64, 
         }
     };
     // A shot that was still already stays as it is, to the pixel.
-    if lost * width.max(height) < 1.0 {
+    if lost * width.max(height) < 2.0 {
         return vec![Steadied::default(); moves.len()];
     }
     let turn = corrections(turn, &vec![0.4 * lost * (height / width).min(width / height); moves.len()], stiff);
@@ -1831,7 +1940,8 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
             // The sound as raw numbers, cut in Rust (reading and writing a little at a time, so memory stays small).
             let channels = probe(input)?.audio().and_then(|a| a.channels).unwrap_or(2).clamp(1, 8);
             let (raw, cut) = (file_in(folder, "sound.f32"), file_in(folder, "cut.f32"));
-            ffmpeg(&strings!["-i", input, "-map", "0:a:0", "-vn", "-ac", channels, "-ar", sound::RATE, "-f", "f32le", raw])?;
+            // From the start of the video, also when the sound begins later.
+            ffmpeg(&strings!["-i", input, "-map", "0:a:0", "-vn", "-af", format!("aresample={}:async=1:first_pts=0", sound::RATE), "-ac", channels, "-f", "f32le", raw])?;
             cut_sound(&raw, &cut, channels as usize, &ranges, source.duration)?;
             args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", channels, "-i", cut]);
         }
@@ -1839,9 +1949,9 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
             // A steady frame rate first (phone footage changes it), then every frame whose time is inside a range.
             let half = step / 2.0;
             let select: Vec<String> = ranges.iter().map(|[a, b]| format!("between(t,{},{})", to_fixed(a - half, 6), to_fixed(b - half, 6))).collect();
-            let filters = format!("fps={rate},select='{}',setpts=N/FRAME_RATE/TB", select.join("+"));
+            let filters = format!("{},select='{}',setpts=N/FRAME_RATE/TB", fps_on_screen(fraction(&rate)), select.join("+"));
             args.extend(strings!["-map", "0:v:0", "-vf", picture_chain(&source, &filters, output)]);
-            args.extend(encoder_args(output));
+            args.extend(picture_encoder(&source, output));
         }
         if source.has_audio {
             args.extend(strings!["-map", "1:a:0"]);
@@ -2304,7 +2414,7 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
         let chain = picture_chain(&source, &format!("{}{scale},setsar=1", follow.filter), &output);
         let mut args = strings!["-i", input, "-vf", chain, "-map", "0:v:0"];
         args.extend(sound_map(&output));
-        args.extend(encoder_args(&output));
+        args.extend(picture_encoder(&source, &output));
         args.extend(sound_args(&source, &output, false));
         args.push(output.clone());
         ffmpeg_in(&args, Some(&folder))?;
