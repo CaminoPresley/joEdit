@@ -51,7 +51,8 @@ fn start() -> Result<Gpu> {
     // WGPU_BACKEND=vulkan|metal|dx12 chooses one by hand.
     let find = |backends: wgpu::Backends| {
         let mut options = wgpu::InstanceDescriptor::new_without_display_handle();
-        options.flags = wgpu::InstanceFlags::empty();
+        // DirectX's own compiler takes over a minute to polish a long shader. With this flag it leaves that to the driver.
+        options.flags = if backends.contains(wgpu::Backends::DX12) && cfg!(windows) { wgpu::InstanceFlags::DEBUG } else { wgpu::InstanceFlags::empty() };
         options = options.with_env();
         options.backends &= backends;
         pollster::block_on(wgpu::Instance::new(options).enumerate_adapters(wgpu::Backends::all()))
@@ -229,7 +230,7 @@ impl Picture {
         let picture = Picture::blank(width, height, 1)?;
         let upload = Upload::with(gpu, bytes)?;
         let numbers = number_buffer(gpu, &format.numbers(width, height, false));
-        let pipeline = &frame_pipelines(gpu).unpack;
+        let pipeline = unpack_pipeline(gpu);
         let inputs = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
@@ -691,7 +692,7 @@ impl Reader {
         }
         let done = if self.coming.len() >= self.ahead { self.last()? } else { None };
         let blocks = self.blocks();
-        let pipeline = if blocks.is_some() { &frame_pipelines(gpu).blocks } else { &frame_pipelines(gpu).pack };
+        let pipeline = pack_pipeline(gpu, blocks.is_some());
         let inputs = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
@@ -763,33 +764,34 @@ impl Reader {
     }
 }
 
-struct FramePipelines {
-    unpack: wgpu::RenderPipeline,
-    pack: wgpu::ComputePipeline,
-    blocks: wgpu::ComputePipeline,
+// The programs that unpack and pack frames. Each is made when it is first needed: DirectX takes seconds for one.
+fn frame_program(gpu: &Gpu, label: &str, code: &str) -> wgpu::ShaderModule {
+    gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(format!("{CURVES}{FRAME}{code}").into()) })
 }
 
-fn frame_pipelines(gpu: &'static Gpu) -> &'static FramePipelines {
-    static MADE: OnceLock<FramePipelines> = OnceLock::new();
+fn unpack_pipeline(gpu: &'static Gpu) -> &'static wgpu::RenderPipeline {
+    static MADE: OnceLock<wgpu::RenderPipeline> = OnceLock::new();
     MADE.get_or_init(|| {
-        let module = |label, code: &str| gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(format!("{CURVES}{FRAME}{code}").into()) });
-        let (unpack, pack) = (module("unpack", UNPACK), module("pack", PACK));
-        let packer = |entry: &str| gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: None, module: &pack, entry_point: Some(entry), compilation_options: Default::default(), cache: None });
-        FramePipelines {
-            unpack: gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("unpack"),
-                layout: None,
-                vertex: wgpu::VertexState { module: &gpu.cover, entry_point: None, compilation_options: Default::default(), buffers: &[] },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState { module: &unpack, entry_point: None, compilation_options: Default::default(), targets: &[Some(LIGHT.into())] }),
-                multiview_mask: None,
-                cache: None,
-            }),
-            pack: packer("pack"),
-            blocks: packer("blocks"),
-        }
+        gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("unpack"),
+            layout: None,
+            vertex: wgpu::VertexState { module: &gpu.cover, entry_point: None, compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState { module: &frame_program(gpu, "unpack", UNPACK), entry_point: None, compilation_options: Default::default(), targets: &[Some(LIGHT.into())] }),
+            multiview_mask: None,
+            cache: None,
+        })
+    })
+}
+
+// blocks: the one that packs in blocks (see PACK).
+fn pack_pipeline(gpu: &'static Gpu, blocks: bool) -> &'static wgpu::ComputePipeline {
+    static MADE: [OnceLock<wgpu::ComputePipeline>; 2] = [OnceLock::new(), OnceLock::new()];
+    MADE[usize::from(blocks)].get_or_init(|| {
+        let entry = if blocks { "blocks" } else { "pack" };
+        gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: None, module: &frame_program(gpu, "pack", PACK), entry_point: Some(entry), compilation_options: Default::default(), cache: None })
     })
 }
 

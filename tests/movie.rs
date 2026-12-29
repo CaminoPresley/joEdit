@@ -1543,7 +1543,7 @@ fn a_part_is_made_again_when_its_captions_move_or_change_color() {
     let (top, bottom) = render(json!([{ "text": "Name", "duration": 1 }]));
     assert!(top > 0.005 && bottom < 0.002, "the caption did not move: top {top}, bottom {bottom}");
     // Another speaker before Sam gives Sam the second color, in the other parts too.
-    let colored = || rgba(&still, None).chunks(4).filter(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 90).count();
+    let colored = || rgba(&still, None).chunks(4).filter(|p| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 60).count();
     let one_speaker = colored();
     fs::remove_dir_all(at(&dir, ".joedit-cache")).unwrap();
     let words_at = |first: &str| json!({ "words": [{ "word": "Hi.", "start": 0.3, "end": 0.7, "speaker": first }, { "word": "HELLO", "start": 2.2, "end": 2.8, "speaker": "Sam" }] });

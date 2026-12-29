@@ -2411,7 +2411,7 @@ pub fn reading_left_out() -> Option<String> {
         return None;
     }
     let old = MODELS.join("onnx-community").join("Florence-2-base-ft");
-    let old = if old.exists() { format!(" The old reading model is not used any more: you can delete {}", path_string(&old)) } else { String::new() };
+    let old = if old.exists() { format!(". The old reading model is not used any more: you can delete {}", path_string(&old)) } else { String::new() };
     Some(format!("The words in the picture were not read. To read them: {CLI} install read{old}"))
 }
 
