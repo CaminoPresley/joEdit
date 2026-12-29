@@ -509,15 +509,14 @@ camera((0, -0.01, 50), (0, 0, 0), lens=500)
 }
 
 #[test]
-fn brushed_and_woven_round_things_have_no_seams() {
+fn brushed_round_things_have_no_seams() {
     if !has_blender() {
         return skip("Blender not found");
     }
-    // The patterns themselves, drawn as light and so large that they are smooth: a sudden step can only be a seam.
-    for (name, pattern) in [("brushed_steel", "shader.inputs['Roughness']"), ("fabric", "shader.inputs['Normal'].links[0].from_node.inputs['Height']")] {
-        let script = format!(
-            r##"
-mat = surface("{name}")
+    // The pattern itself, drawn as light and so large that it is smooth: a sudden step can only be a seam.
+    // (Woven things have a line where two sides meet, along the edges of their stitches: see the next test.)
+    let script = r##"
+mat = surface("brushed_steel")
 nodes, links = mat.node_tree.nodes, mat.node_tree.links
 shader = nodes["Principled BSDF"]
 for node in nodes:
@@ -528,25 +527,55 @@ for node in nodes:
         for element, light in zip(node.color_ramp.elements, (0, 1)):
             element.position, element.color = 0.2 + 0.6 * light, (light, light, light, 1)
 glow = nodes.new("ShaderNodeEmission")
-links.new({pattern}.links[0].from_socket, glow.inputs["Color"])
+links.new(shader.inputs['Roughness'].links[0].from_socket, glow.inputs["Color"])
 links.new(glow.outputs[0], nodes["Material Output"].inputs["Surface"])
 shape("sphere", size=1, material=mat)
 camera((2, -4, 4), (0, 0, 0), lens=180)
-"##
-        );
-        fs::write(file("round.py"), script).unwrap();
-        ok(&["3d", "render", &file("round.py"), &file("round.png"), "--width", "400", "--height", "400", "--samples", "64"]);
-        let ball = image::open(file("round.png")).unwrap().to_luma8();
-        let inside = |x: u32, y: u32| (f64::from(x) - 200.0).hypot(f64::from(y) - 200.0) < 125.0;
-        // How much more the light changes over a pixel than right before and right after it, across and down.
-        let step = |x: u32, y: u32, (right, down): (u32, u32)| {
-            let light = |i: u32| i32::from(ball.get_pixel(x + right * i - right * 3, y + down * i - down * 3).0[0]);
-            (light(4) - light(2)).abs() - (light(2) - light(0)).abs() - (light(6) - light(4)).abs()
-        };
-        let places = (70..330).flat_map(|y| (70..330).map(move |x| (x, y))).filter(|&(x, y)| inside(x, y));
-        let seam = places.map(|(x, y)| step(x, y, (1, 0)).max(step(x, y, (0, 1)))).max().unwrap();
-        assert!(seam <= 6, "{name}: a sudden step of {seam}");
+"##;
+    fs::write(file("round.py"), script).unwrap();
+    ok(&["3d", "render", &file("round.py"), &file("round.png"), "--width", "400", "--height", "400", "--samples", "64"]);
+    let ball = image::open(file("round.png")).unwrap().to_luma8();
+    let inside = |x: u32, y: u32| (f64::from(x) - 200.0).hypot(f64::from(y) - 200.0) < 125.0;
+    // How much more the light changes over a pixel than right before and right after it, across and down.
+    let step = |x: u32, y: u32, (right, down): (u32, u32)| {
+        let light = |i: u32| i32::from(ball.get_pixel(x + right * i - right * 3, y + down * i - down * 3).0[0]);
+        (light(4) - light(2)).abs() - (light(2) - light(0)).abs() - (light(6) - light(4)).abs()
+    };
+    let places = (70..330).flat_map(|y| (70..330).map(move |x| (x, y))).filter(|&(x, y)| inside(x, y));
+    let seam = places.map(|(x, y)| step(x, y, (1, 0)).max(step(x, y, (0, 1)))).max().unwrap();
+    assert!(seam <= 6, "a sudden step of {seam}");
+}
+
+#[test]
+fn woven_round_things_keep_their_stitches_where_two_sides_meet() {
+    if !has_blender() {
+        return skip("Blender not found");
     }
+    // The height of the weave, drawn as light. The camera looks at the line where the side along x meets the one along y.
+    let script = r##"
+mat = surface("fabric")
+nodes, links = mat.node_tree.nodes, mat.node_tree.links
+shader = nodes["Principled BSDF"]
+for node in nodes:
+    if node.type == "TEX_WAVE":
+        node.inputs["Scale"].default_value = 6
+glow = nodes.new("ShaderNodeEmission")
+links.new(shader.inputs["Normal"].links[0].from_node.inputs["Height"].links[0].from_socket, glow.inputs["Color"])
+links.new(glow.outputs[0], nodes["Material Output"].inputs["Surface"])
+shape("sphere", size=1, material=mat)
+camera((4, -4, 0), (0, 0, 0), lens=180)
+"##;
+    fs::write(file("woven.py"), script).unwrap();
+    ok(&["3d", "render", &file("woven.py"), &file("woven.png"), "--width", "400", "--height", "400", "--samples", "32"]);
+    let ball = image::open(file("woven.png")).unwrap().to_luma8();
+    // How much the light changes from one pixel to the next across a strip 40 pixels wide.
+    let stitches = |left: u32| {
+        let light = |x: u32, y: u32| f64::from(ball.get_pixel(x, y).0[0]);
+        let places = (130..270).flat_map(|y| (left..left + 40).map(move |x| (x, y)));
+        places.map(|(x, y)| (light(x + 1, y) - light(x, y)).abs()).sum::<f64>() / (140.0 * 40.0)
+    };
+    let (middle, sides) = (stitches(180), (stitches(110) + stitches(250)) / 2.0);
+    assert!(middle > 0.6 * sides, "the stitches run together in the middle: {middle:.2} there, {sides:.2} beside it");
 }
 
 #[test]

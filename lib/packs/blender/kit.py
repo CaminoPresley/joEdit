@@ -1047,8 +1047,8 @@ def _moved(nodes, links, where, amount):
     return far.outputs[0]
 
 
-def _by_face(nodes, links, along_x, along_y, along_z):
-    """Three patterns, each for the faces that look along one axis. In between they blend, so a round thing has no seams."""
+def _facing(nodes, links):
+    """How much a place faces along x, y and z: three shares, together 1."""
     size = nodes.new("ShaderNodeTexCoord").outputs["Normal"]
     for _ in range(2):  # to the fourth power: a face shows its own pattern alone until it is well turned away
         size = _shaded(nodes, links, size, size)
@@ -1059,8 +1059,19 @@ def _by_face(nodes, links, along_x, along_y, along_z):
     links.new(size, share.inputs[0])
     links.new(total.outputs["Value"], share.inputs[1])
     links.new(share.outputs[0], parts_.inputs[0])
-    x, y, z = (_math(nodes, links, "MULTIPLY", pattern, part) for pattern, part in zip((along_x, along_y, along_z), parts_.outputs))
-    return _math(nodes, links, "ADD", _math(nodes, links, "ADD", x, y), z)
+    return list(parts_.outputs)
+
+
+def _all(nodes, links, how, values):
+    """Three values put together like _math does with two."""
+    a, b, c = values
+    return _math(nodes, links, how, _math(nodes, links, how, a, b), c)
+
+
+def _by_face(nodes, links, along_x, along_y, along_z):
+    """Three patterns, each for the faces that look along one axis. In between they blend, so a round thing has no seams."""
+    shares = zip((along_x, along_y, along_z), _facing(nodes, links))
+    return _all(nodes, links, "ADD", [_math(nodes, links, "MULTIPLY", pattern, share) for pattern, share in shares])
 
 
 def _planks(nodes, links, where, scale):
@@ -1112,7 +1123,11 @@ def _weave(nodes, links, where, scale):
         links.new(where, wave.inputs["Vector"])
         waves.append(wave.outputs[1])
     x, y, z = waves
-    return _by_face(nodes, links, *(_math(nodes, links, "MULTIPLY", a, b) for a, b in ((y, z), (x, z), (x, y))))
+    # Where two faces meet, the higher stitch lies on top. (Mixed, their stitches would run together into stripes.)
+    shares = [_math(nodes, links, "MULTIPLY", share, 4) for share in _facing(nodes, links)]
+    stitches = [_math(nodes, links, "MULTIPLY", a, b) for a, b in ((y, z), (x, z), (x, y))]
+    highest = _all(nodes, links, "MAXIMUM", [_math(nodes, links, "ADD", stitch, share) for stitch, share in zip(stitches, shares)])
+    return _math(nodes, links, "SUBTRACT", highest, _all(nodes, links, "MAXIMUM", shares))
 
 
 def _ramp(nodes, links, value, stops):
