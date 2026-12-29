@@ -4290,21 +4290,36 @@ pub fn repeat(input: &str, output: &str, times: f64) -> Result<()> {
 
 /// Make a steady sound (waves, wind, a room) last `seconds` by repeating it. Each repeat melts into the next, so no seam is heard.
 pub fn lengthen(input: &str, output: &str, seconds: f64) -> Result<()> {
-    let length = info(input)?.duration;
-    let melt = (length / 4.0).min(2.0);
-    let copies = ((seconds - melt) / (length - melt)).ceil().max(1.0) as usize;
-    let labels: String = (0..copies).map(|n| format!("[copy{n}]")).collect();
-    let mut graph = format!("[0:a]asplit={copies}{labels}");
-    let mut last = "copy0".to_string();
-    for n in 1..copies {
-        graph += &format!(";[{last}][copy{n}]acrossfade=d={melt}:c1=qsin:c2=qsin[joined{n}]");
-        last = format!("joined{n}");
-    }
-    graph += &format!(";[{last}]atrim=0:{seconds},afade=t=out:st={}:d=0.05[out]", (seconds - 0.05).max(0.0)); // (a cut would click)
-    let mut args = strings!["-i", input, "-filter_complex", graph, "-map", "[out]", "-ar", RATE];
-    args.extend(sound_codec(output, &Shape::stereo(), false));
-    args.push(output.to_string());
-    encode_sound(&args, &[input], false, &|lengths| (copies as f64 * (lengths[0] - melt) + melt).min(seconds))
+    let sound = decode(input, 0.0, None)?;
+    let length = sound[0].len();
+    let melt = (length / 4).min(2 * RATE as usize);
+    let tail = length - melt;
+    // Where in its first 20 ms the sound goes on most like its end: the two never cancel each other, as a hum would.
+    let product = |a: usize, b: usize, step: usize| -> f32 { sound.iter().map(|one| (0..melt).step_by(step).map(|n| one[a + n] * one[b + n]).sum::<f32>()).sum() };
+    let alike = |start: usize, step: usize| product(tail, start, step) / (product(tail, tail, step) * product(start, start, step)).sqrt().max(1e-9);
+    let start = (0..=(RATE as usize / 50).min(melt)).max_by(|a, b| alike(*a, 7).total_cmp(&alike(*b, 7))).unwrap_or(0);
+    // From one to the other, as loud as before however alike they are.
+    let same = alike(start, 1).max(0.0);
+    let again: Channels = sound.iter().map(|one| {
+        let blend = (0..melt).map(|n| {
+            let new = 0.5 - 0.5 * ((n as f32 + 0.5) / melt as f32 * std::f32::consts::PI).cos();
+            let old = 1.0 - new;
+            (one[tail + n] * old + one[start + n] * new) / (old * old + new * new + 2.0 * old * new * same).sqrt()
+        });
+        blend.chain(one[start + melt..tail].iter().copied()).collect()
+    }).collect();
+    let first: Vec<&[f32]> = sound.iter().map(|one| &one[..tail]).collect();
+    let repeats = (seconds * f64::from(RATE) / again[0].len().max(1) as f64).ceil();
+    with_temp_dir(|folder| {
+        let (once, repeat) = (file_in(folder, "first.wav"), file_in(folder, "again.wav"));
+        write_wav_slices(&once, &first, RATE, false)?;
+        write_wav(&repeat, &again, RATE)?;
+        let graph = format!("[0:a][1:a]concat=n=2:v=0:a=1,atrim=0:{seconds},afade=t=out:st={}:d=0.05[out]", (seconds - 0.05).max(0.0)); // (a cut would click)
+        let mut args = strings!["-i", once, "-stream_loop", repeats, "-i", repeat, "-filter_complex", graph, "-map", "[out]", "-ar", RATE];
+        args.extend(sound_codec(output, &Shape::stereo(), false));
+        args.push(output.to_string());
+        encode_sound(&args, &[&once, &repeat], false, &|_| seconds)
+    })
 }
 
 /// Play sounds one after another.

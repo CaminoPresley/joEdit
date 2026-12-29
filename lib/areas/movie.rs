@@ -1225,7 +1225,7 @@ impl Checker<'_> {
 /// Find every mistake in a movie (the raw JSON) and everything it needs that is not installed here, each with a hint on
 /// how to fix it.
 pub fn validate(movie: &Value, base: &str) -> Validation {
-    validate_for(movie, base, true)
+    validate_for(movie, base, true, true)
 }
 
 // What a movie needs that is not installed here: said before any work, not when the render gets to it.
@@ -1252,8 +1252,8 @@ fn look_for_missing(check: &mut Checker, movie: &Value) {
     }
 }
 
-// seen: the render has a picture (a sound-only one needs less).
-fn validate_for(movie: &Value, base: &str, seen: bool) -> Validation {
+// seen: the render has a picture (a sound-only one needs less). installed: look for what is not installed here too.
+fn validate_for(movie: &Value, base: &str, seen: bool, installed: bool) -> Validation {
     if !movie.is_object() {
         return Validation { valid: false, errors: vec!["The movie must be a JSON object with a \"scenes\" list.".into()] };
     }
@@ -1394,7 +1394,9 @@ fn validate_for(movie: &Value, base: &str, seen: bool) -> Validation {
             }
         }
         let options = voice::SpeakOptions { voice: words("voice"), style: words("style"), engine: words("engine"), ..Default::default() };
-        if let Err(error) = voice::require_voice(&words("text").unwrap_or_default(), &options) {
+        let text = words("text").unwrap_or_default();
+        let spoken = if installed { voice::require_voice(&text, &options) } else { voice::choose_engine(&text, &options).map(|_| ()) };
+        if let Err(error) = spoken {
             check.error(format!("voiceover: {error}"));
         }
         if truthy(voiceover.get("reverb")) && voiceover["reverb"].as_str().and_then(sound::room).is_none() {
@@ -1402,7 +1404,7 @@ fn validate_for(movie: &Value, base: &str, seen: bool) -> Validation {
         }
         check.sound_settings("voiceover", voiceover);
     }
-    if seen {
+    if seen && installed {
         look_for_missing(&mut check, movie);
     }
     Validation { valid: check.errors.is_empty(), errors: check.errors }
@@ -1636,9 +1638,14 @@ fn music_of_tracks(movie: &Movie, ctx: &Ctx) -> Result<Option<String>> {
 
 /// A canvas module that reacts to sound (it reads info.audio or info.level) gets the movie's music at the scene's moment.
 pub fn listens(script: &str) -> bool {
+    mentions(script, &["audio", "level"])
+}
+
+/// Whether a drawing's script, or a module it uses, has one of these words in it.
+pub fn mentions(script: &str, words: &[&str]) -> bool {
     let mut files = vec![script.to_string()];
     used_files(Path::new(script), &mut files);
-    files.iter().filter(|f| has_extension(f, &["mjs", "js", "cjs"])).any(|f| fs::read_to_string(f).is_ok_and(|text| text.contains("audio") || text.contains("level")))
+    files.iter().filter(|f| has_extension(f, &["mjs", "js", "cjs"])).any(|f| fs::read_to_string(f).is_ok_and(|text| words.iter().any(|word| text.contains(word))))
 }
 
 // How many seconds of its footage a video scene plays. With a `duration` of its own that is longer than from..to, the
@@ -3752,7 +3759,9 @@ const SOUND_ONLY: &[&str] = &["m4a", "wav", "mp3"];
 pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
     let loaded = load_movie(file)?;
     let sound_only = has_extension(output, SOUND_ONLY);
-    let Validation { valid, errors } = validate_for(&loaded.movie, &loaded.base, !sound_only);
+    // (A film that was rendered before can have its voice, its captions' words and its pages in the cache.)
+    let first = !Path::new(&loaded.base).join(".joedit-cache").is_dir();
+    let Validation { valid, errors } = validate_for(&loaded.movie, &loaded.base, !sound_only, first);
     if !valid {
         bail!("The movie has {} problem(s):\n- {}", errors.len(), errors.join("\n- "));
     }

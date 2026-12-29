@@ -1305,6 +1305,9 @@ fn a_request_can_name_its_length_and_its_shape() {
         ("a one minute explainer in 1:1", 60.0, "1:1"),
         ("an ad for a bakery 5 minutes from the station on a square", 20.0, "16:9"),
         ("a story, 45 seconds long", 45.0, "16:9"),
+        ("a 10 minute talk cut to 45 seconds", 45.0, "16:9"),
+        ("a story from my 10 minute interview at 11:15, in 9:16", 30.0, "9:16"),
+        ("a story about the train at 9:16 pm", 30.0, "16:9"),
     ];
     for (n, (request, length, shape)) in cases.into_iter().enumerate() {
         let made = ok_json(&["film", "new", &file(&format!("film-named-{n}")), "--idea", request]);
@@ -1419,4 +1422,63 @@ fn a_render_leaves_nothing_behind() {
     drop(held);
     assert!(refused.code != 0 && refused.stderr.contains("open in another program"), "{}", refused.stderr);
     assert_eq!(names(folder.clone(), ".joedit-") - names(folder.clone(), ".joedit-cache") - names(folder.clone(), ".joedit-movie.json"), 0);
+}
+
+// What the check cannot know does not stop a render: the check gives a drawing what the render gives it, and only says what
+// is wrong with it when that is sure.
+#[test]
+fn check_stops_no_film_that_renders() {
+    let mut film = bakery();
+    film["look"]["palette"]["light"] = json!("#123456");
+    film["shots"][0]["canvas"] = json!("brand.mjs");
+    film["captions"] = json!({ "style": "tiktok" }); // (there are no lines, so no captions either)
+    film["shots"][1]["image"] = json!("drawn.svg");
+    film["shots"][2]["image"] = json!("moving.webp");
+    let folder = film_folder("film-sure", &film);
+    fs::write(at(&folder, "brand.mjs"), "export default (ctx, t, info) => { const colors = { '#123456': ['#abc'] }; ctx.fillStyle = colors[info.brand.colors.primary][0]; ctx.fillRect(0, 0, info.width, info.height); };").unwrap();
+    fs::write(at(&folder, "drawn.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="red"/></svg>"#).unwrap();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=320x180:r=5:d=1", "-c:v", "libwebp_anim", &at(&folder, "moving.webp")]);
+    let faults = check(&folder)["faults"].clone();
+    assert!(faults.as_array().unwrap().iter().all(|f| f["level"] != "P0"), "{faults}");
+    ok(&["film", "render", &folder, "--draft"]);
+    // A drawing that may or may not fail is only warned about; one that fails surely stops the render.
+    fs::write(at(&folder, "brand.mjs"), "export default (ctx, t, info) => { if (Math.random() < 2) info.nothing.color; };").unwrap();
+    let fault = |folder: &str| check(folder)["faults"].as_array().unwrap().iter().find(|f| f["path"] == "/shots/0/canvas").unwrap()["level"].clone();
+    assert_eq!(fault(&folder), "P1");
+    fs::write(at(&folder, "brand.mjs"), "export default (ctx, t, info) => { info.nothing.color; };").unwrap();
+    assert_eq!(fault(&folder), "P0");
+}
+
+// A loop shorter than the film repeats exactly, so its beat goes on.
+#[test]
+fn music_that_repeats_keeps_its_beat() {
+    let film = json!({ "idea": "x", "shape": "320x180", "sound": { "music": { "file": "beat.wav" } }, "shots": [{ "id": "a", "see": "Blue", "duration": 4, "color": "#224477" }] });
+    let folder = film_folder("film-beat", &film);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*800*t)*between(mod(t,0.5),0.1,0.14)':s=48000:d=1", &at(&folder, "beat.wav")]);
+    let made = ok_json(&["film", "render", &folder, "--draft"]);
+    let sound = joedit::areas::listen::mono_samples(made["output"].as_str().unwrap(), 48000, 0.0, None).unwrap();
+    let levels: Vec<f64> = sound.chunks(480).map(|c| 10.0 * (1e-12 + c.iter().map(|v| f64::from(v * v)).sum::<f64>() / c.len() as f64).log10()).collect();
+    let loud = levels.iter().copied().fold(-120.0, f64::max) - 22.0;
+    let beats: Vec<usize> = (0..levels.len()).filter(|n| levels[*n] > loud && (*n == 0 || levels[n - 1] <= loud)).collect();
+    assert_eq!(beats, [10, 60, 110, 160, 210, 260, 310, 360]);
+}
+
+// Ctrl+C while the finished film is written: nothing stays beside it, and the last film and state.json are as they were.
+#[cfg(unix)]
+#[test]
+fn a_stopped_render_leaves_nothing_behind() {
+    let film = json!({ "idea": "x", "shape": "320x180", "shots": [{ "id": "a", "see": "A blue card", "duration": 4, "color": "#224477", "fx": "grain" }] });
+    let folder = film_folder("film-stopped", &film);
+    let made = ok_json(&["film", "render", &folder])["output"].as_str().unwrap().to_string();
+    let before = (fs::read(&made).unwrap(), fs::read(at(&folder, "state.json")).unwrap());
+    let beside = || fs::read_dir(&folder).unwrap().flatten().map(|f| f.path()).filter(|f| f.is_dir() && !f.ends_with(".joedit-cache") && f.file_name().unwrap().to_string_lossy().starts_with(".joedit-")).collect::<Vec<_>>();
+    let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_joedit")).args(["film", "render", &folder]).env("JOEDIT_HOME", lib()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let writing = || beside().iter().any(|folder| fs::read_dir(folder).is_ok_and(|mut files| files.next().is_some()));
+    while run.try_wait().unwrap().is_none() && !writing() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(std::process::Command::new("kill").args(["-INT", &run.id().to_string()]).status().unwrap().success());
+    assert_eq!(run.wait().unwrap().code(), Some(130), "it was stopped");
+    assert_eq!(beside(), Vec::<std::path::PathBuf>::new());
+    assert!(before == (fs::read(&made).unwrap(), fs::read(at(&folder, "state.json")).unwrap()));
 }

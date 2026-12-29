@@ -198,8 +198,8 @@ Use one when the user asks for it, or when you mean it.
 Each gate is cheaper than the next, so faults are best caught early.
 
 1. **The plan** (`film check`): lines that don't fit, words too brief to read, neighbours framed the same, no hook, no payoff; and what
-   would stop the render: a wrong layer, effect, transition or caption setting, a drawing or a score with a mistake in it, a file
-   that can't be read, a voice, sound or music that needs an install.
+   would stop the render: a wrong layer, effect, transition or caption setting, a score with a mistake in it, a drawing whose first
+   frame fails (later frames are only drawn by a render), a file that can't be read, a voice, sound or music that needs an install.
 2. **The stills:** open each pair (`stills` puts both takes side by side, in both orders) and the storyboard. Which one says
    `see` at a glance? If the order changes your answer it's a tie: take the one with fewer faults. Look at hands, faces, the
    light's direction, and room for the words.
