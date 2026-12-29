@@ -59,7 +59,7 @@ pub fn info(input: &str) -> Result<VideoInfo> {
     let rate = video.map(|v| v.r_frame_rate.clone()).filter(|r| fraction(r) > 0.0).unwrap_or_else(|| "0/1".to_string());
     let fps = fraction(&rate);
     Ok(VideoInfo {
-        duration: data.duration(),
+        duration: if has_extension(input, PICTURE_TYPES) { data.duration() } else { listen::length_of(input)? },
         width: video.map(|v| v.width).unwrap_or(0),
         height: video.map(|v| v.height).unwrap_or(0),
         fps,
@@ -1354,8 +1354,6 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
         // does not keep a caption up for many seconds.
         let words: Vec<listen::Word> = words.into_iter().map(|w| listen::Word { end: w.end.min(w.start + 1.5), ..w }).collect();
         let overlay = file_in(folder, "captions.mov");
-        // (A live recording does not say how long it is: there the captions go to the last word.)
-        let duration = if details.duration > 0.0 { details.duration } else { words.last().map_or(0.0, |word| word.end) };
         let made = graphics::captions_overlay_with(
             &words,
             &overlay,
@@ -1363,7 +1361,7 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
                 width: details.width,
                 height: details.height,
                 fps: edit_fps(&details),
-                duration,
+                duration: details.duration,
                 style: options.style,
                 position: options.position.clone(),
                 brand: Some(load_brand(options.brand.as_deref())?),
@@ -1494,13 +1492,19 @@ pub fn remove_silence_with(input: &str, output: &str, min: f64, db: f64, pad: f6
     if let Some(heard) = &heard {
         check_transcript_fits(heard, &details)?;
     }
-    let silences = listen::silences(input, db, min)?.silences;
+    // A quiet word is under the limit too, but a word in the transcript is never silence: the pause goes around it.
+    let mut silences: Vec<[f64; 2]> = listen::silences(input, db, min)?.silences.iter().map(|s| [s.start, s.end]).collect();
+    for word in heard.iter().flat_map(|heard| &heard.words) {
+        let around = |[start, end]: [f64; 2]| if word.end <= start || word.start >= end { vec![[start, end]] } else { vec![[start, word.start], [word.end, end]] };
+        silences = silences.into_iter().flat_map(around).filter(|[start, end]| end > start).collect();
+    }
     // Keep everything except the middle of each pause.
     let mut keep: Vec<[f64; 2]> = Vec::new();
     let mut start = 0.0;
-    for s in &silences {
-        let cut_from = if s.start <= 0.0 { 0.0 } else { s.start + pad };
-        let cut_to = if s.end >= details.duration { details.duration } else { s.end - pad };
+    let mut cuts = 0;
+    for [from, to] in silences {
+        let cut_from = if from <= 0.0 { 0.0 } else { from + pad };
+        let cut_to = if to >= details.duration { details.duration } else { to - pad };
         if cut_to - cut_from < 0.05 {
             continue;
         }
@@ -1508,6 +1512,7 @@ pub fn remove_silence_with(input: &str, output: &str, min: f64, db: f64, pad: f6
             keep.push([start, cut_from]);
         }
         start = cut_to;
+        cuts += 1;
     }
     if start < details.duration {
         keep.push([start, details.duration]);
@@ -1520,7 +1525,7 @@ pub fn remove_silence_with(input: &str, output: &str, min: f64, db: f64, pad: f6
         save_cut_transcript(heard, &ranges, kept, path)?;
     }
     answer(json!({
-        "cuts": silences.len(),
+        "cuts": cuts,
         "before": round(details.duration),
         "after": round(kept),
         "removed": round(details.duration - kept),
@@ -1550,7 +1555,7 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
         if source.has_audio {
             // The sound as raw numbers, cut in Rust (reading and writing a little at a time, so memory stays small). From
             // the start of the video, also when the sound begins later, and the track the pauses and words were found in.
-            let channels = probe(input)?.audio().and_then(|a| a.channels).unwrap_or(2).clamp(1, 8);
+            let channels = listen::heard_track(input)?.and_then(|track| track.channels).unwrap_or(2).clamp(1, 8);
             let (raw, cut) = (file_in(folder, "sound.f32"), file_in(folder, "cut.f32"));
             ffmpeg(&strings!["-i", input, "-vn", "-af", format!("aresample={}:async=1:first_pts=0", sound::RATE), "-ac", channels, "-f", "f32le", raw])?;
             cut_sound(&raw, &cut, channels as usize, &ranges, source.duration)?;
@@ -1647,8 +1652,48 @@ fn cut_sound(raw: &str, cut: &str, channels: usize, ranges: &[[f64; 2]], duratio
     Ok(())
 }
 
-/// Filler sounds people say while thinking. Whisper writes some of them down; those get cut.
-pub const FILLERS: &[&str] = &["um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm"];
+/// Filler sounds people say while thinking, in English. ("Mhm" and "mm" are answers: yes.)
+pub const FILLERS: &[&str] = &["um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "hmm"];
+
+// Those that are a word in no language.
+const SHARED_FILLERS: &[&str] = &["uhm", "uhmm", "hmm", "hmmm"];
+
+// The filler sounds of other languages, as they are written there. "er" and "um" are words in German, "um" in Portuguese.
+const OTHER_FILLERS: &[(&str, &[&str])] = &[
+    ("de", &["äh", "ähh", "ähm", "ähmm", "öh", "öhm", "ehm"]),
+    ("fr", &["euh", "euhh", "heu", "euhm"]),
+    ("es", &["ehm", "eeh", "eem"]),
+    ("it", &["ehm", "eeh"]),
+    ("pt", &["ahn", "ãhn", "hum"]),
+    ("nl", &["uh", "uhh", "ehm", "euh", "euhm"]),
+    ("sv", &["öh", "öhm", "ehm"]),
+    ("da", &["øh", "øhm"]),
+    ("no", &["øh", "øhm", "ehm"]),
+    ("fi", &["öö", "ööö", "öm"]),
+    ("pl", &["yyy", "eee"]),
+    ("ru", &["ээ", "эээ", "эм", "эмм"]),
+    ("uk", &["еее", "емм"]),
+    ("ja", &["えー", "えーと", "えっと", "えーっと"]),
+];
+
+// Words said twice in a row only by mistake ("the the", "ich ich"), never on purpose as "that that", "had had", "very very"
+// and "no no" are.
+const STUMBLES: &[(&str, &[&str])] = &[
+    ("en", &["the", "a", "an", "and", "but", "or", "if", "i", "we", "he", "she", "they", "our", "your", "their", "i'm", "it's", "we're", "they're", "he's", "she's", "there's", "i've", "we've"]),
+    ("de", &["ich", "wir", "und", "aber", "oder", "ein", "eine"]),
+    ("fr", &["je", "j'ai", "le", "les", "un", "une", "et", "mais", "il", "elle", "c'est"]),
+    ("es", &["yo", "el", "los", "las", "un", "una", "y", "pero"]),
+    ("it", &["io", "il", "un", "una", "e", "ma"]),
+    ("pt", &["eu", "os", "as", "um", "uma", "e", "mas"]),
+    ("nl", &["ik", "de", "een", "en", "maar"]),
+];
+
+// The language of a transcript that does not say it, from its words: English, or "" for not known.
+fn guessed_language(words: &[String]) -> &'static str {
+    const ENGLISH: &[&str] = &["the", "and", "you", "that", "this", "with", "have", "what", "they", "there", "then", "would", "think", "yes", "i'm", "it's", "i", "we", "is", "are"];
+    let english = words.iter().filter(|word| ENGLISH.contains(&word.as_str())).count();
+    if english * 12 >= words.len().max(1) { "en" } else { "" }
+}
 
 /// Options for `remove_fillers` (repeats: also cut stutters; default true). transcript_out: save the transcript for
 /// the cut file there (its words at their new times, without the cut ones).
@@ -1668,34 +1713,44 @@ impl Default for FillerOptions {
 }
 
 /// Cut filler words ("um", "uh") and stutters ("I I think" → "I think") out of speech, using the word times.
-/// transcript: from listen transcribe (made here if not given). words: your own list of words to cut instead of FILLERS.
+/// transcript: from listen transcribe (made here if not given). words: your own list of words to cut instead of the filler
+/// sounds of the language spoken.
 /// Answers { removed, count, before, after }.
 pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Result<Answer> {
     let details = info(input)?;
     if !details.has_audio {
         bail!("This file has no sound to find words in.");
     }
-    let cut: Vec<String> = match &options.words {
-        Some(words) => words.iter().map(|w| w.to_lowercase()).collect(),
-        None => FILLERS.iter().map(|w| w.to_string()).collect(),
-    };
     let heard = with_temp_dir(|folder| transcript_words(input, folder, options.transcript.as_deref(), options.model.as_deref()))?;
     check_transcript_fits(&heard, &details)?;
     let words = &heard.words;
     // A word without its punctuation, in lowercase ("Um," → "um").
     let not_letters = regex::Regex::new(r"[^\p{L}\p{N}']").expect("pattern");
     let plain = |word: &str| not_letters.replace_all(&word.to_lowercase(), "").into_owned();
+    let said: Vec<String> = words.iter().map(|word| plain(&word.word)).collect();
     let audio = listen::mono_samples(input, 16000, 0.0, None)?;
     let pauses = listen::speech_pauses(&audio);
-    // A word goes when it is a filler, or (repeats) when the next word is the same word right after it ("I I think"; with
-    // a comma or a full stop between them it is said twice on purpose: "Yes, yes."). Not while somebody else speaks too:
-    // their words would go with it.
-    let goes = |n: usize| -> Result<bool> {
-        let word = plain(&words[n].word);
-        let again = |next: &listen::Word| words[n].word.ends_with(char::is_alphanumeric) && word == plain(&next.word) && next.start - words[n].end < 0.6;
-        let unwanted = cut.contains(&word) || (options.repeats && words.get(n + 1).is_some_and(again));
-        Ok(unwanted && !listen::is_talked_over(&audio, [words[n].start, words[n].end])?)
+    let language = heard.language.as_deref().filter(|language| !language.is_empty()).unwrap_or_else(|| guessed_language(&said));
+    let list = |lists: &'static [(&str, &[&str])]| lists.iter().find(|(code, _)| *code == language).map_or(&[][..], |(_, words)| *words);
+    let fillers = if language == "en" { FILLERS } else { list(OTHER_FILLERS) };
+    // A word goes when it is one of your own list, else a filler sound of its language ("ER" and "Hmm?" are none).
+    let is_filler = |n: usize| match &options.words {
+        Some(own) => own.iter().any(|word| word.to_lowercase() == said[n]),
+        None => {
+            let written = &words[n].word;
+            let is_name = written.chars().filter(|c| c.is_uppercase()).count() > 1;
+            (fillers.contains(&said[n].as_str()) || SHARED_FILLERS.contains(&said[n].as_str())) && !written.ends_with('?') && !is_name
+        }
     };
+    // And (repeats) when the speaker stumbled: a little word said again right after it ("I I think"), or one broken off
+    // ("th- the"). With a comma or a full stop between them it is said twice on purpose.
+    let is_stumble = |n: usize| {
+        let Some(next) = words.get(n + 1).filter(|next| options.repeats && next.start - words[n].end < 0.5) else { return false };
+        let broken_off = words[n].word.ends_with('-') && !said[n].is_empty() && plain(&next.word).starts_with(&said[n]);
+        broken_off || (words[n].word.ends_with(char::is_alphanumeric) && said[n] == said[n + 1] && list(STUMBLES).contains(&said[n].as_str()))
+    };
+    // Not while somebody else speaks too: their words would go with it.
+    let goes = |n: usize| -> Result<bool> { Ok((is_filler(n) || is_stumble(n)) && !listen::is_talked_over(&audio, [words[n].start, words[n].end])?) };
     // The cut starts at the quietest moment just before the word and runs to the end of the pause after it (word times
     // can be a little off; pauses are exact), or, when the speaker runs straight on, to the quietest moment before the
     // next word. It never reaches into a word that stays: a filler left in is better than a word lost.

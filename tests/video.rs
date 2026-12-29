@@ -1187,3 +1187,78 @@ fn captions_go_on_a_recording_without_a_length() {
     ok(&["video", "captions", &file("live.mkv"), &file("live-captions.mp4"), "--transcript", &file("live.json")]);
     near(probe(&file("live-captions.mp4")).unwrap().duration(), 3.0, 0.15);
 }
+
+// Tones stand in for the words: [word, start, end], half a second of quiet between them.
+fn tones(name: &str, words: &[&str], language: &str) -> (String, String) {
+    let on: Vec<String> = (0..words.len()).map(|n| format!("between(t,{},{})", 0.8 * n as f64 + 0.1, 0.8 * n as f64 + 0.5)).collect();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc='0.4*sin(2*PI*300*t)*({})':s=16000:d={}", on.join("+"), 0.8 * words.len() as f64 + 0.1), &file(&format!("{name}.wav"))]);
+    let words: Vec<_> = words.iter().enumerate().map(|(n, word)| json!({ "word": word, "start": 0.8 * n as f64 + 0.1, "end": 0.8 * n as f64 + 0.5 })).collect();
+    fs::write(file(&format!("{name}.json")), json!({ "language": language, "words": words }).to_string()).unwrap();
+    (file(&format!("{name}.wav")), file(&format!("{name}.json")))
+}
+
+#[test]
+fn cuts_keep_the_end_of_a_recording_without_a_length() {
+    // A live recording: two seconds of tone, 1.5 of silence, and the last words.
+    let sound = "aevalsrc='0.4*sin(2*PI*300*t)*not(between(t,2,3.5))':s=48000:d=6";
+    for name in ["live-cut.mkv", "live-cut.webm"] {
+        let picture: &[&str] = if name.ends_with("webm") { &["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-c:a", "libopus"] } else { &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"] };
+        let mut args = vec!["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:d=6", "-f", "lavfi", "-i", sound];
+        args.extend(picture);
+        let recording = file(name);
+        args.extend(["-live", "1", recording.as_str()]);
+        run_ffmpeg(&args);
+        assert_eq!(probe(&recording).unwrap().duration(), 0.0, "the file must not say its length");
+        fs::write(file("live-cut.json"), r#"{"language":"en","words":[{"word":"So","start":0.1,"end":0.6},{"word":"um,","start":0.8,"end":1.1},{"word":"yes.","start":1.3,"end":2},{"word":"Bye.","start":3.5,"end":6}]}"#).unwrap();
+        ok(&["video", "remove-fillers", &recording, &file("live-fillers.mp4"), "--transcript", &file("live-cut.json")]);
+        let length = probe(&file("live-fillers.mp4")).unwrap().duration();
+        assert!((5.2..=5.9).contains(&length), "{name}: {length}");
+        let result = ok_json(&["video", "remove-silence", &recording, &file("live-tight.mp4"), "--min", "1"]);
+        assert_eq!(result["cuts"], 1, "{name}: {result}");
+        near(probe(&file("live-tight.mp4")).unwrap().duration(), 4.7, 0.2);
+    }
+}
+
+#[test]
+fn fillers_are_those_of_the_language_and_words_said_twice_on_purpose_stay() {
+    let cases: [(&str, &[&str], &[&str]); 7] = [
+        ("de", &["Er", "kommt", "um", "acht,", "ähm,", "um", "zu", "essen."], &["ähm,"]),
+        ("pt", &["Um", "carro", "e", "um", "um", "dia."], &["um"]),
+        ("en", &["I", "know", "that", "that", "man", "had", "had", "um,", "a", "a", "dog."], &["um,", "a"]),
+        ("en", &["No", "no", "very", "very", "good,", "th-", "the", "end,", "the", "the", "end."], &["th-", "the"]),
+        ("hu", &["Er", "um", "uhm,", "jó", "jó", "hmm,", "igen."], &["uhm,", "hmm,"]),
+        ("", &["Er", "ging", "um", "acht", "nach", "Hause."], &[]),
+        ("", &["So", "um,", "that", "is", "the", "plan."], &["um,"]),
+    ];
+    for (language, words, gone) in cases {
+        let (sound, transcript) = tones("said", words, language);
+        let result = ok_json(&["video", "remove-fillers", &sound, &file("said-cut.wav"), "--transcript", &transcript]);
+        let removed: Vec<&str> = result["removed"].as_array().unwrap().iter().map(|word| word["word"].as_str().unwrap()).collect();
+        assert_eq!(removed, gone, "{language}: {words:?}");
+    }
+}
+
+#[test]
+fn a_word_of_the_transcript_is_never_cut_as_silence() {
+    // Loud, a quiet sentence (-46 dB) between two pauses, loud again.
+    let sound = "aevalsrc='sin(2*PI*300*t)*(0.4*lt(t,2)+0.007*between(t,4,6)+0.4*gt(t,8))':s=48000:d=10";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", sound, &file("whisper.wav")]);
+    fs::write(file("whisper.json"), r#"{"language":"en","words":[{"word":"Hello.","start":0.2,"end":1.8},{"word":"Come","start":4,"end":5},{"word":"here.","start":5,"end":6},{"word":"Now.","start":8,"end":9.8}]}"#).unwrap();
+    let result = ok_json(&["video", "remove-silence", &file("whisper.wav"), &file("whisper-cut.wav"), "--transcript", &file("whisper.json"), "--transcript-out", &file("whisper-cut.json")]);
+    assert_eq!(result["cuts"], 2, "{result}");
+    near(sound::info(&file("whisper-cut.wav")).unwrap().duration, 6.4, 0.1); // 0.1 s of each pause stays at each side
+    let kept: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("whisper-cut.json")).unwrap()).unwrap();
+    assert_eq!(kept["words"].as_array().unwrap().len(), 4, "{kept}");
+}
+
+#[test]
+fn cuts_keep_the_channels_of_the_track_that_is_heard() {
+    // A mono first track, and a stereo one that is the default.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:d=5", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=5", "-f", "lavfi", "-i", "aevalsrc='0.4*sin(2*PI*300*t)*not(between(t,2,3.5))|0':s=48000:d=5",
+        "-map", "0", "-map", "1", "-map", "2", "-disposition:a:0", "0", "-disposition:a:1", "default", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("mono-stereo.mp4"),
+    ]);
+    ok(&["video", "remove-silence", &file("mono-stereo.mp4"), &file("mono-stereo-cut.mp4"), "--min", "1"]);
+    let cut = probe(&file("mono-stereo-cut.mp4")).unwrap();
+    assert_eq!(cut.streams.iter().find(|stream| stream.codec_type == "audio").unwrap().channels, Some(2));
+}
