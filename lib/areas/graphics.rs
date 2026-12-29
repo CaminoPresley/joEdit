@@ -4398,8 +4398,11 @@ fn set_caption(group: &[CaptionWord], o: &CaptionLook) -> SetCaption {
     // Lines as even as they can be in the middle 88% of the frame; a caption that needs more than max_lines lines is
     // set smaller, and one with a very long word as small as that word needs.
     let room = width * 0.88;
-    let (fitted, size) = fit_text(&text, &look, room, "center", o.max_lines, f32::INFINITY, size * 0.45);
-    let size = size * (room / fitted.min_intrinsic_width()).min(1.0);
+    let (_, mut size) = fit_text(&text, &look, room, "center", o.max_lines, f32::INFINITY, size * 0.45);
+    let longest = |size: f32| parts.iter().map(|part| lay_out(&text[part.clone()], &look.sized(size), f32::INFINITY, "left").max_intrinsic_width()).fold(0.0, f32::max);
+    while longest(size) >= room && size > 1.0 {
+        size *= 0.96;
+    }
     let (mut paragraph, offset) = balanced(&text, &look.sized(size), room, "center");
     let margin = o.margin as f32;
     let top = match o.position.as_str() {

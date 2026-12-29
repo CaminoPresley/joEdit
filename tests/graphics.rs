@@ -1057,9 +1057,11 @@ fn a_very_long_word_fits_the_frame() {
     let words = file("long-word.json");
     fs::write(&words, r#"[{"word": "Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamtengesellschaft", "start": 0, "end": 1}]"#).unwrap();
     for style in ["karaoke", "pop", "bold", "minimal"] {
-        ok(&["graphics", "captions", &words, &file("long-word.png"), "--style", style, "--time", "0.5", "--width", "640", "--height", "360"]);
-        let columns: Vec<usize> = rgba(&file("long-word.png"), None).chunks(4).enumerate().filter(|(_, p)| p[3] > 128).map(|(i, _)| i % 640).collect();
-        let (left, right) = (*columns.iter().min().unwrap(), *columns.iter().max().unwrap());
-        assert!(left > 16 && right < 624, "{style}: from {left} to {right} of 640");
+        ok(&["graphics", "captions", &words, &file("long-word.png"), "--style", style, "--time", "0.5"]);
+        let ink: Vec<usize> = rgba(&file("long-word.png"), None).chunks(4).enumerate().filter(|(_, p)| p[3] > 128).map(|(i, _)| i).collect();
+        let (left, right) = (ink.iter().map(|i| i % 1920).min().unwrap(), ink.iter().map(|i| i % 1920).max().unwrap());
+        assert!(left > 48 && right < 1872, "{style}: from {left} to {right} of 1920");
+        let height = ink.last().unwrap() / 1920 - ink[0] / 1920;
+        assert!(height < 68, "{style}: {height} pixels tall: more than one line");
     }
 }
