@@ -2013,7 +2013,7 @@ impl Footage {
         let file_start = probed.format.start_time.unwrap_or(0.0);
         let late = lateness(stream, &probed);
         let unlisted = play.from > 0.0 && no_key_list(&probed);
-        let (seek, times) = if play.from > 0.0 && video::is_raw(&probed) {
+        let (seek, times) = if play.from > 0.0 && is_raw(&probed) {
             (Vec::new(), format!("PTS-STARTPTS-{}/TB", num(play.from))) // ffmpeg cannot jump in it
         } else if unlisted && late <= play.from {
             reading_from_key(play.file, stream, play.from, file_start)?

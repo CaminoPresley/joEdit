@@ -632,6 +632,11 @@ fn script_words_line_up_with_the_words_heard() {
     // A word that was not heard at all shares the gap it was said in.
     let times = joedit::areas::voice::line_up(&["one", "two", "three"], &heard(&[("one", 0.0, 0.3), ("three", 1.0, 1.3)]));
     assert_eq!(times[1], (0.3, 1.0));
+    // With no gap it takes a little of the word after it, or of the last word.
+    let times = joedit::areas::voice::line_up(&["one", "two", "three"], &heard(&[("one", 0.0, 0.3), ("three", 0.3, 0.6)]));
+    assert_eq!(times, vec![(0.0, 0.3), (0.3, 0.36), (0.36, 0.6)]);
+    let times = joedit::areas::voice::line_up(&["one", "two"], &heard(&[("one", 0.0, 0.3)]));
+    assert_eq!(times, vec![(0.0, 0.24), (0.24, 0.3)]);
 }
 
 #[test]

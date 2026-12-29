@@ -86,10 +86,14 @@ fn an_edit_in_place_keeps_the_permissions_and_a_full_disk_keeps_the_file() {
     assert_eq!(fs::metadata(&picture).unwrap().permissions().mode() & 0o777, 0o600);
     // No file may be bigger than 1 KB, as on a disk that is full.
     let before = fs::read(&picture).unwrap();
-    let limited = format!("trap '' XFSZ; ulimit -f 1; exec {} picture resize {} {} --width 299", quoted(env!("CARGO_BIN_EXE_joedit")), quoted(&picture), quoted(&picture));
-    let run = std::process::Command::new("bash").args(["-c", &limited]).env("JOEDIT_HOME", lib()).output().unwrap();
-    assert!(!run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
-    assert!(fs::read(&picture).unwrap() == before);
+    let numbered = file("private%d.png");
+    fs::write(&numbered, &before).unwrap();
+    for output in [&picture, &numbered] {
+        let limited = format!("trap '' XFSZ; ulimit -f 1; exec {} picture resize {} {} --width 299", quoted(env!("CARGO_BIN_EXE_joedit")), quoted(&picture), quoted(output));
+        let run = std::process::Command::new("bash").args(["-c", &limited]).env("JOEDIT_HOME", lib()).output().unwrap();
+        assert!(!run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+        assert!(fs::read(output).unwrap() == before);
+    }
 }
 
 #[test]
@@ -105,6 +109,23 @@ fn cancelling_a_job_whose_program_is_long_gone_stops_nobody_else() {
     let _ = stranger.kill();
     let _ = stranger.wait();
     assert!(still_runs && cancelled["state"] == "failed", "{cancelled}");
+}
+
+#[test]
+fn a_file_that_goes_in_is_never_written_over() {
+    setup();
+    // The folder "new" is not there yet, so "pictures/new/.." is the folder of the originals.
+    let folder = DIR.join("batch-in");
+    fs::create_dir_all(&folder).unwrap();
+    let picture = path(&folder.join("one.png"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=96x64", "-frames:v", "1", &picture]);
+    let before = fs::read(&picture).unwrap();
+    let run = cli(&["picture", "batch", &path(&folder), &path(&folder.join("new/..")), "--width", "48", "--format", "png"]);
+    assert!(run.code == 1 && fs::read(&picture).unwrap() == before, "{}", run.stdout);
+    let script = file("script-itself.txt");
+    fs::write(&script, "Hello there.").unwrap();
+    let run = cli(&["voice", "speak", &file("script-itself.wav"), "--file", &script, "--words", &script]);
+    assert!(run.code == 1 && fs::read(&script).unwrap() == b"Hello there.", "{}", run.stdout);
 }
 
 #[test]

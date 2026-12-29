@@ -1202,12 +1202,24 @@ pub fn line_up(script: &[&str], heard: &[crate::areas::listen::Word]) -> Vec<(f6
     // Each stretch between anchors (and before the first and after the last).
     let (mut si, mut hj, mut clock) = (0, 0, heard.first().map_or(0.0, |w| w.start));
     for &(ai, aj) in anchors.iter().chain(std::iter::once(&(script.len(), heard.len()))) {
-        let (from, to) = if hj < aj {
+        let (mut from, mut to) = if hj < aj {
             (heard[hj].start, heard[aj - 1].end)
         } else {
             let next = heard.get(aj).map_or(end_of_speech, |w| w.start);
             (clock, next.max(clock))
         };
+        // Script words that were not heard, with no time left for them: they take up to half of the word beside them.
+        let wanted = 0.06 * (ai - si) as f64;
+        let mut begins = heard.get(aj).map(|w| w.start);
+        if to - from < wanted {
+            if let Some(next) = heard.get(aj) {
+                to += (wanted - (to - from)).min((next.end - next.start) / 2.0).max(0.0);
+                begins = Some(to.max(next.start));
+            } else if si > 0 && hj > 0 {
+                from -= (wanted - (to - from)).min((times[si - 1].1 - times[si - 1].0) / 2.0).max(0.0);
+                times[si - 1].1 = round(from);
+            }
+        }
         let lengths: Vec<f64> = script[si..ai].iter().map(|w| plain(w).chars().count().max(1) as f64).collect();
         let total: f64 = lengths.iter().sum();
         let mut at = from;
@@ -1217,7 +1229,7 @@ pub fn line_up(script: &[&str], heard: &[crate::areas::listen::Word]) -> Vec<(f6
             at = next;
         }
         if ai < script.len() {
-            times[ai] = (heard[aj].start, heard[aj].end);
+            times[ai] = (round(begins.unwrap_or(heard[aj].start)), heard[aj].end);
             clock = heard[aj].end;
         }
         (si, hj) = (ai + 1, aj + 1);
@@ -2295,6 +2307,11 @@ pub fn commands() -> Commands {
                     seed: a.number("seed")?,
                     narration: true,
                 };
+                if let (Some(words), Some(file)) = (&options.words, a.flag("file"))
+                    && same_file(words, file)
+                {
+                    bail!("--words \"{words}\" is the script itself. Give the word times a name of their own, like words.json.");
+                }
                 speak(a.arg(0), &text_flag(a)?, &options)
             }),
         ),

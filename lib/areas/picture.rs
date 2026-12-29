@@ -976,6 +976,7 @@ pub fn batch(folder: &str, out_folder: &str, options: &BatchOptions) -> Result<A
     if !Path::new(folder).is_dir() {
         bail!("batch works on a folder of pictures. For one picture, use resize, fit or convert.");
     }
+    std::fs::create_dir_all(out_folder)?; // first: only then is it certain where "pictures/new/.." is
     if same_file(folder, out_folder) {
         bail!("The output folder is the input folder, so the originals would be written over. Give another folder, e.g. {folder}-done.");
     }
@@ -993,7 +994,6 @@ pub fn batch(folder: &str, out_folder: &str, options: &BatchOptions) -> Result<A
     if files.is_empty() {
         bail!("No pictures in this folder.");
     }
-    std::fs::create_dir_all(out_folder)?;
     let names = batch_names(&files, options.format.as_deref());
     let given = |value: Option<f64>| value.filter(|v| *v != 0.0 && !v.is_nan());
     let one = |n: usize| -> Result<String> {

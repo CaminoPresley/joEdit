@@ -2049,6 +2049,12 @@ pub struct FrameReader {
     finished: bool,
 }
 
+/// Raw H.264 or H.265: pictures without times. ffmpeg cannot jump in it or copy it into a file that has times; decoded, its
+/// pictures get them.
+pub fn is_raw(data: &Probe) -> bool {
+    ["h264", "hevc"].contains(&data.format.format_name.as_str())
+}
+
 /// ffmpeg's fps filter from time 0 on, where each frame is the one on screen at that moment, up to the last that has
 /// begun when the clip ends. (Left alone it takes the nearest frame, which may begin later, and drops the last frame of a
 /// clip that ends in the first half of a frame.) A frame may begin a millisecond late: file times are rounded.
@@ -2131,6 +2137,15 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
         format!("scale={width}:{height}{exact}")
     };
     let mut filters = Vec::new();
+    let start = options.start.filter(|s| *s != 0.0);
+    // ffmpeg cannot jump in a raw stream: it is read from its beginning.
+    let from_beginning = start.is_some() && is_raw(&probed);
+    if let Some(start) = start.filter(|_| from_beginning) {
+        filters.push(format!("setpts=PTS-STARTPTS-{start}/TB"));
+        if !options.on_screen && options.pick.is_none() {
+            filters.push("trim=start=0".to_string());
+        }
+    }
     // The frames before `start` come along (from the key frame before it, at times below 0) until fps has used them.
     let on_screen = options.fps.filter(|_| options.on_screen);
     if let Some(f) = on_screen {
@@ -2163,7 +2178,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if on_screen.is_some() || options.pick.is_some() {
         args.push("-noaccurate_seek".to_string());
     }
-    if let Some(start) = options.start.filter(|s| *s != 0.0) {
+    if let Some(start) = start.filter(|_| !from_beginning) {
         args.extend(strings!["-ss", start]);
     }
     let steady = steady_size(video).map(|(before, same_size)| {
@@ -2758,7 +2773,17 @@ pub fn save_picture(picture: &RgbaImage, output: &str, quality: u32) -> Result<(
             });
         }
     }
-    fs::write(output, file.into_inner()).with_context(|| format!("Could not write {output}"))
+    // (A name like "still%d.png" gets no temporary name from run_cli: ffmpeg writes a row of pictures under it.)
+    let written = if is_picture_row(output) { temporary_sibling(output) } else { output.to_string() };
+    let saved = fs::write(&written, file.into_inner()).with_context(|| format!("Could not write {output}"));
+    if written != output {
+        if saved.is_err() {
+            let _ = fs::remove_file(&written);
+        } else {
+            move_into_place(&written, output, || same_bytes(&written, output))?;
+        }
+    }
+    saved
 }
 
 /// Save a picture as a lossy .webp with libwebp (the encoder and settings of `cwebp -q 90`, with its SIMD code,
@@ -3429,7 +3454,8 @@ pub fn describe_made(file: &str) -> Option<Answer> {
 pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
     // A background job writes its own process id into its job file as it starts (see start_job).
     if std::env::var_os("JOEDIT_JOB").is_some() {
-        update_job(Answer::from_iter([("pid".to_string(), json!(std::process::id()))]), &[]);
+        let id = std::process::id();
+        update_job(Answer::from_iter([("pid".to_string(), json!(id)), ("begun".to_string(), json!(begun(id)))]), &[]);
     }
     // Ctrl+C or `jobs cancel`: stop cleanly (temporary folders are deleted, pack work is called off).
     STOP_HANDLER.call_once(|| {
@@ -3990,14 +4016,23 @@ pub fn list_jobs() -> Vec<Value> {
     jobs
 }
 
-// Whether a job's own program still runs. The system gives the id of a program that has ended to a new one: one that started
-// well after the job did is a stranger, which `jobs cancel` must not stop.
+// Whether a job's own program still runs. The system gives the id of a program that has ended to a new one: one that began
+// at another time is a stranger, which `jobs cancel` must not stop.
 fn is_job_running(job: &Value) -> bool {
-    let Some(pid) = job["pid"].as_u64().filter(|_| is_running(&job["pid"])).map(|pid| sysinfo::Pid::from_u32(pid as u32)) else { return false };
+    let Some(pid) = job["pid"].as_u64().filter(|_| is_running(&job["pid"])) else { return false };
+    match job["begun"].as_u64() {
+        Some(then) => begun(pid as u32).abs_diff(then) <= 2,
+        // (A job of joEdit 4.0 does not say when its program began: soon after the job did.)
+        None => job["started"].as_str().is_none_or(|started| iso_time(begun(pid as u32).saturating_sub(60) * 1000).as_str() <= started),
+    }
+}
+
+// When a program began, in seconds since 1970 (0: it is gone).
+fn begun(pid: u32) -> u64 {
+    let pid = sysinfo::Pid::from_u32(pid);
     let mut system = sysinfo::System::new();
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    let begun = system.process(pid).map_or(0, |program| program.start_time().saturating_sub(60) * 1000);
-    job["started"].as_str().is_none_or(|started| iso_time(begun).as_str() <= started)
+    system.process(pid).map_or(0, |program| program.start_time())
 }
 
 // A job's file, from its id.

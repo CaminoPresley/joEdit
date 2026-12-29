@@ -234,7 +234,9 @@ pub fn picture_length(input: &str) -> f64 {
     if let Some(length) = KNOWN.lock().unwrap_or_else(|error| error.into_inner()).get(&key) {
         return *length;
     }
-    let length = measure_picture_length(input).unwrap_or(0.0);
+    // (Raw video does not say: its pictures are counted.)
+    let raw = || probe(input).ok().filter(is_raw).and_then(|data| held(input, &data).ok()).map_or(0.0, |held| held.picture);
+    let length = measure_picture_length(input).filter(|length| *length > 0.0).unwrap_or_else(raw);
     KNOWN.lock().unwrap_or_else(|error| error.into_inner()).insert(key, length);
     length
 }

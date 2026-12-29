@@ -1785,7 +1785,13 @@ fn raw_video_keeps_every_frame_in_every_command_and_can_start_later_in_a_film() 
             fs::write(made("film.json"), json!({ "size": "160x96", "fps": 30, "scenes": [{ "video": raw, "from": 0.5, "duration": 1 }] }).to_string()).unwrap();
             ok(&["movie", "render", &made("film.json"), &made("film.mp4")]);
             assert_eq!(colours(&made("film.mp4")), "15 red, 15 blue", "{ending}");
+            // On top of a scene, too.
+            let layer = json!({ "video": raw, "from": 0.5, "duration": 1, "width": 1 });
+            fs::write(made("layer.json"), json!({ "size": "160x96", "fps": 30, "scenes": [{ "color": "#00ff00", "duration": 1 }], "layers": [layer] }).to_string()).unwrap();
+            ok(&["movie", "render", &made("layer.json"), &made("layer.mp4")]);
+            assert_eq!(colours(&made("layer.mp4")), "15 red, 15 blue", "{ending}");
         }
+        near(look::picture_length(&raw), 2.0, 0.05);
     }
 }
 
@@ -1796,7 +1802,7 @@ fn a_transcript_is_never_saved_over_the_sound_it_belongs_to() {
     fs::write(&words, r#"{"words":[{"word":"um","start":0.5,"end":0.8}]}"#).unwrap();
     let before = fs::read(&sound).unwrap();
     for command in ["remove-silence", "remove-fillers"] {
-        for taken in [&sound, &file("own-name-cut.wav")] {
+        for taken in [&sound, &file("own-name-cut.wav"), &file("own-name-new/../own-name.wav"), &file("own-name-new/../own-name-cut.wav")] {
             let run = cli(&["video", command, &sound, &file("own-name-cut.wav"), "--transcript", &words, "--transcript-out", taken]);
             assert!(run.code == 1 && run.stderr.contains("a name of its own"), "{command}: {}", run.stderr);
         }
@@ -1814,6 +1820,13 @@ fn a_filler_whose_word_time_is_far_too_short_goes_whole() {
     run_ffmpeg(&["-loglevel", "error", "-y", "-i", &cut, "-af", "highpass=f=1000:p=2,highpass=f=1000:p=2", &file("short-um-left.wav")]);
     let left = loudness(&file("short-um-left.wav"), 1.0);
     assert!(left < -40.0, "the um is still heard: {left} dB");
+    // As the last word, with nothing after it.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='if(between(t,0.5,0.84),0.4*sin(2*PI*2000*t),if(lt(t,0.4),0.4*sin(2*PI*200*t),0))':s=16000:d=1", &sound]);
+    fs::write(file("short-um.json"), r#"{"language":"en","words":[{"word":"we","start":0,"end":0.4},{"word":"um.","start":0.49,"end":0.52}]}"#).unwrap();
+    ok(&["video", "remove-fillers", &sound, &cut, "--transcript", &file("short-um.json")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &cut, "-af", "highpass=f=1000:p=2,highpass=f=1000:p=2", &file("short-um-left.wav")]);
+    let left = loudness(&file("short-um-left.wav"), 0.0);
+    assert!(left < -40.0, "the last um is still heard: {left} dB");
 }
 
 #[test]

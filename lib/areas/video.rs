@@ -51,12 +51,6 @@ pub struct VideoInfo {
     pub raw: bool, // see is_raw
 }
 
-/// Raw H.264 or H.265: pictures without times. ffmpeg cannot jump in it or copy it into a file that has times; decoded, its
-/// pictures get them.
-pub fn is_raw(data: &Probe) -> bool {
-    ["h264", "hevc"].contains(&data.format.format_name.as_str())
-}
-
 // Frame rates are kept exact and only rounded when shown (JSON).
 fn rounded<S: serde::Serializer>(value: &f64, serializer: S) -> std::result::Result<S::Ok, S::Error> {
     serializer.serialize_f64(round(*value))
@@ -2571,7 +2565,15 @@ fn save_cut_transcript(heard: &Heard, ranges: &[[f64; 2]], length: f64, output: 
 
 // --transcript-out must not be the video or sound itself: it would be gone.
 fn check_transcript_out(input: &str, output: &str, transcript: Option<&str>) -> Result<()> {
-    let place = |file: &str| std::path::absolute(link_target(file)).ok();
+    // Its folder is made first: only then is it certain where "new/../talk.wav" is.
+    if let Some(folder) = transcript.and_then(|file| Path::new(file).parent()).filter(|folder| !folder.as_os_str().is_empty()) {
+        fs::create_dir_all(folder)?;
+    }
+    let place = |file: &str| {
+        let file = PathBuf::from(link_target(file));
+        let folder = file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(dunce::canonicalize(folder).ok()?.join(file.file_name()?))
+    };
     match transcript {
         Some(file) if same_file(file, input) || place(file) == place(&final_output(output)) => bail!("--transcript-out \"{file}\" is the video or sound itself. Give the transcript a name of its own, like cut.json."),
         _ => Ok(()),
@@ -2942,6 +2944,7 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
     // next word. It never reaches into a word that stays: a filler left in is better than a word lost. Of a long pause the
     // rest stays (remove-silence takes those): somebody may murmur in it what the transcript does not have.
     const LONGEST_PAUSE: f64 = 2.0; // seconds
+    const LEAST: f64 = 0.5; // a filler can last this long, however short its word time is (some transcripts end it as it starts)
     let mut removed = Vec::new();
     let mut stays: Vec<[f64; 2]> = Vec::new();
     let mut gaps: Vec<[f64; 2]> = Vec::new();
@@ -2954,15 +2957,15 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
         let before = n.checked_sub(1).map_or(0.0, |p| words[p].end.min(word.start));
         let next = words.get(n + 1).map_or(f64::INFINITY, |next| next.start.max(word.start));
         let from = quietest(&audio, before.max(word.start - 0.25), word.start + 0.03, word.start).clamp(before, word.start);
-        let pause = pauses.iter().find(|[start, _]| *start >= word.start + 0.05 && *start <= next.min(word.end + 0.3));
+        let pause = pauses.iter().find(|[start, _]| *start >= word.start + 0.05 && *start <= next.min(word.end.max(word.start + LEAST) + 0.3));
         let to = match pause {
             Some([start, end]) => start.max((end - 0.03).min(start + LONGEST_PAUSE)),
             None if next.is_finite() => {
                 let near = next.min(word.end + 0.5); // (what comes later is somebody the transcript does not have)
-                // (Not in the quiet the word itself begins with: some transcripts end a word as soon as it starts.)
-                quietest(&audio, (word.end - 0.03).max(word.start + 0.1).min(next - 0.03), near, near - 0.01)
+                // (The next word can begin up to 0.2 s before its time. Not in the quiet the filler itself begins with.)
+                quietest(&audio, (near - 0.2).max(word.start + 0.1).min(near - 0.03), near, near - 0.01)
             }
-            None => word.end,
+            None => word.end.max((word.start + LEAST).min(details.duration)),
         };
         gaps.push([from, to.clamp(from, next)]);
     }
@@ -3424,9 +3427,10 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64, tell: &dyn Fn(C
             with_temp_dir(|folder| {
                 let start = run[0];
                 let span = run[run.len() - 1] - start + every / 2.0;
-                let filter = format!("{}fps=1/{every}:round=near,scale=640:-2", one_size(&source));
+                let from = if source.raw { format!("setpts=PTS-STARTPTS-{start}/TB,trim=start=0,") } else { String::new() }; // ffmpeg cannot jump in it
+                let filter = format!("{}{from}fps=1/{every}:round=near,scale=640:-2:out_range=pc", one_size(&source));
                 let pictures = strings!["-map", "0:v:0", "-vf", filter, "-q:v", "3", file_in(folder, "%05d.jpg")];
-                let args = [strings!["-ss", start, "-t", span], reads(&source, input), pictures].concat();
+                let args = if source.raw { [reads(&source, input), strings!["-t", span], pictures].concat() } else { [strings!["-ss", start, "-t", span], reads(&source, input), pictures].concat() };
                 std::thread::scope(|scope| -> Result<()> {
                     let making = scope.spawn(|| ffmpeg(&args));
                     onnx_model("objects", "onnx/model.onnx")?; // it loads while the first pictures are made
