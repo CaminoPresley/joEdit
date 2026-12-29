@@ -584,6 +584,34 @@ fn turned_footage_may_change_size_too() {
 }
 
 #[test]
+fn a_png_of_a_frame_has_the_right_colors_whatever_the_video_stores() {
+    for chroma in ["420", "422", "444"] {
+        for depth in ["", "10le", "12le"] {
+            let format = format!("yuv{chroma}p{depth}");
+            let (clip, still) = (file(&format!("stored-{format}.mkv")), file(&format!("stored-{format}.png")));
+            let filters = format!("scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format={format}");
+            run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=2:d=1", "-vf", &filters, "-c:v", "ffv1", "-colorspace", "bt709", "-color_range", "tv", &clip]);
+            ok(&["video", "frame", &clip, &still, "--time", "0"]);
+            // The reference: another converter (zimg).
+            let raw = |input: &str, filters: &str| {
+                let run = std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-v", "error", "-i", input, "-frames:v", "1", "-vf", filters, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).output().unwrap();
+                assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+                run.stdout
+            };
+            let (ours, right) = (raw(&still, "null"), raw(&clip, "zscale=f=bicubic:r=full:m=gbr,format=gbrp"));
+            assert_eq!(ours.len(), right.len(), "{format}");
+            let off: f64 = ours.iter().zip(&right).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / ours.len() as f64;
+            assert!(off < 4.0, "{format}: {off:.1} off on average");
+            let at = (100 * 320 + 100) * 3;
+            assert!(ours[at] < 5 && ours[at + 1] > 250 && ours[at + 2] < 5, "{format}: green came back as {:?}", &ours[at..at + 3]);
+            // What is stored in more than 8 bits stays so.
+            let deep = probe(&still).unwrap().video().unwrap().pix_fmt.clone().unwrap();
+            assert_eq!(deep.contains("48"), !depth.is_empty(), "{format} became {deep}");
+        }
+    }
+}
+
+#[test]
 fn reverse_takes_a_picture_that_ends_long_before_the_sound() {
     let (clip, made) = (file("long-sound.mp4"), file("long-sound-back.mp4"));
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=25:d=11", "-f", "lavfi", "-i", "sine=d=20", "-pix_fmt", "yuv420p", &clip]);

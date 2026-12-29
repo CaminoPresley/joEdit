@@ -525,8 +525,9 @@ pub fn frame(input: &str, output: &str, time: f64) -> Result<()> {
         bail!("--time {time} is outside the video (0 to {}s).", round(duration));
     }
     // JPEG wants full-range colours; for PNG and the rest they are computed exactly, like read_frames does (ffmpeg's quick
-    // way is up to 5 steps of 255 off on Intel and AMD processors).
-    let filters = if has_extension(output, &["jpg", "jpeg"]) { "scale=out_range=pc,format=yuvj420p" } else { "scale=flags=bicublin+accurate_rnd+full_chroma_int" };
+    // way is up to 5 steps of 255 off on Intel and AMD processors). Not with bicublin: from 10-bit 4:2:0 to the 16-bit
+    // PNG it leads to, ffmpeg makes wrong colours with it.
+    let filters = if has_extension(output, &["jpg", "jpeg"]) { "scale=out_range=pc,format=yuvj420p" } else { "scale=flags=bicubic+accurate_rnd+full_chroma_int" };
     let chain = picture_chain(&source, filters, output);
     let _ = fs::remove_file(output); // so a missing frame is noticed below
     let frame_length = 1.0 / if source.fps > 0.0 { source.fps } else { 30.0 };
