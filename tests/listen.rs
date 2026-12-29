@@ -1,5 +1,5 @@
 //! Listen: hearing for AI agents. Pictures of sound, loudness, silences, beats, tonal balance and energy,
-//! subtitles, transcripts (Whisper), sound search (CLAP) and who speaks when. Run with: cargo test --test listen
+//! subtitles, transcripts (Parakeet, Whisper), sound search (CLAP) and who speaks when. Run with: cargo test --test listen
 
 mod common;
 
@@ -480,4 +480,113 @@ fn hear_names_long_windows_the_same_every_time() {
     ]);
     let hear = || ok_json(&["listen", "hear", &file("tone-and-noise.wav"), "--output", &file("heard-long"), "--window", "12"])["sounds"].clone();
     assert_eq!(hear(), hear());
+}
+
+// ---------- 4.1: any file, and the right words, speakers and bars ----------
+
+#[test]
+fn times_are_times_in_the_file_when_the_sound_starts_later_than_the_picture() {
+    // 8 s of picture; the sound track begins at 3 s with a click every half second.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:d=9", "-itsoffset", "3", "-f", "lavfi",
+        "-i", "aevalsrc='0.8*sin(2*PI*1000*t)*lt(mod(t,0.5),0.03)':s=48000:d=6", "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("late.mp4"),
+    ]);
+    let quiet = ok_json(&["listen", "silences", &file("late.mp4"), "--min", "1"]);
+    near(quiet["silences"][0]["end"].as_f64().unwrap(), 3.0, 0.05);
+    let energy = ok_json(&["listen", "energy", &file("late.mp4")]);
+    near(energy["jumps"][0]["time"].as_f64().unwrap(), 3.0, 0.3);
+    let beats = ok_json(&["listen", "beats", &file("late.mp4")]);
+    assert!((beats["bpm"].as_f64().unwrap() - 120.0).abs() < 2.0, "{beats}");
+    let heard = ok_json(&["listen", "hear", &file("late.mp4"), "--output", &file("heard-late")]);
+    let stretches = heard["sounds"].as_array().unwrap();
+    assert_eq!(stretches[0]["kind"], "silence", "{heard}");
+    assert_ne!(stretches.last().unwrap()["kind"], "silence", "{heard}"); // the clicks go on to the end
+}
+
+#[test]
+fn a_file_without_a_length_and_every_rate_and_channel_count_are_heard() {
+    // A recording that was streamed says no length: -live leaves it out.
+    let tone = "sine=f=440:d=4";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", tone, "-c:a", "libopus", "-live", "1", "-f", "webm", &file("no-length.webm")]);
+    assert_eq!(probe(&file("no-length.webm")).unwrap().duration(), 0.0, "the file must not say its length");
+    let heard = ok_json(&["listen", "hear", &file("no-length.webm"), "--output", &file("heard-no-length")]);
+    near(heard["duration"].as_f64().unwrap(), 4.0, 0.1);
+    near(heard["sounds"][0]["end"].as_f64().unwrap(), 4.0, 0.1);
+    for (name, rate, layout) in [("r8.wav", "8000", "mono"), ("r192.wav", "192000", "stereo"), ("surround.wav", "48000", "5.1")] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", tone, "-af", &format!("aformat=channel_layouts={layout}"), "-ar", rate, &file(name)]);
+        let energy = ok_json(&["listen", "energy", &file(name), "--every", "0.5"]);
+        assert_eq!(energy["full"].as_array().unwrap().len(), 8, "{name}: {energy}");
+        assert_eq!(ok_json(&["listen", "silences", &file(name)])["count"], 0, "{name}");
+    }
+}
+
+#[test]
+fn a_sound_in_the_very_last_moment_is_heard() {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*800*t)*gt(t,4.21)':s=48000:d=4.25", &file("last-blip.wav")]);
+    let energy = ok_json(&["listen", "energy", &file("last-blip.wav")]);
+    let last = energy["full"].as_array().unwrap().last().unwrap().as_f64().unwrap();
+    assert!(last > -20.0, "{energy}");
+    // Shorter than one step: still one number.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=0.05", &file("tiny.wav")]);
+    assert_eq!(ok_json(&["listen", "energy", &file("tiny.wav")])["full"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_steady_hum_has_no_beat() {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.05*sin(2*PI*60*t)+0.02*sin(2*PI*120*t)':s=16000:d=12", &file("hum60.wav")]);
+    let hum = ok_json(&["listen", "beats", &file("hum60.wav")]);
+    assert_eq!((hum["bpm"].as_f64(), hum["count"].as_u64()), (Some(0.0), Some(0)), "{hum}");
+}
+
+#[test]
+fn beats_hears_the_bars_of_a_waltz_without_drums() {
+    if !has_model("beats") || !has_asset("instruments") {
+        return skip("beats model or instruments missing");
+    }
+    // Low note, chord, chord: 12 bars of piano, a melody note on top of every bar.
+    let mut notes = Vec::new();
+    for bar in 0..12 {
+        let (at, root) = (bar * 3, [48, 45, 41, 43][bar % 4]);
+        notes.push(json!([root - 12, at, 1, 105]));
+        notes.push(json!([root + 28, at, 2, 95]));
+        notes.push(json!([root + 26, at + 2, 1, 80]));
+        for beat in 1..3 {
+            notes.extend([12, 16, 19].map(|step| json!([root + step, at + beat, 0.5, 70])));
+        }
+    }
+    let waltz = json!({ "tempo": 132, "beatsPerBar": 3, "tracks": [{ "instrument": "piano", "notes": notes }] });
+    fs::write(file("waltz.json"), waltz.to_string()).unwrap();
+    let made = cli(&["music", "compose", &file("waltz.json"), &file("waltz.wav")]);
+    assert_eq!(made.code, 0, "{}", made.stderr);
+    let result = ok_json(&["listen", "beats", &file("waltz.wav")]);
+    assert!((result["bpm"].as_f64().unwrap() - 132.0).abs() < 1.0, "{result}");
+    // The first beats of bars are three beats apart.
+    let bars: Vec<f64> = result["downbeats"].as_array().unwrap().iter().map(|t| t.as_f64().unwrap()).collect();
+    let right = bars.windows(2).filter(|pair| (pair[1] - pair[0] - 3.0 * 60.0 / 132.0).abs() < 0.05).count();
+    assert!(bars.len() >= 8 && right * 10 >= (bars.len() - 1) * 8, "{result}");
+}
+
+#[test]
+fn words_start_and_end_where_the_voice_does_around_a_pause() {
+    if !has_whisper() || !cfg!(target_os = "macos") {
+        return skip("whisper model not installed (or not macOS)");
+    }
+    // Two sentences with 1.5 s of exact silence between them, over quiet noise.
+    for (name, text) in [("first", "The meeting starts at nine."), ("second", "Bring your own coffee.")] {
+        let status = std::process::Command::new("say").args(["-o", &file(&format!("{name}-said.aiff")), text]).status().unwrap();
+        assert!(status.success());
+        let trim = "aresample=16000,silenceremove=start_periods=1:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_threshold=-45dB,areverse";
+        run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file(&format!("{name}-said.aiff")), "-af", trim, "-ac", "1", &file(&format!("{name}-said.wav"))]);
+    }
+    let length = probe(&file("first-said.wav")).unwrap().duration();
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-i", &file("first-said.wav"), "-i", &file("second-said.wav"), "-f", "lavfi", "-i", "anoisesrc=c=pink:a=0.004:d=20:r=16000",
+        "-filter_complex", "[0]apad=pad_dur=1.5[a];[a][1]concat=n=2:v=0:a=1[v];[v][2]amix=inputs=2:duration=first:normalize=0", &file("paused.wav"),
+    ]);
+    ok(&["listen", "transcribe", &file("paused.wav"), &file("paused.json")]);
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("paused.json")).unwrap()).unwrap();
+    let words = saved["words"].as_array().unwrap();
+    let bring = words.iter().position(|w| w["word"].as_str().unwrap().to_lowercase().starts_with("bring")).expect("\"Bring\" is heard");
+    near(words[bring - 1]["end"].as_f64().unwrap(), length, 0.12);
+    near(words[bring]["start"].as_f64().unwrap(), length + 1.5, 0.08);
 }
