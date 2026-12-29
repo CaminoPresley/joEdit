@@ -20,7 +20,7 @@ use skia_safe::{Canvas, Paint, PaintStyle, Rect};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
 const PICTURE_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic"];
@@ -226,17 +226,30 @@ fn picture_of(frame: Frame) -> Result<RgbaImage> {
 /// the sound). The file may go on after it with sound, so frames are taken from here. A file that does not say how long
 /// it is (a live recording) is read to its end. 0 when there is no picture.
 pub fn picture_length(input: &str) -> f64 {
-    let Some(stream) = probe(input).ok().and_then(|probed| probed.video().map(|video| video.index.to_string())) else { return 0.0 };
+    // One look asks for it a few times: it is measured again when the file has changed.
+    static KNOWN: LazyLock<Mutex<HashMap<String, f64>>> = LazyLock::new(Default::default);
+    let bytes = fs::metadata(input).map_or(0, |file| file.len());
+    let key = format!("{input} {bytes} {}", modified_ms(input));
+    if let Some(length) = KNOWN.lock().unwrap_or_else(|error| error.into_inner()).get(&key) {
+        return *length;
+    }
+    let length = measure_picture_length(input);
+    KNOWN.lock().unwrap_or_else(|error| error.into_inner()).insert(key, length);
+    length
+}
+
+fn measure_picture_length(input: &str) -> f64 {
     let ask = |entries: &str| {
         let mut command = std::process::Command::new(FFPROBE.as_str());
-        command.args(["-v", "error", "-select_streams", &stream, "-show_entries", entries, "-of", "json", input]).stdin(std::process::Stdio::null());
+        // V:0 is the first picture that is not cover art.
+        command.args(["-v", "error", "-select_streams", "V:0", "-show_entries", entries, "-of", "json", input]).stdin(std::process::Stdio::null());
         output_safely(&mut command).ok().and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok()).unwrap_or(Value::Null)
     };
     let data = ask("stream=start_time,duration:stream_tags=DURATION:format=start_time,duration");
     // Seconds ("2.000000"), or a clock time in the tags ("00:00:02.000000000", Matroska and WebM).
     let seconds = |value: &Value| value.as_str()?.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n));
     let long = |value: &Value| seconds(value).filter(|length| *length > 0.0);
-    let video = &data["streams"][0];
+    let Some(video) = data["streams"].get(0) else { return 0.0 };
     let zero = seconds(&data["format"]["start_time"]).unwrap_or(0.0);
     let start = (seconds(&video["start_time"]).unwrap_or(zero) - zero).max(0.0);
     if let Some(length) = long(&video["duration"]) {
