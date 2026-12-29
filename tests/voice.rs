@@ -493,11 +493,11 @@ fn a_voice_over_in_a_film_is_as_long_as_its_words_without_longer_pauses() {
     };
     // The lengths joEdit 4.0 gave them (its list 1.9 s, its paragraphs 4.55 s): films are cut to these.
     let list = "- red\n- yellow\n- green";
-    assert!(seconds(list, false) < 2.0 && seconds(list, true) < 2.0);
+    assert!(seconds(list, false) <= 1.9 && seconds(list, true) < 2.0);
     let text = "The boats are home.\n\nThe harbor is quiet.\n\nThe lights go out.\n\nGood night.";
     let (film, spoken) = (seconds(text, false), seconds(text, true));
     near(film, seconds(&text.replace("\n\n", " "), false), 0.01);
-    assert!(film + 1.0 < spoken, "{film} {spoken}");
+    assert!(film <= 4.55 && film + 1.0 < spoken, "{film} {spoken}");
 }
 
 #[test]

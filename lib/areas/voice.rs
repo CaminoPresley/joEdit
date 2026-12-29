@@ -218,7 +218,7 @@ fn split_year(number: &str) -> String {
 fn point_num(number: &str) -> String {
     let (whole, decimals) = number.split_once('.').unwrap_or((number, ""));
     let digits: Vec<String> = decimals.chars().map(String::from).collect();
-    format!("{} point {}", if whole.is_empty() { "0" } else { whole }, digits.join(" "))
+    format!("{whole} point {}", digits.join(" "))
 }
 
 // ---------- English as it is written and as it is said ----------
@@ -265,7 +265,7 @@ const AFTER_NAMES: &[(&str, &str)] = &[
 const SHORT_FORMS: &[(&str, &str)] = &[
     (r"\bSr\.(?= [a-z])", "Senior"), (r"\b[Vv]s\b\.?", "versus"), (r"\bapprox\.", "approximately"), (r"\bdept\.", "department"), (r"(?<=\d) ?(min|lbs?|oz|ft)\.(?= [a-z])", " $1"),
     (r"\b[Ee]st\. (?=(?:1[5-9]|20)\d\d(?:[.,;:!?)]|$))", "established "),
-    (r"\bNos\. ?(?=\d)", "numbers "), (r"\bFig\. ?(?=\d)|(?<=\(|see |See |in |In )fig\. ?(?=\d)", "figure "), (r"\b[Vv]ol\. ?(?=\d)", "volume "), (r"\b[Ee]p\. ?(?=\d)", "episode "),
+    (r"\bNos\. ?(?=\d)", "numbers "), (r"(?<=[Tt]he |ranked )no\. ?(?=\d)", "number "), (r"\bFig\. ?(?=\d)|(?<=\(|see |See |in |In )fig\. ?(?=\d)", "figure "), (r"\b[Vv]ol\. ?(?=\d)", "volume "), (r"\b[Ee]p\. ?(?=\d)", "episode "),
     (r"\bpp\. ?(?=\d)", "pages "), (r"(?<=\(|see |See |on |On |, )p\. ?(?=\d)", "page "), (r"\b[vV](?=\d+\.\d)", "version "),
     (r"\bMon\.(?= [a-z]|,)|\bMon(?=[-–](?:Tue|Wed|Thu|Fri|Sat|Sun))", "Monday"), (r"\bTues?\.(?= [a-z]|,)", "Tuesday"), (r"\bWed\.(?= [a-z]|,)|\bWed(?=[-–](?:Thu|Fri|Sat|Sun))", "Wednesday"),
     (r"\bThu(?:rs?)?\.(?= [a-z]|,)", "Thursday"), (r"\bFri\.(?= [a-z]|,)|\bFri\b", "Friday"), (r"\bSat\.(?= [a-z]|,)", "Saturday"), (r"\bSun\.(?= [a-z]|,)", "Sunday"),
@@ -369,9 +369,9 @@ fn read_english(text: &str) -> String {
         _ => f[0].to_string(),
     });
     // Initials: "U.S." → "U S". The full stop goes only where the sentence goes on for certain.
-    rewrite(&mut text, r"\b(?:e\.g|i\.e)\.,?", |f| if f[0].starts_with('e') { "for example," } else { "that is," }.to_string());
+    rewrite(&mut text, r"\b(?:[Ee]\.g|[Ii]\.e)\.,?", |f| if f[0].starts_with(['e', 'E']) { "for example," } else { "that is," }.to_string());
     rewrite(&mut text, r"(\d|o'clock) ?([AaPp])\.?[Mm]\b(?:\.(?= [a-z]|[,;:!?]))?", |f| format!("{} {} em", &f[1], if f[2].eq_ignore_ascii_case("a") { "ay" } else { "pee" }));
-    rewrite(&mut text, r"\b((?:[A-Za-z]\.){2,})(?=(\s+[a-z]|[,;:!?)'-])?)", |f| spelled(&f[1]) + if f.get(2).is_some() { "" } else { "." });
+    rewrite(&mut text, r"\b((?:Ph\.D\.|(?:[A-Za-z]\.){2,}))(?=(\s+[a-z]|[,;:!?)'-])?)", |f| spelled(&f[1]) + if f.get(2).is_some() { "" } else { "." });
     rewrite(&mut text, r"(?<![\w/&])(?:([A-Z])&([A-Z])|(N/A|I/O|A/B|A/C))(?![\w/&])", |f| match f.get(3) {
         Some(letters) => spelled(letters.as_str()),
         None => format!("{} and {}", spelled(&f[1]), spelled(&f[2])),
@@ -398,7 +398,7 @@ fn read_english(text: &str) -> String {
         if certain { format!("{before}{}Saint ", if before.is_empty() { "" } else { " " }) } else { f[0].to_string() }
     });
     // "Chanel No. 5" is a number, "I said no. 5 people came" is not.
-    rewrite(&mut text, r"\b(\w+) No\. ?(?=\d)", |f| if ["said", "say", "says", "answered", "replied", "shouted", "yelled", "wrote", "told", "voted", "just", "simply"].contains(&&f[1]) { f[0].to_string() } else { format!("{} number ", &f[1]) });
+    rewrite(&mut text, r"\b(\w+) No\. ?(?=\d)", |f| if ["said", "say", "says", "answered", "replied", "shouted", "yelled", "wrote", "told", "voted", "just", "simply", "is", "was"].contains(&&f[1]) { f[0].to_string() } else { format!("{} number ", &f[1]) });
     for (find, put) in SHORT_FORMS {
         if let std::borrow::Cow::Owned(new) = pattern(find).replace_all(&text, *put) {
             text = new;
@@ -612,7 +612,8 @@ fn normalize_english(text: &str) -> String {
     }
     rewrite(&mut text, r"(?<![\d.,])\d{4}s?\b(?!\.\d|,\d)", |found| split_year(&found[0]));
     text = pattern(r"(?<=\d),(?=\d{3}\b)").replace_all(&text, "").into_owned();
-    rewrite(&mut text, r"(?<![A-Za-z\d])\d*\.\d+", |found| point_num(&found[0]));
+    rewrite(&mut text, r"(?<![A-Za-z\d])\.(?=\d)", |_| "0.".to_string()); // .5
+    rewrite(&mut text, r"(?<![A-Za-z])\d*\.\d+", |found| point_num(&found[0]));
     rewrite(&mut text, r"(?<=[A-Za-z])\.(?=\d)", |_| " ".to_string()); // H.264
     let rest: &[(&str, &str)] = &[(r"(?<=\d)[-–](?=\d)", " to "), (r"(?<=\d),(?=\d)", ", ")];
     for (find, put) in rest {
@@ -768,13 +769,15 @@ fn english_words(piece: &str, american: bool) -> Result<String> {
     if listed.is_empty() {
         return Ok(kokoro_alphabet(&whole, american));
     }
-    // Where both readings have the same number of words, the others are taken from the reading of the words themselves:
-    // how espeak-ng says "live" or "record" depends on the words beside it.
+    // The words that are not listed are taken from the reading of the words themselves: how espeak-ng says "live" or
+    // "record" depends on the words beside it. Now and then it reads two words as one ("Main St"): then all are its own.
     let marked = espeak(&read)?;
-    let same = whole.split(' ').count() == marked.split(' ').count();
+    if whole.split(' ').count() != marked.split(' ').count() {
+        return Ok(kokoro_alphabet(&whole, american));
+    }
     let mut said = Vec::new(); // the sounds between the listed words, and the listed words, in order
     let mut between = String::new();
-    for (marked, own) in marked.split(' ').zip(whole.split(' ').chain(std::iter::repeat(""))) {
+    for (marked, own) in marked.split(' ').zip(whole.split(' ')) {
         // The consonant stand-in holds the vowel one: it is looked for first.
         match STAND_INS.iter().find_map(|(_, sounds)| marked.split_once(sounds)) {
             Some((start, end)) => {
@@ -784,7 +787,7 @@ fn english_words(piece: &str, american: bool) -> Result<String> {
                 said.push(word);
                 between = format!("{end} ");
             }
-            None => between += &format!("{} ", if same { own } else { marked }),
+            None => between += &format!("{own} "),
         }
     }
     if !listed.is_empty() {
@@ -1026,7 +1029,7 @@ fn kokoro_generate(sounds: &str, voice: &str, speed: f64) -> Result<Vec<f32>> {
 }
 
 // Speak text with a Kokoro voice. Returns 24000-per-second mono sound. For a film (paragraphs: false) the pieces follow
-// each other as they always did, so a voice-over still fits the picture that was cut to it.
+// each other as they did in 4.0, with no silence after the last, so a voice-over still fits the picture cut to it.
 fn kokoro_speak(text: &str, voice: &str, speed: f64, paragraphs: bool) -> Result<Vec<f32>> {
     require_model("kokoro")?;
     let text = &reading(text, voice);
@@ -1046,13 +1049,13 @@ fn kokoro_speak(text: &str, voice: &str, speed: f64, paragraphs: bool) -> Result
     let mut pause_before = 0.0;
     for (sounds, pause) in &parts {
         let next = kokoro_generate(sounds, voice, speed)?;
-        if !paragraphs {
-            all.extend(next);
-            all.extend(std::iter::repeat_n(0.0, if *pause < SENTENCE_PAUSE { 1440 } else { 3600 }));
-        } else if all.is_empty() {
+        if all.is_empty() {
             all = next;
-        } else {
+        } else if paragraphs {
             join_speech(&mut all, &next, pause_before / speed);
+        } else {
+            all.extend(std::iter::repeat_n(0.0, if pause_before < SENTENCE_PAUSE { 1440 } else { 3600 }));
+            all.extend(next);
         }
         pause_before = *pause;
     }
@@ -1808,12 +1811,19 @@ fn clone_models() -> Result<CloneModels> {
     })
 }
 
-// The decoder, without ONNX Runtime's plan of the memory: working one out for this 24,000-step model takes longer than
-// running it, and every length of speech needs a new one. The sound is the same, for half the processor's work.
+// The decoder, run in ONNX Runtime's parallel mode: in the usual (sequential) mode, the ONNX Runtime joEdit has
+// (1.31) takes about 30 s to plan the memory of this 24,000-step model before it can run; this way, 3.
 fn clone_decoder() -> Result<Model> {
+    use ort::session::builder::AutoDevicePolicy;
     let file = require_model("clone")?.join("onnx").join("conditional_decoder.onnx");
     load_model("clone:decoder", || {
-        let session = cpu_session()?.with_memory_pattern(false).map_err(|e| anyhow!("{e}"))?.commit_from_file(&file).map_err(|e| anyhow!("Could not load {}: {e}", file.display()))?;
+        let session = onnx_builder(&onnx_environment()?)?
+            .with_auto_device(AutoDevicePolicy::PreferCPU)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_parallel_execution(true)
+            .map_err(|e| anyhow!("{e}"))?
+            .commit_from_file(&file)
+            .map_err(|e| anyhow!("Could not load {}: {e}", file.display()))?;
         Ok(std::sync::Mutex::new(session))
     })
 }
