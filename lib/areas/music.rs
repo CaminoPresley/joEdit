@@ -7101,7 +7101,7 @@ fn with_duration(mut result: Value, output: &str) -> Result<Value> {
 }
 
 // A take of the song pack with music for all of `seconds`: make(length, seed) makes it longer, end_at ends it. When the
-// music is over more than a second early all the same (1 song in 9), it is made once more, that much longer.
+// music is over more than a second early all the same (1 song in 7), it is made once more, that much longer.
 fn ended_take(folder: &Path, seconds: f64, seed: Option<f64>, make: impl Fn(f64, Option<f64>) -> Result<Value>) -> Result<Value> {
     let ended = file_in(folder, &format!("ended-{}.wav", random_id(6)));
     let end = |take: &mut Value| -> Result<f64> {
@@ -7116,7 +7116,9 @@ fn ended_take(folder: &Path, seconds: f64, seed: Option<f64>, make: impl Fn(f64,
     let longer = (length + silent + 5.0).ceil().min(600.0);
     if silent > 1.0 && longer > length {
         eprintln!("The music was over {} s too early: making it once more, longer.", js(round(silent)));
+        let first = take["seconds"].as_f64().unwrap_or(0.0);
         take = make(longer, take["seed"].as_f64())?;
+        take["seconds"] = json!(round_to(first + take["seconds"].as_f64().unwrap_or(0.0), 1));
         silent = end(&mut take)?;
     }
     if silent > 1.0 {
