@@ -511,7 +511,7 @@ fn transitions_have_smooth_edges_and_sharp_pictures() {
     let (width, height) = (320u32, 180u32);
     let picture = |base: u8| -> Vec<u8> { (0..width * height).flat_map(|n| [base + ((n % width + n / width) % 2) as u8 * 40, base, base, 255]).collect() };
     let (from, to) = (picture(10), picture(200));
-    for name in ["angular", "circle-crop", "heart", "pinwheel", "polar-function", "wipe-left", "bow-tie-vertical"] {
+    for name in ["angular", "circle-crop", "heart", "pinwheel", "polar-function", "wipe-left"] {
         let shader = fx::prepare_transition(name, &Default::default()).unwrap();
         // (circle-crop goes over black: its middle is the first picture, small, a little before half way.)
         let made = fx::transition_frame(&shader, &from, &to, width, height, 0.33).unwrap();

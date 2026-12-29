@@ -1781,12 +1781,13 @@ pub fn shader_frame(source: &str, width: u32, height: u32, uniforms: &Uniforms, 
 const IN_LIGHT: &[&str] = &["cross-zoom", "linear-blur", "simple-zoom", "directional-warp"];
 
 // Those with hard edges, or with pictures that shrink or bend: every pixel is worked out at four places in it, so edges are
-// smooth and nothing shimmers. (Not for even fades, and not where each line of pixels is meant to be on its own.)
+// smooth and nothing shimmers. (Not where it shows nothing: even fades, soft edges, and lines of pixels
+// that are meant to be on their own.)
 const EDGED: &[&str] = &[
-    "angular", "bounce", "bow-tie-horizontal", "bow-tie-vertical", "butterfly-wave-scrawler", "circle", "circle-crop", "crazy-parametric-fun", "cube", "directional",
-    "doom-screen-transition", "doorway", "dreamy-zoom", "flyeye", "grid-flip", "heart", "hexagonalize", "inverted-page-curl", "kaleidoscope", "mosaic", "perlin", "pinwheel", "pixelize",
-    "polar-function", "polka-dots-curtain", "radial", "randomsquares", "rotate-scale-fade", "squareswire", "squeeze", "stereo-viewer", "swap", "swirl", "undulating-burn-out", "water-drop",
-    "windowslice", "wipe-down", "wipe-left", "wipe-right", "wipe-up", "zoom-in-circles",
+    "angular", "bounce", "butterfly-wave-scrawler", "circle", "circle-crop", "crazy-parametric-fun", "cube", "directional", "doom-screen-transition",
+    "doorway", "grid-flip", "heart", "hexagonalize", "inverted-page-curl", "mosaic", "pinwheel", "pixelize", "polar-function", "polka-dots-curtain", "radial",
+    "squareswire", "squeeze", "stereo-viewer", "swap", "swirl", "undulating-burn-out", "water-drop", "windowslice", "wipe-down", "wipe-left", "wipe-right",
+    "wipe-up", "zoom-in-circles",
 ];
 
 // Those that show the picture as big cells: how wide a cell is, in pixels. Each shows the mean of what it covers (one pixel of
