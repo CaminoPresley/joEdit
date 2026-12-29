@@ -327,6 +327,35 @@ fn scenes_finds_a_dissolve_and_no_cut_in_a_flash() {
 }
 
 #[test]
+fn scenes_keeps_both_cuts_around_a_short_card() {
+    setup();
+    // Blue for 0.28 s: a player shows it as a picture of its own, not as the middle of a transition.
+    let color = |name: &str, seconds: f64| format!("color=c={name}:s=320x180:r=25:d={seconds}");
+    let film = |name: &str, graph: &str| {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", graph, "-map", "[v]", "-pix_fmt", "yuv420p", &file(name)]);
+        look::scenes(&file(name), 0.3).unwrap().cuts
+    };
+    let join = |colors: &[(&str, f64)]| {
+        let sources: Vec<String> = colors.iter().enumerate().map(|(n, (name, seconds))| format!("{}[p{n}]", color(name, *seconds))).collect();
+        let names: String = (0..colors.len()).map(|n| format!("[p{n}]")).collect();
+        format!("{};{names}concat=n={}[v]", sources.join(";"), colors.len())
+    };
+    assert_eq!(film("short-card.mp4", &join(&[("red", 1.0), ("blue", 0.28), ("yellow", 1.0)])), [1.0, 1.28]);
+    // Four pictures a second, for a while.
+    let fast: Vec<(&str, f64)> = ["red", "blue", "yellow", "green", "white", "purple", "orange", "navy"].into_iter().map(|name| (name, 0.24)).collect();
+    let cuts = film("fast-cards.mp4", &join(&fast));
+    assert_eq!(cuts, (1..8).map(|n| f64::from(n) * 0.24).map(|t| (t * 100.0).round() / 100.0).collect::<Vec<_>>());
+    // A short shot that drifts over sand: every frame is another one, and it is still a shot.
+    let grain = "color=gray:s=320x180:r=25:d=0.32,noise=alls=100,scale=80:-2:flags=neighbor,scale=320:180:flags=neighbor,scroll=h=0.004";
+    let grainy = format!("smptebars=s=320x180:r=25:d=1[a];{grain}[b];testsrc2=s=320x180:r=25:d=1[c];[a][b][c]concat=n=3[v]");
+    assert_eq!(film("short-grain.mp4", &grainy), [1.0, 1.32]);
+    // A fade through black is still one change of shot.
+    let faded = "testsrc2=s=320x180:r=25:d=1.5,fade=out:st=1.3:d=0.2[a];smptebars=s=320x180:r=25:d=1.5,fade=in:d=0.2[b];[a][b]concat[v]";
+    let cuts = film("through-black.mp4", faded);
+    assert!(cuts.len() == 1 && (cuts[0] - 1.5).abs() < 0.3, "{cuts:?}");
+}
+
+#[test]
 fn compare_same_picture_scores_0_different_pictures_more() {
     setup();
     // A mirrored copy (made with ffmpeg here; `picture flip` belongs to the picture area).

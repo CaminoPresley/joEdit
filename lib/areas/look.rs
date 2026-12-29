@@ -582,6 +582,7 @@ struct CutMeter {
     flat: Vec<bool>,                               // which frames are one flat tone
     busy: Option<(usize, Arc<Look>)>,              // frames that change a lot in a row: the first, and the picture before it
     transitions: Vec<(usize, usize, f64)>,         // the first and last frame of short transitions, and how different the pictures around them are
+    held: HashSet<(usize, usize)>,                 // two sudden frames close together with one picture between them: a short shot
     flashes: Vec<(usize, usize)>,                  // the first frame of a flash, and the first after it
     blends: Vec<Blend>,
     step: usize,  // frames in about 1/25 s
@@ -590,6 +591,8 @@ struct CutMeter {
 
 impl CutMeter {
     const BUSY: f32 = 0.15; // a frame that changes more than this is part of a transition (or of fast movement)
+    const MAYBE_CUT: f32 = 0.1;
+    const HELD: f32 = 0.3; // how different the first and last frame of a short shot may be
     const LONGEST: usize = 24; // frames of a transition: longer is a scene that moves
     const BLENDS: [usize; 8] = [6, 8, 11, 15, 20, 26, 33, 42]; // the lengths of a slow change that are tried, in steps
 
@@ -600,6 +603,7 @@ impl CutMeter {
             flat: Vec::new(),
             busy: None,
             transitions: Vec::new(),
+            held: HashSet::new(),
             flashes: Vec::new(),
             blends: Vec::new(),
             step: (fps / 25.0).round().max(1.0) as usize,
@@ -614,6 +618,15 @@ impl CutMeter {
             let change = Change::between(last, &now);
             let frame = self.changes.len() + 1;
             self.changes.push(change);
+            // Two sudden frames close together: a shot between them ends as it starts, a transition does not.
+            if change.size() > Self::MAYBE_CUT {
+                let count = self.recent.len();
+                for long in 3 * self.step..=self.short.min(count - 1) {
+                    if self.changes[frame - long - 1].size() > Self::MAYBE_CUT && Change::between(&self.recent[count - long], last).size() < Self::HELD {
+                        self.held.insert((frame - long, frame));
+                    }
+                }
+            }
             if self.busy.is_none() && change.size() > Self::BUSY {
                 self.busy = Some((frame, last.clone()));
             }
@@ -732,30 +745,42 @@ impl CutMeter {
     // The first frame of every new shot. 1.35: puts the usual threshold, 0.3, where it finds the most cuts and the
     // fewest false ones.
     fn cuts(&self, threshold: f64) -> Vec<usize> {
-        let mut cuts: Vec<usize> = (1..=self.changes.len()).filter(|frame| self.suddenness(*frame) * 1.35 >= threshold).collect();
+        // The first and last frame of each: one frame for a cut, more for a transition.
+        let mut cuts: Vec<(usize, usize)> = (1..=self.changes.len()).filter(|frame| self.suddenness(*frame) * 1.35 >= threshold).map(|frame| (frame, frame)).collect();
         for (first, last, change) in &self.transitions {
-            if change * 1.35 >= threshold * 2.0 && !cuts.iter().any(|cut| (*first..=*last + 1).contains(cut)) {
-                cuts.push((first + last) / 2);
+            if change * 1.35 >= threshold * 2.0 && !cuts.iter().any(|(cut, _)| (*first..=*last + 1).contains(cut)) {
+                cuts.push((*first, *last));
             }
         }
         cuts.sort_unstable();
+        let middle = |(first, last): &(usize, usize)| (first + last) / 2;
         // The picture comes back after a flash.
-        cuts.retain(|cut| !self.flashes.iter().any(|(first, after)| (*first..=*after).contains(cut)));
-        // Two in one transition: a whip starts and stops, a fade goes to black and comes out of it.
-        let mut merged: Vec<usize> = Vec::new();
+        cuts.retain(|cut| !self.flashes.iter().any(|(first, after)| (*first..=*after).contains(&middle(cut))));
+        let mut merged: Vec<(usize, usize)> = Vec::new();
         for cut in cuts {
             match merged.last_mut() {
-                Some(last) if cut - *last <= self.short && ((*last..cut - 1).all(|n| self.changes[n].size() > 0.08) || self.flat[*last..cut].iter().any(|flat| *flat)) => *last = (*last + cut) / 2,
+                Some(last) if cut.0 - middle(last) <= self.short && self.one_transition(last.1, cut.0) => last.1 = cut.1,
                 _ => merged.push(cut),
             }
         }
-        for blend in &self.blends {
-            if blend.change * 1.35 >= threshold && !merged.iter().any(|cut| (blend.first..=blend.last + 1).contains(cut)) {
-                merged.push(blend.middle);
+        // A blend that touches one of these is the same change, seen again.
+        for blend in self.blends.iter().filter(|blend| blend.change * 1.35 >= threshold) {
+            if !merged.iter().any(|(first, last)| blend.first <= *last && *first <= blend.last + 1) {
+                merged.push((blend.middle, blend.middle));
             }
         }
         merged.sort_unstable();
-        merged
+        merged.iter().map(middle).collect()
+    }
+
+    // Are two sudden frames the two ends of one transition? A whip starts and stops, a fade goes to black and comes out of
+    // it: between them the picture changes nearly as much as at its ends, or is empty. A short shot between two cuts is
+    // calmer than its cuts, or a card that stays.
+    fn one_transition(&self, first: usize, last: usize) -> bool {
+        let change = |frame: usize| self.changes[frame - 1].size();
+        let ends = change(first).min(change(last));
+        let changing = (first + 1..last).all(|frame| change(frame) > 0.4 * ends);
+        (changing || self.flat[first..last].contains(&true)) && !self.held.contains(&(first, last))
     }
 }
 
