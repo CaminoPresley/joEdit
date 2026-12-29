@@ -565,8 +565,10 @@ fn turned_footage_may_change_size_too() {
                 path
             };
             let clip = turned(&plain);
-            let size = if ["90", "270"].contains(&degrees) { "scale=180:320,format=rgba" } else { "scale=320:180,format=rgba" };
-            let shown = std::process::Command::new(FFMPEG.as_str()).args(["-v", "error", "-i", &clip, "-vf", size, "-f", "rawvideo", "-"]).output().unwrap().stdout;
+            let size = if ["90", "270"].contains(&degrees) { "180:320" } else { "320:180" };
+            // (Colors as smooth as read_frames makes them.)
+            let filters = format!("scale={size}:flags=bicublin+accurate_rnd+full_chroma_int,format=rgba");
+            let shown = std::process::Command::new(FFMPEG.as_str()).args(["-v", "error", "-i", &clip, "-vf", &filters, "-f", "rawvideo", "-"]).output().unwrap().stdout;
             let ours: Vec<u8> = read_frames(&clip, &FrameOptions::default()).unwrap().flat_map(|frame| frame.unwrap().pixels).collect();
             assert!(ours == shown, "{name}: not as ffmpeg turns it");
             let (clip, made) = (turned(&changing), file("turned-made.mp4"));

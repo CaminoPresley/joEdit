@@ -1552,7 +1552,7 @@ impl Running {
         let mut said = None;
         if feed {
             let (file, stdout) = Messages::new()?;
-            command.args(COUNT_FRAMES).stdout(stdout);
+            command.stdout(stdout);
             said = Some(file);
         } else {
             command.stdin(Stdio::null());
@@ -1640,7 +1640,8 @@ fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, sp
 
 // ffmpeg's arguments to encode `count` composed frames from its input pipe.
 fn writer_args(output: &str, count: i64, ctx: &Ctx) -> Vec<String> {
-    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", packing(ctx).ffmpeg()];
+    let mut args = counted_ffmpeg();
+    args.extend(strings!["-f", "rawvideo", "-pix_fmt", packing(ctx).ffmpeg()]);
     args.extend(strings!["-s", format!("{}x{}", ctx.width, ctx.height), "-r", num(ctx.fps), "-color_range", "tv", "-colorspace", "bt709", "-i", "-"]);
     let mut rest = strings!["-an"];
     rest.extend(encoder(ctx));
@@ -1653,7 +1654,7 @@ fn writer_args(output: &str, count: i64, ctx: &Ctx) -> Vec<String> {
 // ---------- Where pictures come from ----------
 
 // How a video's frames come out of ffmpeg, and what their numbers mean. Colours are worked out on the graphics chip,
-// from what the file says about itself (BT.709 when it says nothing), not by ffmpeg.
+// from what the file says about itself (or what players take when it says nothing: Stream::matrix), not by ffmpeg.
 fn footage_format(stream: &Stream) -> Format {
     let kind = stream.pix_fmt.as_deref().unwrap_or("yuv420p");
     if ["rgb", "bgr", "gbr", "argb", "abgr", "pal8", "gray", "0rgb", "0bgr"].iter().any(|start| kind.starts_with(start)) {
@@ -1672,12 +1673,10 @@ fn footage_format(stream: &Stream) -> Format {
         _ => Curve::Srgb,
     };
     let hdr = curve != Curve::Srgb;
-    let matrix = if is(&stream.color_space, &["bt2020nc", "bt2020c"]) || (hdr && stream.color_space.is_none()) {
-        Matrix::Bt2020
-    } else if is(&stream.color_space, &["smpte170m", "bt470bg", "fcc"]) {
-        Matrix::Bt601
-    } else {
-        Matrix::Bt709
+    let matrix = match stream.matrix() {
+        "bt2020nc" | "bt2020c" => Matrix::Bt2020,
+        "smpte170m" | "bt470bg" | "fcc" => Matrix::Bt601,
+        _ => Matrix::Bt709,
     };
     let gamut = if is(&stream.color_primaries, &["bt2020"]) || (hdr && stream.color_primaries.is_none()) {
         Gamut::Bt2020
@@ -2778,8 +2777,8 @@ fn join_parts(files: &[String], output: &str, frames: i64, ctx: &Ctx) -> Result<
     }
     let list = ctx.temp_file("parts.txt");
     fs::write(&list, files.iter().map(|file| concat_line(file)).collect::<Vec<_>>().join("\n"))?;
-    let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
-    args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output]);
+    let mut args = counted_ffmpeg();
+    args.extend(strings!["-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output]);
     let said = run("ffmpeg", &args)?;
     check_encoded(&args, true, &said, "", frames as u64)
 }
