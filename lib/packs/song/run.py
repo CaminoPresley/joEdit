@@ -60,7 +60,7 @@ CHECKPOINTS = os.environ["ACESTEP_CHECKPOINTS_DIR"]
 
 def load(downloading=False):
     import torch
-    from acestep.gpu_config import find_best_lm_model_on_disk, get_gpu_config, resolve_lm_backend
+    from acestep.gpu_config import find_best_lm_model_on_disk, get_global_gpu_config, get_gpu_config, resolve_lm_backend
     from acestep.handler import AceStepHandler
     from acestep.llm_inference import LLMHandler
 
@@ -81,6 +81,9 @@ def load(downloading=False):
               "offload": offload, "offload_dit": gpu.offload_dit_to_cpu_default, "tier": gpu.tier, "device": device,
               "turns": joedit_pack.Turns() if offload and device == "cuda" else None}
     load_quickly()
+    # On all but the biggest cards ACE-Step stops planning a song after 8 minutes, and the rest of a longer one is silent.
+    # (By its own notes the length hardly changes what a song takes of the card.)
+    get_global_gpu_config().max_duration_with_lm = 600
     # The music model first: loading it takes more memory than keeping it does.
     use_model(models, "turbo")
     if lm_model:
