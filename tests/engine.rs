@@ -137,6 +137,64 @@ fn programs_are_found_on_the_path_like_the_shell_finds_them() {
 }
 
 #[test]
+fn an_ffmpeg_that_stops_early_but_exits_well_is_never_taken_for_a_success() {
+    let bad = BadFfmpeg::new("bad-ffmpeg", &["opencv"]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=2", "-pix_fmt", "yuv420p", &file("whole.mp4")]);
+    image::RgbaImage::from_pixel(640, 360, image::Rgba([90, 120, 200, 255])).save(file("still-in.png")).unwrap();
+    std::fs::write(file("whole.json"), serde_json::json!({ "size": "640x360", "fps": 24, "scenes": [{ "video": "whole.mp4" }] }).to_string()).unwrap();
+    let (video, still, movie) = (file("whole.mp4"), file("still-in.png"), file("whole.json"));
+    let mut commands = vec![
+        (vec!["picture", "animate", &still, "OUTPUT", "--duration", "2", "--fps", "30"], 60),
+        (vec!["fx", "apply", &video, "OUTPUT", "--effect", "grain"], 48),
+        (vec!["movie", "render", &movie, "OUTPUT"], 48),
+    ];
+    if has_model("faces") {
+        commands.push((vec!["video", "blur-faces", &video, "OUTPUT"], 48));
+    }
+    for (command, frames) in commands {
+        let output = |what: &str| file(&format!("stopped-{}-{what}.mp4", command[1]));
+        let run = |what: &str| {
+            let made = output(what);
+            let args: Vec<&str> = command.iter().map(|arg| if *arg == "OUTPUT" { made.as_str() } else { arg }).collect();
+            bad.cli(what, &args)
+        };
+        for what in ["encoder", "decoder"] {
+            if what == "decoder" && command[0] == "picture" {
+                continue;
+            }
+            let failed = run(what);
+            assert_eq!(failed.code, 1, "{command:?} with a bad {what}: {}", failed.stdout);
+            assert!(failed.stderr.contains("Something went wrong"), "{command:?} with a bad {what}: {}", failed.stderr);
+            assert!(!std::path::Path::new(&output(what)).exists(), "{command:?} with a bad {what} left a video");
+        }
+        // NVIDIA's encoder (where there is one): the whole command again with x264. And nothing bad was kept for a film.
+        for what in ["nvenc", ""] {
+            let made = run(what);
+            assert_eq!(made.code, 0, "{command:?}, {what}: {}", made.stderr);
+            assert_eq!(frame_count(&output(what)), frames, "{command:?}, {what}");
+        }
+    }
+    // Commands that are one ffmpeg command: long enough for NVIDIA's encoder.
+    let (long, small) = (file("long.mp4"), file("long-small.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=6", "-preset", "ultrafast", "-pix_fmt", "yuv420p", &long]);
+    let made = bad.cli("nvenc", &["video", "resize", &long, &small, "--width", "640"]);
+    assert_eq!((made.code, frame_count(&small)), (0, 150), "{}", made.stderr);
+}
+
+#[test]
+fn a_film_whose_later_part_cannot_be_read_fails() {
+    // The second scene's first frames belong to the crossing in the part before it, so its own part begins later in it.
+    let bad = BadFfmpeg::new("bad-ffmpeg-parts", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=4", "-pix_fmt", "yuv420p", &file("four.mp4")]);
+    let film = serde_json::json!({ "size": "320x180", "fps": 24, "scenes": [{ "color": "navy", "duration": 2 }, { "video": "four.mp4", "transition": { "type": "fade", "duration": 0.4 } }] });
+    std::fs::write(file("four.json"), film.to_string()).unwrap();
+    let run = bad.cli("decoder", &["movie", "render", &file("four.json"), &file("four-made.mp4")]);
+    assert!(run.code == 1 && run.stderr.contains("Something went wrong"), "{} {}", run.stdout, run.stderr);
+    let run = bad.cli("", &["movie", "render", &file("four.json"), &file("four-made.mp4")]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+}
+
+#[test]
 fn videos_too_small_for_a_graphics_cards_encoder_are_made_too() {
     // NVIDIA's encoder starts at 145x49 pixels: smaller videos are x264's, from ffmpeg commands and from frames.
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=0.5", &file("before-small.mp4")]);

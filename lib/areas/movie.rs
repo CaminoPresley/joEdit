@@ -1533,11 +1533,13 @@ fn part_key(movie: &Movie, frames: &std::ops::Range<i64>, plan: &Plan, captions:
 
 // ---------- Frames through ffmpeg, on threads of their own ----------
 
-// A running ffmpeg with a pipe for frames, and its messages (in a file, not a pipe, so nothing ever waits for it
-// to be closed). Both ends know how many frames there are, so neither waits for a pipe to close either.
+// A running ffmpeg with a pipe for frames, its messages, and what it says about the frames it wrote (both in files, not
+// pipes, so nothing ever waits for them to be closed). Both ends know how many frames there are, so neither waits for a
+// pipe to close either.
 struct Running {
     child: Child,
     messages: Messages,
+    said: Option<Messages>, // when frames go into it
 }
 
 impl Running {
@@ -1545,21 +1547,29 @@ impl Running {
     fn start(args: &[String], cwd: Option<&str>, feed: bool) -> Result<(Running, std::fs::File)> {
         let (messages, stderr) = Messages::new()?;
         let mut command = std::process::Command::new(FFMPEG.as_str());
+        let mut said = None;
+        if feed {
+            let (file, stdout) = Messages::new()?;
+            command.args(COUNT_FRAMES).stdout(stdout);
+            said = Some(file);
+        } else {
+            command.stdin(Stdio::null());
+        }
         command.args(reading_alpha(args)).stderr(stderr);
-        if feed { command.stdout(Stdio::null()) } else { command.stdin(Stdio::null()) };
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
         let (child, pipe) = spawn_with_frames(command, feed).with_context(|| format!("Could not start ffmpeg. Run: {CLI} doctor"))?;
-        Ok((Running { child, messages }, pipe))
+        Ok((Running { child, messages, said }, pipe))
     }
 
     // Wait for ffmpeg to end; its messages say what went wrong.
-    fn finish(mut self) -> Result<()> {
-        if !self.child.wait()?.success() {
-            bail!("ffmpeg failed: {}", self.messages.read().trim());
+    fn finish(mut self) -> Result<String> {
+        let (ended, messages) = (self.child.wait()?, self.messages.read());
+        if !ended.success() {
+            bail!("ffmpeg failed: {}", messages.trim());
         }
-        Ok(())
+        Ok(messages)
     }
 
     // Stop ffmpeg (the frames are no longer wanted).
@@ -1570,11 +1580,13 @@ impl Running {
 }
 
 // Read at most `count` frames of `bytes` bytes from ffmpeg and send them on. Buffers that come back through `spare`
-// are filled again (no new memory per frame). A failure is sent as the last item.
-fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, frames: mpsc::SyncSender<Result<Vec<u8>>>, spare: mpsc::Receiver<Vec<u8>>) {
+// are filled again (no new memory per frame). A failure is sent as the last item, also after the last frame.
+// expected: how many frames the file should have for it; fps: how many a second.
+fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, (expected, fps): (f64, f64), frames: mpsc::SyncSender<Result<Vec<u8>>>, spare: mpsc::Receiver<Vec<u8>>) {
     let result = (|| -> Result<()> {
         let (running, mut stdout) = Running::start(args, cwd, false)?;
-        for _ in 0..count {
+        let mut read = 0;
+        while read < count {
             let mut buffer = spare.try_recv().unwrap_or_else(|_| vec![0u8; bytes]);
             match stdout.read_exact(&mut buffer) {
                 Ok(()) => {
@@ -1582,6 +1594,7 @@ fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, fra
                         running.stop(); // nobody wants more frames
                         return Ok(());
                     }
+                    read += 1;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(error) => {
@@ -1590,17 +1603,19 @@ fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, fra
                 }
             }
         }
-        running.finish()
+        let messages = running.finish()?;
+        check_decoded(read as f64 / fps, expected / fps, &messages)
     })();
     if let Err(error) = result {
         let _ = frames.send(Err(error));
     }
 }
 
-// Encode `count` frames as they arrive; each buffer goes back through `spare` once written.
+// Encode `count` frames as they arrive, and see that all of them are in the file; each buffer goes back through `spare`
+// once written.
 // failed: the frames stopped coming because drawing them failed (the half-made file is not wanted).
 fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>, failed: &AtomicBool) -> Result<()> {
-    let (running, mut stdin) = Running::start(args, None, true)?;
+    let (mut running, mut stdin) = Running::start(args, None, true)?;
     let mut written = 0;
     let mut stopped = false;
     for buffer in frames.iter() {
@@ -1616,7 +1631,9 @@ fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, sp
         running.stop();
         bail!("The video stopped after {written} of {count} frames.");
     }
-    running.finish()
+    let succeeded = running.child.wait()?.success();
+    let said = running.said.as_ref().map(Messages::read).unwrap_or_default();
+    check_encoded(args, succeeded, &said, &running.messages.read(), count as u64)
 }
 
 // ffmpeg's arguments to encode `count` composed frames from its input pipe.
@@ -1722,6 +1739,7 @@ struct Footage {
     size: (u32, u32),
     contain: bool, // the whole picture over a soft copy of itself, instead of filling the frame
     next: i64,     // the scene's frame that comes next out of `frames`
+    count: i64,    // how many frames the scene has
     shown: Option<Picture>,
 }
 
@@ -1757,9 +1775,13 @@ impl Footage {
             filters.push(format!("setpts=PTS/{}", num(play.speed)));
         }
         filters.push(fps_on_screen(ctx.fps));
+        // The frames the file has for the scene, after the skipped ones (0: it does not say how long its picture is).
+        let lasts = stream.duration.map_or(0.0, |duration| (duration.min(play.from + play.reads) - play.from) / play.speed * ctx.fps);
+        let expected = (lasts.min(count as f64) - skip as f64).max(0.0);
         if skip > 0 {
             // A clip that is over before then still has a last frame to hold.
-            filters.push(format!("tpad=stop=-1:stop_mode=clone,trim=start_frame={skip}"));
+            let hold = if expected < ctx.fps { "tpad=stop=-1:stop_mode=clone," } else { "" };
+            filters.push(format!("{hold}trim=start_frame={skip}"));
         }
         if folder.is_some() {
             size = (ctx.width, ctx.height);
@@ -1772,10 +1794,11 @@ impl Footage {
         args.extend(strings!["-noaccurate_seek", "-ss", num(play.from), "-i", play.file]);
         args.extend(strings!["-map", format!("0:{}", stream.index), "-vf", filters.join(","), "-frames:v", count - skip, "-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
         let bytes = format.packing.bytes(size.0, size.1);
+        let rate = (expected, ctx.fps);
         let (frames_in, frames) = mpsc::sync_channel(3);
         let (spare, spare_out) = mpsc::channel();
-        threads.spawn(move || read_source(&args, folder.as_deref(), bytes, count - skip, frames_in, spare_out));
-        Ok(Footage { frames, spare, format, size, contain: play.contain, next: skip, shown: None })
+        threads.spawn(move || read_source(&args, folder.as_deref(), bytes, count - skip, rate, frames_in, spare_out));
+        Ok(Footage { frames, spare, format, size, contain: play.contain, next: skip, count, shown: None })
     }
 
     // The picture at the scene's frame n, filling the frame. A clip that is over holds its last frame.
@@ -1789,6 +1812,12 @@ impl Footage {
             }
             let _ = self.spare.send(frame);
             self.next += 1;
+        }
+        // After the last frame ffmpeg may still have an error to tell.
+        if n + 1 == self.count
+            && let Ok(Err(error)) = self.frames.recv()
+        {
+            return Err(error);
         }
         self.shown.clone().context("A video scene has no frames: is its \"from\" after the end of the video?")
     }
@@ -2203,6 +2232,7 @@ impl Drawer {
                 on_screen: true,
                 width: Some(frame_width as u32),
                 height: Some(frame_height as u32),
+                whole: true,
                 ..Default::default()
             };
             drawer.natural = (frame_width, frame_height);
@@ -2738,15 +2768,18 @@ fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &Cap
     Ok((files.into_iter().flatten().collect(), cached))
 }
 
-// The parts one after another in one file, copied as they are.
-fn join_parts(files: &[String], output: &str, ctx: &Ctx) -> Result<()> {
+// The parts one after another in one file, copied as they are: `frames` frames together.
+fn join_parts(files: &[String], output: &str, frames: i64, ctx: &Ctx) -> Result<()> {
     if let [only] = files {
         fs::copy(only, output)?;
         return Ok(());
     }
     let list = ctx.temp_file("parts.txt");
     fs::write(&list, files.iter().map(|file| concat_line(file)).collect::<Vec<_>>().join("\n"))?;
-    ffmpeg(&strings!["-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output])
+    let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
+    args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output]);
+    let said = run("ffmpeg", &args)?;
+    check_encoded(&args, true, &said, "", frames as u64)
 }
 
 // ---------- Joining, sound and finishing ----------
@@ -3533,7 +3566,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
                     cached = ready;
                     job_progress("movie: finishing the picture");
                     let partial = ctx.temp_file(&format!("picture.{}", codec.extension()));
-                    join_parts(&parts, &partial, ctx)?;
+                    join_parts(&parts, &partial, plan.total, ctx)?;
                     move_file(&partial, &picture_file)?; // only finished pictures go into the cache
                 }
                 Ok(cached)

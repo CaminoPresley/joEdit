@@ -297,17 +297,22 @@ pub fn run_bytes<S: AsRef<str>>(program: &str, args: &[S]) -> Result<Vec<u8>> {
 }
 
 fn run_output<S: AsRef<str>>(program: &str, args: &[S], env: &[(&str, &str)], cwd: Option<&str>) -> Result<Vec<u8>> {
+    run_and_listen(program, args, env, cwd).map(|(stdout, _)| stdout)
+}
+
+// What a program that succeeded wrote, and its messages (stderr).
+fn run_and_listen<S: AsRef<str>>(program: &str, args: &[S], env: &[(&str, &str)], cwd: Option<&str>) -> Result<(Vec<u8>, String)> {
     let mut command = Process::new(program_path(program));
     command.args(args.iter().map(|a| a.as_ref())).envs(env.iter().copied()).stdin(Stdio::null());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
     let output = output_safely(&mut command).map_err(|error| not_installed(program, error))?;
+    let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !output.status.success() {
-        let details = String::from_utf8_lossy(&output.stderr).trim().to_string();
         bail!("{program} failed: {}", if details.is_empty() { output.status.to_string() } else { details });
     }
-    Ok(output.stdout)
+    Ok((output.stdout, details))
 }
 
 // ---------- Starting programs safely ----------
@@ -443,12 +448,32 @@ pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
     if pixels > 0.0 && pixels < 100e6 {
         all = without_nvenc(&all).unwrap_or(all);
     }
-    let result = run_with("ffmpeg", &reading_alpha(&all), &[], cwd).map(|_| ());
-    // NVIDIA's encoder is busy, or takes no video of this size (under 145x49, over 4096): x264 does it.
-    if result.is_err() && let Some(args) = without_nvenc(&all) {
+    let result = run_and_listen("ffmpeg", &reading_alpha(&all), &[], cwd);
+    // NVIDIA's encoder is busy, or takes no video of this size (under 145x49, over 4096), or something else went wrong in
+    // it, whether ffmpeg then failed or not: x264 does it.
+    if result.as_ref().map_or(true, |(_, messages)| messages.contains("_nvenc")) && let Some(args) = without_nvenc(&all) {
         return run_with("ffmpeg", &reading_alpha(&args), &[], cwd).map(|_| ());
     }
-    result
+    result.map(|_| ())
+}
+
+/// ffmpeg's settings to say on its standard output how many frames it has written (see `check_encoded`).
+pub const COUNT_FRAMES: [&str; 4] = ["-progress", "pipe:1", "-stats_period", "100000"];
+
+/// ffmpeg has ended after encoding `frames` frames with these settings: fails unless every one of them is in the file.
+/// Its exit code is not enough: an encoder can stop early, say why and still end as if all went well.
+/// said: its standard output (COUNT_FRAMES). An error names the encoder, so run_command knows when it was NVIDIA's.
+pub fn check_encoded(args: &[String], succeeded: bool, said: &str, messages: &str, frames: u64) -> Result<()> {
+    let messages = messages.trim();
+    if !succeeded {
+        bail!("ffmpeg failed: {messages}");
+    }
+    let written = said.lines().rev().find_map(|line| line.strip_prefix("frame=")).and_then(|count| count.trim().parse::<u64>().ok()).unwrap_or(0);
+    if written != frames || messages.contains("_nvenc") {
+        let encoder = args.windows(2).find(|pair| pair[0] == "-c:v").map_or("the encoder", |pair| pair[1].as_str());
+        bail!("ffmpeg failed: {encoder} wrote {written} of {frames} frames. {messages}");
+    }
+    Ok(())
 }
 
 const VIDEO_FILES: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
@@ -1197,6 +1222,7 @@ pub struct Frame {
 /// in one, and a clip shorter than a frame still gives its one picture.
 /// yuv: the frames as yuv420p, not RGBA (width * height * 3 / 2 bytes, both even), for the graphics chip to read. Only for
 /// video that is_plain_yuv.
+/// whole: every frame to the end is needed (with fps): fails when ffmpeg stops early over an error (see `check_decoded`).
 #[derive(Debug, Clone, Default)]
 pub struct FrameOptions {
     pub fps: Option<f64>,
@@ -1209,6 +1235,16 @@ pub struct FrameOptions {
     pub inputs: Vec<String>,
     pub on_screen: bool,
     pub yuv: bool,
+    pub whole: bool,
+}
+
+/// ffmpeg can also stop reading a damaged video, say why and end as if all went well: fails when it did, and more than a
+/// quarter of a second of the video is missing (`seconds` came, `wanted` were expected).
+pub fn check_decoded(seconds: f64, wanted: f64, messages: &str) -> Result<()> {
+    if !messages.trim().is_empty() && seconds + 0.25 < wanted {
+        bail!("ffmpeg failed: it read {} of {} seconds of the video. {}", round(seconds), round(wanted), messages.trim());
+    }
+    Ok(())
 }
 
 /// A video's frames as RGBA pixels, one at a time (memory stays small for long videos).
@@ -1227,6 +1263,8 @@ pub struct FrameReader {
     // The most frames ffmpeg will give (FrameOptions.count): after the last one the reader stops by itself, without
     // waiting for the pipe to close.
     limit: Option<u64>,
+    // The seconds of video there should be (FrameOptions.whole; 0: unknown).
+    wanted: f64,
     finished: bool,
 }
 
@@ -1323,9 +1361,10 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     command.args(reading_alpha(&args)).stdin(Stdio::null()).stderr(stderr);
     let (child, stdout) = spawn_with_frames(command, false).map_err(|error| not_installed("ffmpeg", error))?;
     let limit = options.count.filter(|c| *c != 0).map(u64::from);
+    let wanted = video.duration.filter(|_| options.whole).map_or(0.0, |duration| duration - options.start.unwrap_or(0.0));
     let area = width as usize * height as usize;
     let size = if options.yuv { area * 3 / 2 } else { area * 4 };
-    Ok(FrameReader { child, stdout, messages, width, height, fps, size, start: options.start.unwrap_or(0.0), index: 0, limit, finished: false })
+    Ok(FrameReader { child, stdout, messages, width, height, fps, size, start: options.start.unwrap_or(0.0), index: 0, limit, wanted, finished: false })
 }
 
 impl FrameReader {
@@ -1359,7 +1398,7 @@ impl FrameReader {
             // The end (a part-frame at the very end is dropped): report how ffmpeg finished.
             self.finished = true;
             return match self.child.wait() {
-                Ok(status) if status.success() => Ok(None),
+                Ok(status) if status.success() => check_decoded(self.index as f64 / self.fps, self.wanted, &self.messages.read()).map(|()| None),
                 _ => Err(anyhow!("ffmpeg failed: {}", self.messages.read().trim())),
             };
         }
@@ -1469,6 +1508,10 @@ pub struct VideoWriter {
     child: Child,
     stdin: Option<fs::File>,
     messages: Messages,
+    said: Messages, // its standard output: how many frames it wrote
+    args: Vec<String>,
+    frames: u64,           // given to it
+    one_by_one: bool,      // every frame becomes one in the file (not in a .gif or a picture)
 }
 
 /// Start writing a video.
@@ -1493,26 +1536,24 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
         rest = without_nvenc(&rest).unwrap_or(rest);
     }
     args.extend(bt709(&rest));
-    let (messages, stderr) = Messages::new()?;
+    let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
     let mut command = Process::new(FFMPEG.as_str());
-    command.args(&args).stdout(Stdio::null()).stderr(stderr);
+    command.args(COUNT_FRAMES).args(&args).stdout(stdout).stderr(stderr);
     let (child, stdin) = spawn_with_frames(command, true).map_err(|error| not_installed("ffmpeg", error))?;
-    Ok(VideoWriter { child, stdin: Some(stdin), messages })
+    Ok(VideoWriter { child, stdin: Some(stdin), messages, said, args, frames: 0, one_by_one: has_extension(output, VIDEO_FILES) })
 }
 
 impl VideoWriter {
     /// Add one frame (width * height * 4 bytes of RGBA).
     pub fn write(&mut self, pixels: &[u8]) -> Result<()> {
-        let written = match self.stdin.as_mut() {
-            Some(stdin) => stdin.write_all(pixels),
-            None => Ok(()),
-        };
-        if written.is_err() {
-            // The encoder stopped: say why.
-            self.stdin = None;
-            return self.wait();
+        self.frames += 1;
+        if self.stdin.as_mut().is_some_and(|stdin| stdin.write_all(pixels).is_ok()) {
+            return Ok(());
         }
-        Ok(())
+        // The encoder stopped: say why.
+        self.stdin = None;
+        self.wait()?;
+        bail!("ffmpeg failed: it stopped before frame {}. {}", self.frames, self.messages.read().trim())
     }
 
     /// Close the video and wait for the encoder to finish.
@@ -1522,11 +1563,9 @@ impl VideoWriter {
     }
 
     fn wait(&mut self) -> Result<()> {
-        let status = self.child.wait()?;
-        if !status.success() {
-            bail!("ffmpeg failed: {}", self.messages.read().trim());
-        }
-        Ok(())
+        let succeeded = self.child.wait()?.success();
+        let said = if self.one_by_one { self.said.read() } else { format!("frame={}", self.frames) };
+        check_encoded(&self.args, succeeded, &said, &self.messages.read(), self.frames)
     }
 
     /// Encode on another thread: `write` hands a frame over and returns at once while up to `frames` frames wait,

@@ -2120,7 +2120,7 @@ pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: im
     } else {
         // A video: decoded ahead on one thread and encoded on another, while the GPU does the effects.
         let given = if plain { Format::video(Packing::Yuv420p, Colour::VIDEO) } else { Format::RGBA };
-        let mut frames = read_frames(input, &FrameOptions { width: Some(width), height: Some(height), fps: Some(fps), yuv: plain, ..Default::default() })?.ahead(3);
+        let mut frames = read_frames(input, &FrameOptions { width: Some(width), height: Some(height), fps: Some(fps), yuv: plain, whole: true, ..Default::default() })?.ahead(3);
         let mut n = 0;
         while let Some(frame) = frames.next().transpose()? {
             show(draw(Picture::from_frame(&frame.pixels, width, height, &given)?, n, moment(frame.time))?)?;

@@ -18,6 +18,13 @@ path = "lib/joedit.rs"
 test = false
 doctest = false
 
+# An ffmpeg that goes wrong, for the tests.
+[[bin]]
+name = "bad-ffmpeg"
+path = "tests/common/bad_ffmpeg.rs"
+test = false
+doctest = false
+
 [dependencies]
 joedit = { path = "lib" }
 # What lib/joedit.rs names directly (the same versions as lib/Cargo.toml).

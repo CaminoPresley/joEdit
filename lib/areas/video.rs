@@ -1759,7 +1759,7 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     // Decoding and encoding run on their own threads, so decoding, blurring and encoding overlap.
     // (read_frames tone-maps HDR footage itself.)
     let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, ..Default::default() })?.behind(3);
-    let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), ..Default::default() })?.ahead(3);
+    let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), whole: true, ..Default::default() })?.ahead(3);
     let mut blurred = 0;
     for frame in frames {
         let mut frame = frame?;
