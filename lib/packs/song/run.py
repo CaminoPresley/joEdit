@@ -108,7 +108,12 @@ def light_handler():
     os.environ.setdefault("ACESTEP_MLX_VAE_FP16", "1")
 
     def failed(**_):
-        raise RuntimeError("the music model stopped (most likely out of memory: close other programs, or make a shorter song)")
+        # ACE-Step calls this while it handles the error that stopped MLX: that one is told.
+        error = sys.exc_info()[1]
+        reason = f"{type(error).__name__}: {error}"
+        if any(word in reason.lower() for word in ("memory", "malloc", "allocat")):
+            raise RuntimeError(f"the music model ran out of memory: close other programs, or make a shorter song ({reason})")
+        raise RuntimeError(f"the music model stopped ({reason})")
 
     class LightHandler(AceStepHandler):
         def _load_main_model_from_checkpoint(self, **options):
