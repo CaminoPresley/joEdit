@@ -584,12 +584,13 @@ pub fn beats(input: &str, beats_per_bar: u32) -> Result<Beats> {
     let strength = onset_strength(&data);
     // The model knows music, and finds the beat of recordings best. But in clicks and simple composed music, where the
     // loudness repeats exactly, it often hears half or twice the tempo, and is less sure of itself than in a song: there the
-    // loudness decides. (Measured on 80 recordings and 142 composed songs. Real songs of which it was that unsure repeat
-    // under 0.55; composed ones it got wrong repeat over 0.65.)
+    // loudness decides. (Measured on 80 recordings and 250 composed songs: recordings of which it was that unsure repeat
+    // under 0.55. Half the tempo is its usual mistake, so there it has to be surer.)
     let steady_pulse = pulse.as_ref().ok().filter(|pulse| pulse.bpm > 0.0 && pulse.tempo.is_empty());
     let exact = steady_pulse.filter(|pulse| {
         let repeats = repeats(&strength, 60.0 / pulse.bpm);
-        repeats >= 0.93 || repeats >= 0.6 && pulse.confidence >= 0.26 && sure < 0.967
+        let half = pulse.bpm * beat_length(&heard) / 60.0 > 1.03 && pulse.bpm <= 170.0 && repeats >= 0.7 && pulse.confidence >= 0.3;
+        repeats >= 0.93 || repeats >= 0.6 && pulse.confidence >= 0.26 && sure < if half { 0.98 } else { 0.967 }
     });
     let mut steady = steady_grid(&heard, &strength);
     // The model can also lose its way: beats that come and go while the loudness keeps a steady pulse.

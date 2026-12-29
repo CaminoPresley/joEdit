@@ -10,19 +10,43 @@ use crate::soundfont_math::SoundFontMath;
 pub(crate) struct RegionPair<'a> {
     pub(crate) preset: &'a PresetRegion,
     pub(crate) instrument: &'a InstrumentRegion,
+    // joEdit: what the modulators add to each generator for this note.
+    offsets: [f32; GeneratorType::COUNT],
 }
 
 impl<'a> RegionPair<'a> {
-    pub(crate) fn new(preset: &'a PresetRegion, instrument: &'a InstrumentRegion) -> Self {
-        Self { preset, instrument }
+    pub(crate) fn new(
+        preset: &'a PresetRegion,
+        instrument: &'a InstrumentRegion,
+        key: i32,
+        velocity: i32,
+    ) -> Self {
+        let mut offsets = [0_f32; GeneratorType::COUNT];
+        for modulator in instrument.modulators.iter().chain(&preset.modulators) {
+            offsets[modulator.destination()] += modulator.value(key, velocity);
+        }
+        Self { preset, instrument, offsets }
     }
 
     fn gs(&self, i: usize) -> i32 {
-        self.preset.gs[i] as i32 + self.instrument.gs[i] as i32
+        self.preset.gs[i] as i32 + self.instrument.gs[i] as i32 + self.offsets[i].round() as i32
     }
 
+    // joEdit: a modulator can move where a sample starts (softer notes skip some of its attack).
     pub(crate) fn get_sample_start(&self) -> i32 {
-        self.instrument.get_sample_start()
+        let start = self.instrument.get_sample_start();
+        let offset = 32768_f32 * self.offsets[GeneratorType::START_ADDRESS_COARSE_OFFSET as usize]
+            + self.offsets[GeneratorType::START_ADDRESS_OFFSET as usize];
+        if offset == 0_f32 {
+            return start;
+        }
+        let end = self.instrument.get_sample_end();
+        start.saturating_add(offset as i32).min(end - 1).max(self.instrument.sample_start)
+    }
+
+    // joEdit: how much quieter the modulators make this note, in dB (its velocity, by the SoundFont's own curve).
+    pub(crate) fn get_modulated_attenuation(&self) -> f32 {
+        0.1_f32 * self.offsets[GeneratorType::INITIAL_ATTENUATION as usize]
     }
 
     pub(crate) fn get_sample_end(&self) -> i32 {
@@ -206,7 +230,8 @@ impl<'a> RegionPair<'a> {
     }
 
     pub(crate) fn get_initial_attenuation(&self) -> f32 {
-        0.1_f32 * self.gs(GeneratorType::INITIAL_ATTENUATION as usize) as f32
+        let i = GeneratorType::INITIAL_ATTENUATION as usize;
+        0.1_f32 * (self.preset.gs[i] as i32 + self.instrument.gs[i] as i32) as f32
     }
 
     pub(crate) fn get_coarse_tune(&self) -> i32 {

@@ -326,6 +326,19 @@ fn a_movie_can_use_composed_music_and_cut_on_its_beat() {
 }
 
 #[test]
+fn a_movie_with_more_tracks_than_a_mid_file_holds_renders_again_from_its_cache() {
+    let tracks: Vec<Value> = (0..16).map(|n| json!({ "instrument": "pluck", "notes": [[50 + n, 0, 1]] })).collect();
+    write_json("dense16.json", &json!({ "tempo": 120, "bars": 2, "tracks": tracks }));
+    write_json(
+        "movie16.json",
+        &json!({ "size": "128x128", "fps": 24, "beatSync": true, "music": { "score": "dense16.json" }, "scenes": [{ "color": "red", "duration": 1.1 }, { "color": "blue", "duration": 1.4 }] }),
+    );
+    let first = ok_json(&["movie", "render", &file("movie16.json"), &file("movie16.wav")]);
+    let again = ok_json(&["movie", "render", &file("movie16.json"), &file("movie16-again.wav")]);
+    assert_eq!(first["duration"], again["duration"]);
+}
+
+#[test]
 fn review_hears_a_flat_mono_abrupt_track_and_says_how_to_fix_it() {
     fs::create_dir_all(&*DIR).unwrap();
     // 24 seconds of the same mono chord at one level, cut off at full volume.
@@ -490,13 +503,15 @@ fn sounds_a_score_can_play_with_musescore_general_or_any_soundfont_file() {
 // ---------- Small SoundFonts made by the tests ----------
 
 // One sample of a test SoundFont: its bytes in the sample data, whether they are Ogg Vorbis, how many 16-bit numbers
-// a PCM sample has, its loop (from the sample's start, or none) and the keys it plays.
+// a PCM sample has, its loop (from the sample's start, or none), the keys it plays and its exclusive class (a note of
+// one class stops the others of it, like a hi-hat; 0 = none).
 struct TestSample {
     data: Vec<u8>,
     vorbis: bool,
     frames: u32,
     looped: Option<(u32, u32)>,
     keys: (u8, u8),
+    class: u16,
 }
 
 // A RIFF chunk: id, size, data (padded to an even size).
@@ -527,6 +542,11 @@ fn name20(name: &str) -> Vec<u8> {
 // each sample on its keys. Like MuseScore's .sf3 files, a Vorbis sample's start and end count bytes and its loop counts
 // from its start; a PCM sample counts 16-bit numbers from the data's start, its loop too.
 fn test_soundfont(samples: &[TestSample]) -> Vec<u8> {
+    soundfont_with(samples, &[(0, samples.len() as u16)])
+}
+
+// The same with more presets, all in bank 0: each one's program and how many of the samples are its own (in order).
+fn soundfont_with(samples: &[TestSample], presets: &[(u16, u16)]) -> Vec<u8> {
     let sf3 = samples.iter().any(|s| s.vorbis);
     let (mut smpl, mut shdr, mut igen, mut ibag) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let u16s = |values: &[u16]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
@@ -549,30 +569,44 @@ fn test_soundfont(samples: &[TestSample]) -> Vec<u8> {
         if sample.looped.is_some() {
             igen.extend(u16s(&[54, 1])); // loop while held
         }
+        if sample.class != 0 {
+            igen.extend(u16s(&[57, sample.class]));
+        }
         igen.extend(u16s(&[53, n as u16])); // the sample
     }
     shdr.extend(name20("EOS"));
     shdr.extend([0u8; 26]);
     ibag.extend(u16s(&[(igen.len() / 4) as u16, 0]));
     igen.extend([0u8; 4]);
-    let mut phdr = name20("Piano");
-    phdr.extend(u16s(&[0, 0, 0]));
-    phdr.extend([0u8; 12]);
+    // Each preset has one zone, which names its instrument.
+    let (mut phdr, mut inst, mut pbag, mut pgen) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut first = 0;
+    for (n, (program, own)) in (0u16..).zip(presets) {
+        phdr.extend(name20(&format!("Preset{n}")));
+        phdr.extend(u16s(&[*program, 0, n]));
+        phdr.extend([0u8; 12]);
+        inst.extend(name20(&format!("Tone{n}")));
+        inst.extend(u16s(&[first]));
+        pbag.extend([n, 0]);
+        pgen.extend([41, n]);
+        first += own;
+    }
+    let count = presets.len() as u16;
     phdr.extend(name20("EOP"));
-    phdr.extend(u16s(&[0, 0, 1]));
+    phdr.extend(u16s(&[0, 0, count]));
     phdr.extend([0u8; 12]);
-    let mut inst = name20("Tone");
-    inst.extend(u16s(&[0]));
     inst.extend(name20("EOI"));
-    inst.extend(u16s(&[samples.len() as u16]));
+    inst.extend(u16s(&[first]));
+    pbag.extend([count, 0]);
+    pgen.extend([0, 0]);
     let info = list(b"INFO", &[chunk(b"ifil", &u16s(&[if sf3 { 3 } else { 2 }, 1])), chunk(b"isng", b"EMU8000\0"), chunk(b"INAM", b"Test\0\0")]);
     let pdta = list(
         b"pdta",
         &[
             chunk(b"phdr", &phdr),
-            chunk(b"pbag", &u16s(&[0, 0, 1, 0])),
+            chunk(b"pbag", &u16s(&pbag)),
             chunk(b"pmod", &[0u8; 10]),
-            chunk(b"pgen", &u16s(&[41, 0, 0, 0])), // the instrument
+            chunk(b"pgen", &u16s(&pgen)),
             chunk(b"inst", &inst),
             chunk(b"ibag", &ibag),
             chunk(b"imod", &[0u8; 10]),
@@ -604,8 +638,8 @@ fn an_sf3_with_both_pcm_and_vorbis_samples_plays_both() {
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=441:sample_rate=22050:duration=1", "-ac", "1", "-c:a", "libvorbis", &file("tone.ogg")]);
     let ogg = fs::read(file("tone.ogg")).unwrap();
     let samples = [
-        TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 63) },
-        TestSample { data: ogg, vorbis: true, frames: 0, looped: None, keys: (64, 127) },
+        TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 63), class: 0 },
+        TestSample { data: ogg, vorbis: true, frames: 0, looped: None, keys: (64, 127), class: 0 },
     ];
     fs::create_dir_all(&*DIR).unwrap();
     fs::write(file("mixed.sf3"), test_soundfont(&samples)).unwrap();
@@ -618,10 +652,206 @@ fn an_sf3_with_both_pcm_and_vorbis_samples_plays_both() {
 }
 
 #[test]
+fn an_sf3_with_two_presets_on_one_number_plays() {
+    // Only the samples a score needs are unpacked, so the loader and the player must choose the same preset: of two with
+    // the same number, and in place of a program the file does not have.
+    let tones: Vec<TestSample> = [441, 882, 1323]
+        .iter()
+        .map(|hz| {
+            let ogg = file(&format!("tone-{hz}.ogg"));
+            run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("sine=frequency={hz}:sample_rate=22050:duration=1"), "-ac", "1", "-c:a", "libvorbis", &ogg]);
+            TestSample { data: fs::read(ogg).unwrap(), vorbis: true, frames: 0, looped: None, keys: (0, 127), class: 0 }
+        })
+        .collect();
+    for (name, programs) in [("twice", [0, 0, 5]), ("missing", [9, 3, 3])] {
+        fs::write(file("presets.sf3"), soundfont_with(&tones, &programs.map(|p| (p, 1)))).unwrap();
+        for instrument in ["piano", "flute"] {
+            write_json("presets.json", &json!({ "tempo": 120, "feel": "exact", "sounds": file("presets.sf3"), "tracks": [{ "instrument": instrument, "notes": [["A4", 0, 1]] }] }));
+            ok(&["music", "compose", &file("presets.json"), &file("presets.wav")]);
+            let level = loudness_between(&file("presets.wav"), 0.05, 0.45, "presets-part.wav");
+            assert!(level > -40.0, "{name}, {instrument}: {level} dB");
+        }
+    }
+}
+
+#[test]
+fn a_note_stops_the_others_of_its_class_even_on_the_same_step() {
+    // Like a closed and an open hi-hat: keys up to 63 play a sine at 441 Hz (root A4), the others a stereo pair in the
+    // same class: two samples, two octaves apart, that belong to one note.
+    let tone = |step: usize| sine_pcm(22050 * step as u32).chunks_exact(2).step_by(step).flatten().copied().collect::<Vec<u8>>();
+    let sample = |step: usize, keys: (u8, u8)| TestSample { data: tone(step), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys, class: 1 };
+    fs::create_dir_all(&*DIR).unwrap();
+    fs::write(file("class.sf2"), test_soundfont(&[sample(1, (0, 63)), sample(1, (64, 127)), sample(4, (64, 127))])).unwrap();
+    // How loud the sounds with these notes are at the pitch of the low note (C4) and at both of the high one (C5).
+    let levels = |notes: Value| -> Vec<f64> {
+        write_json("class.json", &json!({ "tempo": 120, "bars": 1, "feel": "exact", "space": false, "sounds": file("class.sf2"), "tracks": [{ "instrument": "piano", "notes": notes }] }));
+        ok(&["music", "compose", &file("class.json"), &file("class.wav")]);
+        let sound = sound::decode(&file("class.wav"), 0.0, None).unwrap().remove(0);
+        let part = &sound[24000..62000]; // 0.5 to 1.3 s
+        let c4 = 441.0 * 2f64.powf(-9.0 / 12.0);
+        [c4, 2.0 * c4, 8.0 * c4]
+            .iter()
+            .map(|hz| {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (i, v) in part.iter().enumerate() {
+                    let (sin, cos) = (i as f64 * hz * std::f64::consts::TAU / 48000.0).sin_cos();
+                    re += f64::from(*v) * cos;
+                    im += f64::from(*v) * sin;
+                }
+                20.0 * (2.0 * re.hypot(im) / part.len() as f64).max(1e-9).log10()
+            })
+            .collect()
+    };
+    let pair = levels(json!([["C5", 0, 4]]));
+    assert!(pair[1] > -40.0 && pair[2] > -40.0, "both voices of one note sound: {pair:?}");
+    let together = levels(json!([["C4", 0, 4], ["C5", 0, 4]]));
+    let (low, high) = (together[0], together[1].max(together[2]));
+    assert!((low - high).abs() > 30.0, "only one of two notes on one step rings: {together:?}");
+}
+
+#[test]
+fn a_compose_that_fails_keeps_the_stems_it_found() {
+    let score = |note: &str| json!({ "tempo": 120, "bars": 1, "space": false, "tracks": [{ "instrument": "pluck", "notes": [[note, 0, 1]] }] });
+    write_json("stems-before.json", &score("A4"));
+    write_json("stems-after.json", &score("C5"));
+    let kept = file("stems-kept");
+    ok(&["music", "compose", &file("stems-before.json"), &file("stems-before.wav"), "--stems", &kept]);
+    let read = |folder: &str| -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(folder).unwrap().map(|f| f.unwrap()).map(|f| (f.file_name().to_string_lossy().into_owned(), fs::read(f.path()).unwrap())).collect();
+        files.sort();
+        files
+    };
+    let before = read(&kept);
+    // The master cannot be written: its folder is not there.
+    let (score, output) = (file("stems-after.json"), file("no-such-folder/failed.wav"));
+    assert!(music::compose(&score, &output, Some(&kept)).is_err());
+    assert!(read(&kept) == before, "the old stems and stems.json are as they were, and nothing else is there");
+    let new = file("stems-new");
+    assert!(music::compose(&score, &output, Some(&new)).is_err());
+    assert!(!std::path::Path::new(&new).exists(), "no folder is left behind");
+    // One that works replaces them.
+    ok(&["music", "compose", &score, &file("stems-after.wav"), "--stems", &kept]);
+    let after = read(&kept);
+    assert_eq!(after.iter().map(|f| &f.0).collect::<Vec<_>>(), before.iter().map(|f| &f.0).collect::<Vec<_>>());
+    assert!(after[0].1 != before[0].1, "the new stem is there");
+}
+
+// Every file in a folder with its bytes, in order of name.
+fn files_in(folder: &str) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(folder).unwrap().map(|f| f.unwrap()).filter(|f| f.path().is_file()).map(|f| (f.file_name().to_string_lossy().into_owned(), fs::read(f.path()).unwrap())).collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn a_master_or_a_stem_that_cannot_be_replaced_leaves_the_old_song_whole() {
+    let score = |note: &str| json!({ "tempo": 120, "bars": 1, "space": false, "tracks": [{ "instrument": "pluck", "notes": [[note, 0, 1]] }, { "instrument": "pluck", "notes": [[note, 1, 1]] }] });
+    write_json("swap-before.json", &score("A4"));
+    write_json("swap-after.json", &score("C5"));
+    let compose = |score: &str, song: &str, stems: &str| cli(&["music", "compose", &file(score), song, "--stems", stems]);
+    // What stands where the master, the second stem or stems.json belongs can't be replaced: a folder on every system,
+    // on a Mac a locked file too.
+    for blocked in ["song.wav", "stems/2-pluck.wav", "stems/stems.json"] {
+        for locked in [false, true] {
+            if locked && !cfg!(target_os = "macos") {
+                continue;
+            }
+            let home = file(&format!("swap-{}-{locked}", blocked.replace('/', "-")));
+            let (song, stems, blocked) = (format!("{home}/song.wav"), format!("{home}/stems"), format!("{home}/{blocked}"));
+            fs::create_dir_all(&home).unwrap();
+            assert_eq!(compose("swap-before.json", &song, &stems).code, 0);
+            let lock = |flag: &str| assert!(std::process::Command::new("chflags").args([flag, &blocked]).status().unwrap().success());
+            if locked {
+                lock("uchg");
+            } else {
+                fs::remove_file(&blocked).unwrap();
+                fs::create_dir(&blocked).unwrap();
+            }
+            let before = (files_in(&home), files_in(&stems));
+            let failed = compose("swap-after.json", &song, &stems);
+            let after = (files_in(&home), files_in(&stems));
+            if locked {
+                lock("nouchg");
+            } else {
+                fs::remove_dir(&blocked).unwrap();
+            }
+            assert_ne!(failed.code, 0, "{blocked}");
+            assert!(before == after, "{blocked}, locked {locked}: every file is as it was, and none was added: {:?}", after.1.iter().map(|f| &f.0).collect::<Vec<_>>());
+            // Free again, everything is replaced and nothing is left behind.
+            assert_eq!(compose("swap-after.json", &song, &stems).code, 0);
+            assert_eq!(fs::read_dir(&home).unwrap().count(), 2);
+            assert_eq!(files_in(&stems).iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["1-pluck.wav", "2-pluck.wav", "delay.wav", "stems.json"]);
+        }
+    }
+}
+
+#[test]
+fn a_song_is_never_written_over_one_of_its_stems() {
+    let score = json!({ "tempo": 120, "bars": 1, "space": false, "tracks": [{ "instrument": "pluck", "notes": [["A4", 0, 1]] }] });
+    write_json("over.json", &score);
+    let stems = file("over-parts");
+    let song = format!("{stems}/1-pluck.wav");
+    let refused = cli(&["music", "compose", &file("over.json"), &song, "--stems", &stems]);
+    assert!(refused.code != 0 && refused.stderr.contains("would be the same file"), "{}", refused.stderr);
+    assert!(files_in(&stems).is_empty());
+    // Beside its stems, under a name of its own, it is fine.
+    ok(&["music", "compose", &file("over.json"), &format!("{stems}/song.wav"), "--stems", &stems]);
+}
+
+#[test]
+fn of_two_drum_machine_hats_on_one_step_only_the_later_one_in_the_pattern_sounds() {
+    let loudness = |hats: Value, name: &str| {
+        let drums = |kit: &str| json!({ "kit": kit, "pattern": hats, "fills": false, "crash": false });
+        ["synth", "synth808"].map(|kit| {
+            write_json("machine-hats.json", &json!({ "tempo": 120, "bars": 1, "feel": "exact", "space": false, "master": false, "tail": 0, "ending": "cut", "drums": drums(kit) }));
+            ok(&["music", "compose", &file("machine-hats.json"), &file(name)]);
+            loudness_between(&file(name), 0.3, 0.5, "machine-hats-part.wav")
+        })
+    };
+    let step = "x...............";
+    for level in loudness(json!({ "openhat": step, "hat": step }), "machine-closed.wav") {
+        assert!(level < -80.0, "the closed hat stops the open one: {level} dB");
+    }
+    // The styles write the open hat last, so it is the one heard.
+    for level in loudness(json!({ "hat": step, "openhat": step }), "machine-open.wav") {
+        assert!(level > -50.0, "the open hat rings: {level} dB");
+    }
+}
+
+#[test]
+fn a_song_mended_in_the_middle_is_the_original_everywhere_else() {
+    // A quiet original and a take made from it at -14 LUFS, as the song pack does: louder, and other music from 3 to 5 s.
+    fs::create_dir_all(&*DIR).unwrap();
+    let make = |name: &str, volume: f64, middle: f64| {
+        let tone = |hz: f64| format!("0.4*sin(2*PI*{hz}*t)*(0.7+0.3*sin(2*PI*2*t))");
+        let sound = format!("aevalsrc=exprs='{volume}*if(between(t,3,5),{},{})':s=48000:d=8", tone(middle), tone(330.0));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &sound, "-ac", "2", "-c:a", "pcm_s16le", &file(name)]);
+    };
+    make("mend-original.wav", 0.1, 330.0);
+    make("mend-source.wav", 1.0, 330.0);
+    make("mend-take.wav", 1.0, 440.0);
+    music::splice(&file("mend-original.wav"), &file("mend-source.wav"), &file("mend-take.wav"), 3.0, 5.0, &file("mended.wav")).unwrap();
+    let samples = |name: &str| sound::decode(&file(name), 0.0, None).unwrap().remove(0);
+    let (old, new) = (samples("mend-original.wav"), samples("mended.wav"));
+    assert_eq!(old.len(), new.len());
+    let (from, to) = (132_000, 252_000); // 3 s and 5 s, with a quarter of a second of crossfade outside each
+    assert!(old[..from] == new[..from] && old[to + 1..] == new[to + 1..], "the samples outside the part are the original's");
+    // The part has the original's level, and so do the seams (the two play the same there).
+    let level = |sound: &[f32], from: f64, to: f64| {
+        let part = &sound[(from * 48000.0) as usize..(to * 48000.0) as usize];
+        10.0 * (part.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / part.len() as f64).log10()
+    };
+    for (from, to) in [(2.75, 3.0), (3.5, 4.5), (5.0, 5.25)] {
+        let off = level(&new, from, to) - level(&old, from, to);
+        assert!(off.abs() < 0.3, "{from} to {to} s is {off:.2} dB off");
+    }
+}
+
+#[test]
 fn many_notes_at_once_never_cut_a_sounding_note() {
     // One note held from the start; then 300 more at once (rustysynth alone stops the oldest note after 256).
     fs::create_dir_all(&*DIR).unwrap();
-    let samples = [TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 127) }];
+    let samples = [TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 127), class: 0 }];
     fs::write(file("tone.sf2"), test_soundfont(&samples)).unwrap();
     let mut tracks = vec![json!({ "instrument": "piano", "notes": [[60, 0, 12]] })];
     for track in 0..4 {
@@ -1353,7 +1583,7 @@ fn electronic_styles_play_a_synthesized_drum_machine() {
     // House, trap, EDM, drum & bass, synthwave and R&B ran on General MIDI kits. With a SoundFont that only has a
     // 441 Hz tone, the drums show which they use: the drum machine has a deep kick and bright hats, not the tone.
     fs::create_dir_all(&*DIR).unwrap();
-    let samples = [TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 127) }];
+    let samples = [TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 127), class: 0 }];
     fs::write(file("kit-tone.sf2"), test_soundfont(&samples)).unwrap();
     for style in ["house", "trap"] {
         write_json("kit.json", &json!({ "tempo": 124, "bars": 4, "key": "F minor", "sounds": file("kit-tone.sf2"), "master": false, "space": false, "drums": { "style": style } }));
@@ -1468,7 +1698,7 @@ fn the_ballad_bass_rocks_within_the_octave() {
 fn keys_double_a_hair_apart_and_the_result_says_what_plays_twice() {
     // Doubled keys and organs were detuned 8 cents apart (an out-of-tune keyboard); now 2 cents, guitars and pads more.
     fs::create_dir_all(&*DIR).unwrap();
-    let samples = [TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 127) }];
+    let samples = [TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 127), class: 0 }];
     fs::write(file("double-tone.sf2"), test_soundfont(&samples)).unwrap();
     write_json("keys-double.json", &json!({ "tempo": 120, "feel": "exact", "master": false, "space": false, "sounds": file("double-tone.sf2"), "tracks": [{ "instrument": "piano", "role": "pad", "notes": [[69, 0, 8]] }] }));
     let result = ok_json(&["music", "compose", &file("keys-double.json"), &file("keys-double.wav"), "--stems", &file("keys-double")]);
@@ -1541,6 +1771,22 @@ fn review_hears_the_old_slop_a_melody_on_the_beat_and_a_buried_one() {
 }
 
 #[test]
+fn review_names_only_what_the_guide_says_of_the_starters() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
+    // R&B and trap were nearly mono; the others are how their instruments sound and play, and the guide says so.
+    for (name, expected) in [("rnb", ""), ("trap", ""), ("ambient", "harsh 2-4 kHz"), ("folk", "harsh 2-4 kHz"), ("ballad", "no air"), ("orchestral", "no air"), ("synthwave", "the bass and kick rarely land together")] {
+        let (score, song, stems) = (file(&format!("named-{name}.json")), file(&format!("named-{name}.wav")), file(&format!("named-{name}")));
+        ok(&["music", "starter", name, &score]);
+        ok(&["music", "compose", &score, &song, "--stems", &stems]);
+        let review = ok_json(&["music", "review", &song, "--genre", name, "--stems", &stems]);
+        let problems: Vec<&str> = review["issues"].as_array().unwrap().iter().map(|i| i["problem"].as_str().unwrap()).collect();
+        assert!(problems.iter().all(|p| !expected.is_empty() && p.starts_with(expected)), "{name}: {problems:?}");
+    }
+}
+
+#[test]
 fn takes_keeps_every_take_to_choose_from() {
     if !has_pack("song") {
         return skip("song pack not installed");
@@ -1554,4 +1800,43 @@ fn takes_keeps_every_take_to_choose_from() {
         assert!(take.get("score").is_none() && take["mix"].is_array() && take["music"].is_array(), "{take}");
     }
     assert!(fs::metadata(file("takes.wav")).is_ok() && result["choose"].as_str().unwrap().contains("listen"));
+}
+
+#[test]
+fn a_harder_note_is_brighter_not_only_louder() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
+    // The sounds' own answer to velocity was not read: a soft trumpet was a loud one turned down.
+    let notes = json!([["A4", 0, 2, 40], ["A4", 4, 2, 120]]);
+    write_json("touch.json", &json!({ "tempo": 120, "feel": "exact", "master": false, "space": false, "tracks": [{ "instrument": "trumpet", "notes": notes }, { "instrument": "pluck", "notes": notes }] }));
+    ok(&["music", "compose", &file("touch.json"), &file("touch.wav"), "--stems", &file("touch-stems")]);
+    for stem in ["1-trumpet", "2-pluck"] {
+        let sound = sound::decode(&file(&format!("touch-stems/{stem}.wav")), 0.0, None).unwrap().remove(0);
+        // Loudness, and how fast the wave moves for its size (more top end moves faster), of the quarter second at `from`.
+        let hear = |from: usize| -> (f64, f64) {
+            let note = &sound[from * 48000..from * 48000 + 12000];
+            let power: f64 = note.iter().map(|&x| f64::from(x).powi(2)).sum();
+            let moves: f64 = note.windows(2).map(|w| f64::from(w[1] - w[0]).powi(2)).sum();
+            (10.0 * power.log10(), (moves / power).sqrt())
+        };
+        let (soft, hard) = (hear(0), hear(2));
+        assert!(hard.0 > soft.0 + 6.0, "{stem}: {soft:?} {hard:?}");
+        assert!(hard.1 > soft.1 * 1.1, "{stem}: {soft:?} {hard:?}");
+    }
+}
+
+#[test]
+fn drum_machine_sounds_ring_out_instead_of_being_cut() {
+    // The 909 kick stopped at -13 dB and the 808 at -15 dB: a click at the end of every kick.
+    for kit in ["synth", "synth808"] {
+        let drums = json!({ "kit": kit, "pattern": { "kick": "x..............." }, "crash": false });
+        write_json("ring.json", &json!({ "tempo": 60, "bars": 1, "feel": "exact", "space": false, "ending": "cut", "tail": 0, "master": false, "drums": drums }));
+        ok(&["music", "compose", &file("ring.json"), &file("ring.wav")]);
+        let kick = sound::decode(&file("ring.wav"), 0.0, None).unwrap().remove(0);
+        let level = |part: &[f32]| part.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let last = kick.iter().rposition(|x| x.abs() > 0.0001).unwrap();
+        let end = 20.0 * (level(&kick[last.saturating_sub(960)..=last]) / level(&kick)).log10();
+        assert!(end < -45.0, "{kit}: the kick stops at {end:.1} dB");
+    }
 }
