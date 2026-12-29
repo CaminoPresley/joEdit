@@ -409,6 +409,18 @@ fn scenes_finds_a_dissolve_and_no_cut_in_a_flash() {
 }
 
 #[test]
+fn a_quick_zoom_is_no_cut() {
+    setup();
+    // One picture: a second still, half a second in which it gets 2.5 times as big, and a second still.
+    let part = "clip((on/30-1)/0.5\\,0\\,1)";
+    let zoom = format!("zoompan=z='pow(2.5\\,{part}*{part}*(3-2*{part}))':x='(iw-iw/zoom)*0.4':y='(ih-ih/zoom)*0.6':d=75:s=640x360:fps=30,format=yuv420p");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080", "-frames:v", "1", &file("zoom.png")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("zoom.png"), "-vf", &zoom, &file("zoom.mp4")]);
+    let found = ok_json(&["look", "scenes", &file("zoom.mp4")]);
+    assert_eq!(found["count"], 0, "{found}");
+}
+
+#[test]
 fn scenes_keeps_both_cuts_around_a_short_card() {
     setup();
     // Blue for 0.28 s: a player shows it as a picture of its own, not as the middle of a transition.

@@ -565,6 +565,87 @@ struct Blend {
     last: usize,
     middle: usize,
     change: f64, // how different the two pictures are
+    zoom: Option<bool>, // it is one picture that zooms, not a blend (None: not looked at yet)
+}
+
+// How much bigger or smaller the second of two pictures close in time is.
+struct Zoom {
+    scale: f64,     // 1: the same size
+    explained: f64, // how much of the difference between the two it explains, 0..1 (0: it does not grow around a point in it)
+}
+
+// The zoom, and the move across and down that goes with it, that make the first picture (`columns` wide) most like the second.
+fn best_zoom(a: &[f32], b: &[f32], columns: usize) -> Zoom {
+    if a.len() < 12 * columns {
+        return Zoom { scale: 1.0, explained: 0.0 }; // too thin to tell
+    }
+    // Half the size first, which finds the big moves; then what is left of them.
+    let small = |light: &[f32], columns: usize| -> Vec<f32> {
+        let at = |x: usize, y: usize| light[y * columns + x];
+        let rows = light.len() / columns;
+        (0..rows / 2 * 2).step_by(2).flat_map(|y| (0..columns / 2 * 2).step_by(2).map(move |x| (at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1)) / 4.0)).collect()
+    };
+    let half = (small(a, columns), small(b, columns), columns / 2);
+    let quarter = (small(&half.0, half.2), small(&half.1, half.2), half.2 / 2);
+    let mut found = [0.0, 0.0, 1.0]; // across and down (parts of the width), and the scale around the middle
+    let mut explained = 0.0;
+    for (a, b, columns) in [&quarter, &half, &(a.to_vec(), b.to_vec(), columns)] {
+        let (width, rows) = (*columns as f64, a.len() / columns);
+        let middle = [(width - 1.0) / 2.0, (rows as f64 - 1.0) / 2.0];
+        // The first picture at a place of the second one (None: outside of it).
+        let moved = |x: usize, y: usize, by: &[f64; 3]| -> Option<f64> {
+            let u = middle[0] + (x as f64 - middle[0]) * by[2] + by[0] * width;
+            let v = middle[1] + (y as f64 - middle[1]) * by[2] + by[1] * width;
+            if u < 0.0 || v < 0.0 || u >= width - 1.0 || v >= rows as f64 - 1.0 {
+                return None;
+            }
+            let (left, top) = (u as usize, v as usize);
+            let (right, below) = (u - left as f64, v - top as f64);
+            let at = |x: usize, y: usize| f64::from(a[y * columns + x]);
+            Some((at(left, top) * (1.0 - right) + at(left + 1, top) * right) * (1.0 - below) + (at(left, top + 1) * (1.0 - right) + at(left + 1, top + 1) * right) * below)
+        };
+        for round in 0..=4 {
+            // Least squares: the products of the three slopes and of what is left, each with each.
+            let mut sums = [[0.0f64; 4]; 4];
+            let mut before = 0.0;
+            for y in 1..rows - 1 {
+                for x in 1..columns - 1 {
+                    let near = [moved(x, y, &found), moved(x + 1, y, &found), moved(x - 1, y, &found), moved(x, y + 1, &found), moved(x, y - 1, &found)];
+                    let [Some(here), Some(right), Some(left), Some(below), Some(above)] = near else { continue };
+                    let (across, down) = ((right - left) / 2.0 / found[2], (below - above) / 2.0 / found[2]);
+                    let second = f64::from(b[y * columns + x]);
+                    let values = [across * width, down * width, across * (x as f64 - middle[0]) + down * (y as f64 - middle[1]), second - here];
+                    before += (second - f64::from(a[y * columns + x])).powi(2);
+                    for (row, one) in sums.iter_mut().zip(values) {
+                        for (sum, two) in row.iter_mut().zip(values) {
+                            *sum += one * two;
+                        }
+                    }
+                }
+            }
+            explained = if before > 0.0 { 1.0 - sums[3][3] / before } else { 0.0 };
+            if round == 4 {
+                break;
+            }
+            // Gauss: each unknown goes out of the equations after it, then the last one is known first.
+            for n in 0..3 {
+                let row = sums[n];
+                for other in sums.iter_mut().take(3).skip(n + 1) {
+                    let part = other[n] / row[n].max(1e-9);
+                    other.iter_mut().zip(row).for_each(|(sum, value)| *sum -= part * value);
+                }
+            }
+            let mut better = [0.0; 3];
+            for n in (0..3).rev() {
+                let known: f64 = (n + 1..3).map(|k| sums[n][k] * better[k]).sum();
+                better[n] = (sums[n][3] - known) / sums[n][n].max(1e-9);
+                found[n] += better[n].clamp(-0.2, 0.2);
+            }
+            found[2] = found[2].clamp(0.33, 3.0);
+        }
+    }
+    let inside = found[0].abs().max(found[1].abs()) < 0.6 * (found[2] - 1.0).abs(); // the point that stays in place
+    Zoom { scale: found[2], explained: if inside { explained.max(0.0) } else { 0.0 } }
 }
 
 // True when two pictures hold nearly the same tones, wherever they are.
@@ -608,6 +689,7 @@ struct CutMeter {
     held: HashSet<(usize, usize)>,                 // two sudden frames close together with one picture between them: a short shot
     flashes: Vec<(usize, usize)>,                  // the first frame of a flash, and the first after it
     blends: Vec<Blend>,
+    fps: f64,
     step: usize,  // frames in about 1/25 s
     short: usize, // frames in about 0.45 s, the longest fast transition
 }
@@ -617,6 +699,7 @@ impl CutMeter {
     const MAYBE_CUT: f32 = 0.1;
     const HELD: f32 = 0.3; // how different the first and last frame of a short shot may be
     const LONGEST: usize = 24; // frames of a transition: longer is a scene that moves
+    const AROUND: usize = 15; // steps before and after the middle of a blend that are looked at for a zoom
     const BLENDS: [usize; 8] = [6, 8, 11, 15, 20, 26, 33, 42]; // the lengths of a slow change that are tried, in steps
 
     fn new(fps: f64) -> CutMeter {
@@ -629,6 +712,7 @@ impl CutMeter {
             held: HashSet::new(),
             flashes: Vec::new(),
             blends: Vec::new(),
+            fps,
             step: (fps / 25.0).round().max(1.0) as usize,
             short: (fps * 0.45).round() as usize,
         }
@@ -669,6 +753,10 @@ impl CutMeter {
         }
         self.look_for_a_flash();
         self.look_for_a_blend();
+        let ready = self.blends.last().filter(|blend| blend.zoom.is_none() && self.changes.len() >= blend.middle + Self::AROUND * self.step).map(|blend| self.zooms(blend.middle));
+        if let Some(blend) = self.blends.last_mut().filter(|_| ready.is_some()) {
+            blend.zoom = ready;
+        }
     }
 
     // The same picture as a few frames ago, with only light between them.
@@ -742,7 +830,7 @@ impl CutMeter {
                 let half = left.iter().position(|v| *v < 0.5).unwrap_or(1).max(1);
                 let part = (half - 1) as f32 + (left[half - 1] - 0.5) / (left[half - 1] - left[half]).max(1e-6);
                 let first = frame - long;
-                best = Some(Blend { first, last: frame, middle: first + (part * long as f32 / (points + 1) as f32).round() as usize, change });
+                best = Some(Blend { first, last: frame, middle: first + (part * long as f32 / (points + 1) as f32).round() as usize, change, zoom: None });
             }
         }
         let Some(found) = best else { return };
@@ -755,6 +843,27 @@ impl CutMeter {
             }
             _ => self.blends.push(found),
         }
+    }
+
+    // Is what looked like a blend around this frame one picture that a camera or a screen zooms into or out of? Then nearly all
+    // that changes from frame to frame is the picture growing or shrinking around a point in it. In a blend nothing moves
+    // like that, and a picture that slides over another one does not grow.
+    fn zooms(&self, middle: usize) -> bool {
+        const EXPLAINED: f64 = 0.85;
+        const FASTEST: std::ops::Range<f64> = 1.25..7.0; // how much bigger or smaller it gets: 1.25 is 125% a second
+        let start = self.changes.len() + 1 - self.recent.len(); // the number of the first frame that is still here
+        let from = middle.saturating_sub(Self::AROUND * self.step).max(start) - start;
+        let to = (middle + Self::AROUND * self.step - start).min(self.recent.len() - 1);
+        let (mut all, mut explained, mut fastest) = (0.0, 0.0, 0.0f64);
+        for n in (from + self.step..=to).step_by(self.step) {
+            let (a, b) = (&self.recent[n - self.step].small.light, &self.recent[n].small.light);
+            let change: f64 = a.iter().zip(b).map(|(a, b)| f64::from((a - b).powi(2))).sum();
+            let zoom = best_zoom(a, b, SMALL);
+            all += change;
+            explained += change * zoom.explained;
+            fastest = fastest.max(zoom.scale.ln().abs());
+        }
+        explained > EXPLAINED * all && FASTEST.contains(&(fastest * self.fps / self.step as f64))
     }
 
     // How suddenly the picture becomes another one at a frame (counted from 0): about 0 inside a shot, up to 1 at a cut.
@@ -787,7 +896,7 @@ impl CutMeter {
             }
         }
         // A blend that touches one of these is the same change, seen again.
-        for blend in self.blends.iter().filter(|blend| blend.change * 1.35 >= threshold) {
+        for blend in self.blends.iter().filter(|blend| blend.change * 1.35 >= threshold && !blend.zoom.unwrap_or_else(|| self.zooms(blend.middle))) {
             if !merged.iter().any(|(first, last)| blend.first <= *last && *first <= blend.last + 1) {
                 merged.push((blend.middle, blend.middle));
             }
