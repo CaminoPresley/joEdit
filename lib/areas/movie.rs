@@ -495,7 +495,7 @@ const LAYER_KEYS: &[&str] = &[
 const KEY_VALUES: &[&str] = &["x", "y", "width", "scale", "rotate", "opacity", "amount"];
 const FX_KEYS: &[&str] = &["effect", "set", "amount", "lut", "keys"];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 12; // bump to throw away old cached parts after changing how films are drawn
+const CACHE_VERSION: u32 = 13; // bump to throw away old cached parts after changing how films are drawn
 
 // Flat moves (Ken Burns) and 2.5D moves that use the picture's depth.
 fn image_motions() -> Vec<String> {
@@ -1842,7 +1842,7 @@ fn writer_args(output: &str, count: i64, footage: bool, cores: Option<usize>, ct
 
 // How a video's frames come out of ffmpeg, and what their numbers mean. Colours are worked out on the graphics chip,
 // from what the file says about itself (or what players take when it says nothing: Stream::matrix), not by ffmpeg.
-fn footage_format(stream: &Stream) -> Format {
+pub fn footage_format(stream: &Stream) -> Format {
     let kind = stream.pix_fmt.as_deref().unwrap_or("yuv420p");
     if ["rgb", "bgr", "gbr", "argb", "abgr", "pal8", "gray", "0rgb", "0bgr"].iter().any(|start| kind.starts_with(start)) {
         return Format::RGBA;
