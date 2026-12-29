@@ -1945,9 +1945,9 @@ fn drum_machine_sounds_ring_out_instead_of_being_cut() {
     // The 909 kick stopped at -13 dB and the 808 at -15 dB: a click at the end of every kick.
     for kit in ["synth", "synth808"] {
         let drums = json!({ "kit": kit, "pattern": { "kick": "x..............." }, "crash": false });
-        write_json("ring.json", &json!({ "tempo": 60, "bars": 1, "feel": "exact", "space": false, "ending": "cut", "tail": 0, "master": false, "drums": drums }));
-        ok(&["music", "compose", &file("ring.json"), &file("ring.wav")]);
-        let kick = sound::decode(&file("ring.wav"), 0.0, None).unwrap().remove(0);
+        write_json("ring-kick.json", &json!({ "tempo": 60, "bars": 1, "feel": "exact", "space": false, "ending": "cut", "tail": 0, "master": false, "drums": drums }));
+        ok(&["music", "compose", &file("ring-kick.json"), &file("ring-kick.wav")]);
+        let kick = sound::decode(&file("ring-kick.wav"), 0.0, None).unwrap().remove(0);
         let level = |part: &[f32]| part.iter().fold(0f32, |m, x| m.max(x.abs()));
         let last = kick.iter().rposition(|x| x.abs() > 0.0001).unwrap();
         let end = 20.0 * (level(&kick[last.saturating_sub(960)..=last]) / level(&kick)).log10();
