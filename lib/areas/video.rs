@@ -236,7 +236,8 @@ fn copy_or_encode(source: &VideoInfo, output: &str) -> Vec<String> {
 }
 
 /// Keep only the part between start and end (in seconds). The cut is frame-exact and fast: ffmpeg jumps to the
-/// start instead of decoding everything before it (a cut 50 minutes into a long file starts at once).
+/// start instead of decoding everything before it (a cut 50 minutes into a long file starts at once). Between two
+/// frames, it begins with the one on screen.
 pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
     if start < 0.0 {
         bail!("--start must be 0 or more.");
@@ -250,8 +251,13 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
         bail!("--start {start} is after the end of the input ({}s).", round(source.duration));
     }
     let length = end.min(source.duration) - start;
-    let mut args = strings!["-ss", start, "-i", input, "-t", length, "-map", "0:v:0", "-vf", picture_chain(&source, "", output)];
+    // From the key frame before the start on: what lies before it has times below 0, and is dropped here.
+    let picture = format!("{},{}", fps_on_screen(edit_fps(&source)), picture_chain(&VideoInfo { vfr: false, ..source.clone() }, "", output));
+    let mut args = strings!["-noaccurate_seek", "-ss", start, "-i", input, "-t", length, "-map", "0:v:0", "-vf", picture];
     args.extend(sound_map(output));
+    if source.has_audio && takes_audio(output) {
+        args.extend(strings!["-af", "atrim=start=0"]);
+    }
     args.extend(picture_encoder(&source, output));
     args.extend(sound_args(&source, output, true)); // encoded: the sound is cut to the sample, like the picture
     args.push(output.to_string());
@@ -393,51 +399,103 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
         bail!("Give at least 2 inputs.");
     }
     let infos = inputs.iter().map(|input| require_picture(input)).collect::<Result<Vec<_>>>()?;
-    // Everything takes the first clip's size and exact frame rate (24000/1001 stays 24000/1001, not 23.98).
-    let width = even(f64::from(infos[0].width));
-    let height = even(f64::from(infos[0].height));
-    let fps = if infos[0].fps > 0.0 { infos[0].rate.clone() } else { "30".to_string() };
     let with_audio = infos.iter().any(|i| i.has_audio) && !has_extension(output, &["gif"]);
+    // Clips made alike (cut from the same file, say) are joined as they are: at once, and without losing anything.
+    let copied = if infos.iter().all(|clip| picture_fits(clip, output)) { alike(inputs)? } else { None };
+    // How long each clip is: its sound is made exactly as long, so picture and sound stay together.
+    let lengths = copied.clone().unwrap_or_else(|| infos.iter().map(|clip| clip.duration).collect());
 
     let mut args: Vec<String> = inputs.iter().flat_map(|file| strings!["-i", file]).collect();
     let mut count = inputs.len(); // ffmpeg inputs so far (silences are added after the clips)
     let mut parts: Vec<String> = Vec::new();
-    let mut joined = String::new();
-    for (n, clip) in infos.iter().enumerate() {
-        parts.push(format!(
-            "[{n}:v]{}scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p[v{n}]",
-            first_filters(clip)
-        ));
-        joined += &format!("[v{n}]");
-        if with_audio {
+    if with_audio {
+        let mut joined = String::new();
+        for (n, (clip, length)) in infos.iter().zip(&lengths).enumerate() {
             let mut source = format!("{n}:a");
             if !clip.has_audio {
                 source = format!("{count}:a");
-                args.extend(strings!["-f", "lavfi", "-t", clip.duration, "-i", "anullsrc=r=48000:cl=stereo"]);
+                args.extend(strings!["-f", "lavfi", "-t", length, "-i", "anullsrc=r=48000:cl=stereo"]);
                 count += 1;
             }
-            // Same sound format, and exactly as long as the clip's picture, so picture and sound stay together.
-            parts.push(format!(
-                "[{source}]aresample=48000,{},aformat=sample_fmts=fltp,apad,atrim=end={},asetpts=PTS-STARTPTS[a{n}]",
-                sound::STEREO,
-                clip.duration
-            ));
+            parts.push(format!("[{source}]aresample=48000:async=1:first_pts=0,{},aformat=sample_fmts=fltp,apad,atrim=end={length},asetpts=PTS-STARTPTS[a{n}]", sound::STEREO));
             joined += &format!("[a{n}]");
         }
+        parts.push(format!("{joined}concat=n={}:v=0:a=1[a]", inputs.len()));
     }
-    let (a, labels) = if with_audio { (1, "[j][a]") } else { (0, "[j]") };
-    parts.push(format!("{joined}concat=n={}:v=1:a={a}{labels}", inputs.len()));
-    parts.push(format!("[j]{}[v]", last_filters(output)));
-    args.extend(strings!["-filter_complex", parts.join(";"), "-map", "[v]"]);
-    if with_audio {
-        args.extend(strings!["-map", "[a]"]);
+    with_temp_dir(|folder| {
+        let mut picture = strings!["-map", "[v]"];
+        if copied.is_some() {
+            // From files with only the picture: ffmpeg would count the sound's run-up (0.02 s of AAC) as the start of a clip.
+            let mut list = String::new();
+            for (n, (input, length)) in inputs.iter().zip(&lengths).enumerate() {
+                let clip = file_in(folder, &format!("clip-{n}.mp4"));
+                ffmpeg(&strings!["-i", input, "-map", "0:v:0", "-c", "copy", clip])?;
+                list += &format!("{}\nduration {length:.6}\n", concat_line(&clip));
+            }
+            let clips = file_in(folder, "clips.txt");
+            fs::write(&clips, list)?;
+            args.extend(strings!["-f", "concat", "-safe", "0", "-i", clips]);
+            picture = strings!["-map", format!("{count}:v:0"), "-c:v", "copy"];
+        } else {
+            // Everything takes the first clip's size and exact frame rate (24000/1001 stays 24000/1001, not 23.98).
+            let (width, height) = (even(f64::from(infos[0].width)), even(f64::from(infos[0].height)));
+            let fps = if infos[0].fps > 0.0 { infos[0].rate.clone() } else { "30".to_string() };
+            for (n, clip) in infos.iter().enumerate() {
+                parts.push(format!(
+                    "[{n}:v]{}scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,{},tpad=stop_mode=clone:stop=-1,trim=end={},format=yuv420p[v{n}]",
+                    first_filters(clip),
+                    fps_on_screen(fraction(&fps)),
+                    clip.duration
+                ));
+            }
+            let joined: String = (0..inputs.len()).map(|n| format!("[v{n}]")).collect();
+            parts.push(format!("{joined}concat=n={},{}[v]", inputs.len(), last_filters(output)));
+            picture.extend(encoder_args(output));
+        }
+        if !parts.is_empty() {
+            args.extend(strings!["-filter_complex", parts.join(";")]);
+        }
+        args.extend(picture);
+        if with_audio {
+            args.extend(strings!["-map", "[a]"]);
+            args.extend(sound_args(&VideoInfo { has_audio: true, ..infos[0].clone() }, output, true));
+        }
+        if copied.is_some() && has_extension(output, &["mp4", "m4v", "mov"]) {
+            args.extend(strings!["-movflags", "+faststart"]);
+        }
+        args.push(output.to_string());
+        ffmpeg(&args)
+    })
+}
+
+// How long the picture of each of these files lasts when they can be joined without encoding: one codec with one set
+// of settings, a steady frame rate, and a key frame to begin with. None when they differ, or a file does not say.
+fn alike(inputs: &[String]) -> Result<Option<Vec<f64>>> {
+    const SAME: &str = "codec_name,profile,level,width,height,pix_fmt,sample_aspect_ratio,r_frame_rate,avg_frame_rate,time_base,color_range,color_space,color_transfer,color_primaries,field_order,has_b_frames,extradata_size,extradata_hash";
+    let mut first = None;
+    let mut lengths = Vec::new();
+    for input in inputs {
+        let entries = format!("stream={SAME},start_time,duration,nb_frames:stream_side_data=rotation:packet=pts_time,flags");
+        let told = run("ffprobe", &strings!["-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_data_hash", "sha256", "-show_entries", entries, "-of", "json", input])?;
+        let told: Value = serde_json::from_str(&told)?;
+        let (mut stream, packet) = (told["streams"][0].clone(), &told["packets"][0]);
+        let number = |value: &Value| value.as_str().map_or(f64::NAN, js_number);
+        let [start, duration, frames] = ["start_time", "duration", "nb_frames"].map(|key| number(&stream[key]));
+        let length = frames / fraction(stream["r_frame_rate"].as_str().unwrap_or(""));
+        let begins = start == 0.0 && number(&packet["pts_time"]) == 0.0 && packet["flags"].as_str().is_some_and(|flags| flags.starts_with("K_"));
+        // (A length that is not that of its frames: some of them are hidden, or the rate changes.)
+        if !begins || (duration - length).abs() * frames > 0.1 * length || !stream["side_data_list"].is_null() || stream["extradata_hash"].is_null() {
+            return Ok(None);
+        }
+        for own in ["start_time", "duration", "nb_frames"] {
+            stream.as_object_mut().map(|stream| stream.remove(own));
+        }
+        if *first.get_or_insert(stream.clone()) != stream {
+            return Ok(None);
+        }
+        lengths.push(length);
     }
-    args.extend(encoder_args(output));
-    if with_audio {
-        args.extend(sound_args(&VideoInfo { has_audio: true, ..infos[0].clone() }, output, true));
-    }
-    args.push(output.to_string());
-    ffmpeg(&args)
+    Ok(Some(lengths))
 }
 
 // The details of a file that must have a picture (a clear error for a sound file).
