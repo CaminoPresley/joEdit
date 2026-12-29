@@ -777,9 +777,13 @@ fn hardware_encoder(args: &[String], picture: &ToEncode) -> Option<Vec<String>> 
 }
 
 /// For a command that starts ffmpeg itself and checks it with check_encoded: its settings, with the video hardware in them
-/// where that is better.
-pub fn best_encoder(args: Vec<String>) -> Vec<String> {
-    hardware_encoder(&args, &picture_of(&args)).unwrap_or(args)
+/// where that is better. raw: the size and the number of the frames, where ffmpeg gets them bare and cannot tell.
+pub fn best_encoder(args: Vec<String>, raw: Option<([u32; 2], u64)>) -> Vec<String> {
+    let picture = match raw {
+        Some(([width, height], frames)) => ToEncode { width, height, pixels: f64::from(width) * f64::from(height) * frames as f64, ..Default::default() },
+        None => picture_of(&args),
+    };
+    hardware_encoder(&args, &picture).unwrap_or(args)
 }
 
 // Run an ffmpeg command that writes with the video hardware (see run_and_listen). It fails unless every frame the encoder

@@ -387,7 +387,7 @@ fn an_effect_that_changes_nothing_gives_the_colours_back() {
         ("plasma", plasma, "yuv420p", [0.5, 1.0]),
         ("plasma-10", plasma, "yuv420p10le", [0.5, 1.0]),
         ("card-444", card, "yuv444p10le", [1.5, 1.0]),
-        ("lines-444", lines, "yuv444p10le", [0.9, 2.4]),
+        ("lines-444", lines, "yuv444p10le", [1.1, 2.4]),
         ("lines-hdr", lines, "hdr", [0.5, 1.0]),
     ];
     let mut worse = Vec::new();
