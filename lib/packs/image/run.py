@@ -10,6 +10,7 @@
 # Runs as a joEdit worker too (see ../joedit_pack.py): one model stays loaded between pictures.
 import argparse
 import gc
+import glob
 import os
 import platform
 import random
@@ -118,12 +119,28 @@ def load_mflux(name, folder):
     else:
         from mflux.models.common.vae.tiling_config import TilingConfig
         from mflux.models.seedvr2.variants.upscale.seedvr2 import SeedVR2
+        from mflux.models.seedvr2.variants.upscale.seedvr2_util import SeedVR2Util
 
+        SeedVR2Util._hist_match = staticmethod(match_values)
         model = SeedVR2(model_path=folder, quantize=8)
         model.tiling_config = TilingConfig()
     model.report = StepReport()
     model.callbacks.register(model.report)  # mflux calls it at every step of the drawing
+    if name != "upscale":
+        model.callbacks.register(TextReader(model, os.path.join(folder, "text_encoder")))
     return model
+
+
+def match_values(picture, original):
+    """Give one channel of the enlarged picture the values of the original, in the same order from low to high. The same
+    answer as mflux's own, sorted on the GPU: a third of the time."""
+    import mlx.core as mx
+    import numpy as np
+
+    order = mx.argsort(mx.array(picture.reshape(-1)))
+    values = mx.zeros(order.shape)
+    values[order] = mx.sort(mx.array(original.reshape(-1)))
+    return np.array(values).reshape(picture.shape)
 
 
 def load_diffusers(name, folder, device=None):
@@ -174,6 +191,21 @@ class StepReport:
         if self.progress:
             self.done += 1
             self.progress(self.done, self.total)
+
+
+class TextReader:
+    """An mflux before-loop callback: once the prompt is read, the part that reads it (2 GB) leaves the memory. Its weights
+    are pointed at their files again, and MLX reads them from there when the next prompt needs them."""
+
+    def __init__(self, model, folder):
+        self.model, self.files = model, glob.glob(os.path.join(folder, "*.safetensors"))
+
+    def call_before_loop(self, **_):
+        import mlx.core as mx
+
+        weights = [weight for file in self.files for weight in mx.load(file).items()]
+        self.model.text_encoder.load_weights(weights)
+        mx.clear_cache()
 
 
 # ---------- One picture ----------
