@@ -1,14 +1,16 @@
-# Runs inside Blender (started by 3d.rs): sets up the render, runs the scene script, renders PNG frames.
+# Runs inside Blender (started by 3d.rs): sets up the render, runs the scene script, renders the frames (PNG, or TIFF for a video).
 # Usage: blender -b --factory-startup --python run.py -- <settings.json>
-# settings: {script, folder, width, height, fps, frames, engine, samples, transparent, fonts, assets, still, printed, view,
-#            result, passes, check}
+# settings: {script, folder, width, height, fps, frames, engine, samples, samplesGiven, transparent, letters, assets, still,
+#            printed, view, result, passes, check, started}
 # It writes the frames to folder/, each pass to folder/<pass>/, and what it found out (the placement report, the device,
 # seconds a frame, credits) to `result` as JSON.
 import contextlib
 import json
 import math
 import os
+import signal
 import sys
+import threading
 import time
 import traceback
 
@@ -23,6 +25,27 @@ settings = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf8"))
 folder = settings["folder"]
 os.makedirs(folder, exist_ok=True)
 scene = bpy.context.scene
+
+
+def end_with_joedit():
+    """End Blender at once when joEdit is gone, also when it was stopped by force. joEdit holds the other end of stdin
+    and never writes to it: reading it returns when the system closes it. (Python's threads run while Blender renders.)"""
+    joedit = os.dup(0)
+    nothing = os.open(os.devnull, os.O_RDONLY)  # a scene script that reads stdin finds it empty, as ever
+    os.dup2(nothing, 0)
+    os.close(nothing)
+    own_folder = bpy.app.tempdir
+
+    def wait():
+        os.read(joedit, 1)
+        with contextlib.suppress(OSError):
+            os.rmdir(own_folder)  # Blender's temporary folder (only when it is empty)
+        os.kill(os.getpid(), getattr(signal, "SIGKILL", signal.SIGTERM))  # on Windows SIGTERM ends it at once too
+
+    threading.Thread(target=wait, daemon=True).start()
+
+
+end_with_joedit()
 
 
 # ---------- the scene script ----------
@@ -51,9 +74,9 @@ def run_script():
     scope = {name: getattr(kit, name) for name in dir(kit) if not name.startswith("_")}
     scope.update({"bpy": bpy, "kit": kit, "__name__": "__main__", "__file__": script})
     # The script's print() output goes to a file that joEdit shows (Blender's own log is not shown).
-    with open(settings["printed"], "w", encoding="utf8") as printed, contextlib.redirect_stdout(printed):
+    with open(settings["printed"], "w", encoding="utf8") as printed, contextlib.redirect_stdout(printed), kit.noticing_samples() as chosen:
         try:
-            exec(compile(open(script, encoding="utf8").read(), script, "exec"), scope)
+            exec(compile(open(script, encoding="utf-8-sig").read(), script, "exec"), scope)
         except Exception as error:
             # Show the error from the scene script itself (skipping this file's line), then stop.
             lines = traceback.format_exception(type(error), error, error.__traceback__.tb_next)
@@ -85,6 +108,7 @@ def run_script():
         if untouched and all(alive(light) for light in default_lights) and not any(kit._is_stage(o) for o in scene.objects):
             with contextlib.suppress(ValueError):
                 kit.rig("soft_product")
+    kit.spend_samples(chosen)
     if scene.rigidbody_world or any(m.type == "CLOTH" for o in scene.objects for m in o.modifiers):
         with contextlib.suppress(RuntimeError):
             bpy.ops.ptcache.bake_all(bake=True)  # falling and folding, worked out before the first frame
@@ -331,6 +355,14 @@ def make_passes(frames, wanted):
 # ---------- check: a look at the whole scene before the long render ----------
 
 
+def is_black(path):
+    """True if a finished picture shows nothing at all: every pixel (nearly) black, or see-through where that is asked for."""
+    import OpenImageIO as oiio
+
+    pixels = oiio.ImageBuf(path).get_pixels(oiio.FLOAT)
+    return (pixels if scene.render.film_transparent else pixels[..., :3]).max() < 0.02
+
+
 def check(result):
     """Pictures for the check sheet (first, middle and last frame, clay, from above, from the left) and the seconds a
     finished frame takes."""
@@ -338,19 +370,23 @@ def check(result):
     width, height = render.resolution_x, render.resolution_y
     middle = middle_frame()
     small = max(10, round(100 * 640 / max(width, height)))
-    # The middle at full quality, twice: the first render of a scene also loads it.
-    scene.frame_set(middle)
-    loading = render_to(os.path.join(folder, "middle.png"))
-    scene.frame_set(min(middle + 1, scene.frame_end) if scene.frame_end > 1 else 1)
-    each = render_to(os.path.join(folder, "again.png"))
-    result["secondsPerFrame"] = round(each, 2)
-    result["secondsToRenderAll"] = round(max(loading - each, 0) + each * scene.frame_end + 6)
-    render.resolution_percentage = small
-    if render.engine == "CYCLES":
-        kit.cycles_quality(24)
+    # The first and last frame small and quick: this also loads the scene, so the middle one after it, at full size and
+    # quality, takes as long as every frame of the render will.
+    cycles = scene.cycles
+    full = render.resolution_percentage, cycles.samples, cycles.adaptive_threshold  # as the script left them
+    render.resolution_percentage, cycles.samples, cycles.adaptive_threshold = small, min(cycles.samples, 24), 0.05
     for name, frame in (("first", 1), ("last", scene.frame_end)):
         scene.frame_set(frame)
         render_to(os.path.join(folder, name + ".png"))
+    render.resolution_percentage, cycles.samples, cycles.adaptive_threshold = full
+    scene.frame_set(middle)
+    before = time.time() - settings["started"]  # what a render does before its first frame, too: Blender, the script, loading
+    each = render_to(os.path.join(folder, "middle.png"))
+    result["secondsPerFrame"] = round(each, 2)
+    result["secondsToRenderAll"] = round(before + each * scene.frame_end * 1.03)  # and a little to make the video
+    if is_black(os.path.join(folder, "middle.png")):
+        result["scene"]["faults"].append({"code": "black", "level": "P1", "at": round((middle - 1) / settings["fps"], 2), "evidence": "the middle frame is completely black", "fix": "no light reaches what the camera sees: light it with rig(\"soft_product\") or a softbox()"})
+    render.resolution_percentage = small
     # Clay views: through the camera, straight down (the camera's side at the bottom), and from the left.
     render.engine = "CYCLES"
     kit.cycles_quality(16)
@@ -415,8 +451,12 @@ try:
     result["scene"] = kit.look_over()
 except Exception as error:  # a report that fails must not stop the render
     result["scene"] = {"faults": [], "note": f"the placement report failed: {error}"}
-if settings["engine"] == "cycles":
-    result["device"] = kit.device
+# What really renders: a script may have chosen another engine, or the processor.
+if scene.render.engine == "CYCLES":
+    result["engine"], result["samples"] = "cycles", scene.cycles.samples
+    result["device"] = kit.device if scene.cycles.device == "GPU" else "CPU"
+elif "EEVEE" in scene.render.engine:
+    result["engine"], result["samples"] = "eevee", scene.eevee.taa_render_samples
 if kit.used_assets:
     result["assets"] = kit.used_assets
 if settings.get("check"):
@@ -426,10 +466,14 @@ elif settings.get("still"):
     render_to(os.path.join(folder, "still.png"))
 else:
     scene.render.filepath = os.path.join(folder, "")
+    if not scene.render.film_transparent:
+        # The frames of a video are only passed on: the same pixels as plain TIFF are saved in 8 ms, as PNG in 48.
+        scene.render.image_settings.file_format, scene.render.image_settings.tiff_codec = "TIFF", "NONE"
     started = time.time()
     bpy.ops.render.render(animation=True)
     result["secondsPerFrame"] = round((time.time() - started) / scene.frame_end, 2)
 if settings.get("passes"):
+    scene.render.image_settings.file_format = "PNG"
     try:
         frames = [int(settings["still"])] if settings.get("still") else range(1, scene.frame_end + 1)
         result.update(make_passes(frames, set(settings["passes"])))

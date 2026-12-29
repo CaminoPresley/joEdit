@@ -678,7 +678,7 @@ pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn
     // JPEG is much faster, and a video keeps no more of the colors than it does. It is JPEG or PNG for the whole video:
     // a change would show as a flash.
     let jpeg = !options.transparent && !has_extension(output, &["gif"]);
-    let video = VideoOptions { width, height, fps, audio: options.audio.clone(), audio_end: Some(f64::from(frames) / fps), transparent: options.transparent, drawn: true, jpeg, ..Default::default() };
+    let video = VideoOptions { width, height, fps, audio: options.audio.clone(), audio_end: Some(f64::from(frames) / fps), seconds: f64::from(frames) / fps, transparent: options.transparent, drawn: true, jpeg, ..Default::default() };
     let mut writer = FrameWriter::new(output, &video)?;
     // Screenshots are read and encoded on another thread, while Chrome draws the next frame. None: the same again.
     let (send, shots) = mpsc::sync_channel::<Option<Vec<u8>>>(3);
@@ -2562,7 +2562,7 @@ fn paint_frames<'a>(output: Out, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'
         let canvas = canvas();
         (canvas.width(), canvas.height())
     };
-    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), transparent: size.transparent, drawn: true, ..Default::default() };
+    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), seconds: f64::from(frames) / size.fps, transparent: size.transparent, drawn: true, ..Default::default() };
     let mut writer = FrameWriter::new(output, &options)?;
     for n in 0..frames {
         if again(n) {
@@ -4710,7 +4710,7 @@ pub fn captions_overlay_with(words: &[CaptionWord], output: &str, options: &Capt
     // Each picture once, drawn on every core and encoded as ProRes 4444, which every editor and player opens.
     with_temp_dir(|folder| {
         let once = file_in(folder, "pictures.mov");
-        let video = VideoOptions { width: options.width, height: options.height, fps: options.fps, transparent: true, drawn: true, ..Default::default() };
+        let video = VideoOptions { width: options.width, height: options.height, fps: options.fps, seconds: pictures.len() as f64 / options.fps, transparent: true, drawn: true, ..Default::default() };
         let mut writer = FrameWriter::new(&once, &video)?;
         for pictures in pictures.chunks(rayon::current_num_threads()) {
             let drawn = pictures.par_iter().map(|state| {
@@ -4843,6 +4843,11 @@ pub enum CaptionPicture<'a> {
 impl CaptionPainter {
     pub fn new(words: &[CaptionWord], options: &CaptionsOverlayOptions, layout: &CaptionLayout) -> Result<CaptionPainter> {
         Ok(CaptionPainter { captions: plan_captions(words, options, layout)?, surface: new_surface(options.width, options.height)? })
+    }
+
+    /// How many captions there are.
+    pub fn groups(&self) -> usize {
+        self.captions.groups.len()
     }
 
     /// Everything on screen between two moments, with times from the first one: equal for equal pictures. Where the
