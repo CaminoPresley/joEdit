@@ -9,6 +9,7 @@ use crate::areas::voice::{TalkOptions, talk};
 use crate::areas::{fx, graphics, listen, look, sound};
 use crate::core::gpu::{self, Layer, Picture, Place, Shader};
 use crate::core::shared::*;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
@@ -521,21 +522,418 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
     })
 }
 
-/// Calm down shaky handheld video. strength 0..1: how big a shake to remove. zoom: how much to enlarge to
-/// hide the moving edges (0 keeps the edges, filled in by mirroring).
-pub fn stabilize(input: &str, output: &str, strength: f64, zoom: f64) -> Result<()> {
-    let VideoInfo { width, height, .. } = require_picture(input)?;
+/// What `stabilize` did: how far the shake moved the picture (pixels, at its worst), how much each shot was enlarged
+/// to hide the moving edges (the most, 0.05 = 5%), and how many shots it found.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Stabilized {
+    pub shake: f64,
+    pub zoom: f64,
+    pub shots: usize,
+}
+
+// How far a shot is enlarged at most to hide its moving edges, when --zoom does not say.
+const MOST_ZOOM: f64 = 0.15;
+
+/// Calm down shaky handheld video: the camera's movement (shifts, turns and small zooms) is followed through every
+/// frame, and replaced by a calm one that still goes where the camera went. Shots are found and treated one by one.
+/// strength 0..1: how calm (0.5 smooths what is quicker than about 3 seconds). zoom: how much to enlarge to hide the
+/// moving edges (None: as much as each shot needs, up to 15%; 0 keeps the whole picture and fills the edges by
+/// mirroring). The picture never moves further than the enlargement hides.
+pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) -> Result<Stabilized> {
+    let source = require_picture(input)?;
     if !(0.0..=1.0).contains(&strength) {
         bail!("--strength is 0..1.");
     }
-    if !(0.0..=0.5).contains(&zoom) {
+    if zoom.is_some_and(|zoom| !(0.0..=0.5).contains(&zoom)) {
         bail!("--zoom is 0..0.5 (0.05 = 5% bigger).");
     }
-    // Pixels of shake to look for: 16, 32 (the default strength) or 48. deshake searches every block at full size
-    // on one thread, so a bigger search costs a lot (64 px took 2.5x as long as 32 px) for shakes rarely that big.
-    let search = 16.0 * js_round(1.0 + strength * 2.0);
-    let crop = if zoom > 0.0 { format!(",crop=iw/{0}:ih/{0},scale={1}:{2}", 1.0 + zoom, even(f64::from(width)), even(f64::from(height))) } else { String::new() };
-    edit_picture(input, output, &format!("deshake=rx={search}:ry={search}:edge=mirror{crop},setsar=1"))
+    let fps = edit_fps(&source);
+    let (width, height) = (f64::from(source.width & !1), f64::from(source.height & !1));
+    let calm = 0.8 * 14f64.powf(strength); // seconds: movement quicker than this is shake
+    let moves = camera_moves(input, &source, fps)?;
+    if std::env::var_os("DEBUG_MOVES").is_some() { for m in &moves { println!("{m:?}"); } }
+    let mut answer = Stabilized { shake: 0.0, zoom: 0.0, shots: 0 };
+    let mut frames: Vec<Steadied> = Vec::with_capacity(moves.len());
+    for shot in moves.chunk_by(|_, next| next.is_some()) {
+        let steadied = steady_shot(shot, width, height, (calm * fps / std::f64::consts::TAU).powi(4), zoom);
+        answer.shake = steadied.iter().map(|s| round_to(s.shift[0].hypot(s.shift[1]), 1)).fold(answer.shake, f64::max);
+        answer.zoom = steadied.iter().map(|s| round_to(s.zoom, 3)).fold(answer.zoom, f64::max);
+        answer.shots += 1;
+        frames.extend(steadied);
+    }
+    let shader = Shader::wgsl("steady", STEADY_SHADER, &["source"], &[("shift", "vec2"), ("turn", "vec2"), ("size", "float")])?;
+    fx::on_every_frame(input, output, None, |picture, number, _| {
+        let Some(steady) = frames.get(number as usize).or(frames.last()).filter(|s| **s != Steadied::default()) else { return Ok(picture) };
+        let (sin, cos) = steady.turn.sin_cos();
+        let shift = steady.shift.map(|v| v as f32);
+        let numbers: [(&str, &[f32]); 3] = [("shift", &shift), ("turn", &[cos as f32, sin as f32]), ("size", &[((1.0 + steady.zoom) * (1.0 + steady.grow)) as f32])];
+        shader.draw(picture.width, picture.height, &[&picture], &numbers)
+    })?;
+    Ok(answer)
+}
+
+// A frame moved by `shift` (pixels) and `turn` around its middle, `size` times bigger; mirrored past its edges.
+// Catmull-Rom on display values: as sharp as it was, without dark lines along bright edges.
+const STEADY_SHADER: &str = "
+fn pixel(at: vec2i) -> vec3f {
+  let size = vec2i(textureDimensions(source));
+  let turned = ((at % (2 * size)) + 2 * size) % (2 * size);
+  return toDisplay(max(textureLoad(source, min(turned, 2 * size - 1 - turned), 0).rgb, vec3f(0.0)));
+}
+fn weights(t: f32) -> vec4f {
+  return vec4f(((-0.5 * t + 1.0) * t - 0.5) * t, (1.5 * t - 2.5) * t * t + 1.0, ((-1.5 * t + 2.0) * t + 0.5) * t, (0.5 * t - 0.5) * t * t);
+}
+fn shade(uv: vec2f) -> vec4f {
+  let middle = n.resolution * 0.5;
+  let away = (uv * n.resolution - middle) / n.size - n.shift;
+  let p = middle + vec2f(n.turn.x * away.x + n.turn.y * away.y, n.turn.x * away.y - n.turn.y * away.x) - 0.5;
+  let first = vec2i(floor(p));
+  let across = weights(fract(p.x));
+  let down = weights(fract(p.y));
+  var sum = vec3f(0.0);
+  for (var y = 0; y < 4; y++) {
+    for (var x = 0; x < 4; x++) { sum += pixel(first + vec2i(x - 1, y - 1)) * across[x] * down[y]; }
+  }
+  return vec4f(toLight(max(sum, vec3f(0.0))), 1.0);
+}";
+
+// Where a steadied frame goes: moved by `shift` (pixels), turned (radians) and grown (a part), then the shot's zoom.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Steadied {
+    shift: [f64; 2],
+    turn: f64,
+    grow: f64,
+    zoom: f64,
+}
+
+// One shot's frames, steadied. moves: how the picture moved up to each frame (x and y as parts of the width and height,
+// turn, growth). stiff: how much bends in the new path cost (see smooth_path).
+fn steady_shot(moves: &[Option<[f64; 4]>], width: f64, height: f64, stiff: f64, zoom: Option<f64>) -> Vec<Steadied> {
+    // The camera's path: where the picture's content is in every frame, from the first one on.
+    let mut at = [0.0; 4];
+    let mut paths: [Vec<f64>; 4] = Default::default();
+    for (n, moved) in moves.iter().enumerate() {
+        let [x, y, turn, grow] = moved.filter(|_| n > 0).unwrap_or_default();
+        for ((path, at), step) in paths.iter_mut().zip(&mut at).zip([x * width, y * height, turn, grow]) {
+            *at += step;
+            path.push(*at);
+        }
+    }
+    let [x, y, turn, grow] = &paths;
+    // The part of the frame at each side that turning and growing need, on top of a shift.
+    let sides = |turn: f64, grow: f64| [turn.abs() * height / 2.0 + grow.abs() * width / 2.0, turn.abs() * width / 2.0 + grow.abs() * height / 2.0];
+    // How much of the frame may be lost at its sides (0.1 = a tenth, half of it on each side).
+    let free = vec![f64::INFINITY; moves.len()];
+    let lost = match zoom {
+        Some(zoom) if zoom > 0.0 => 1.0 - 1.0 / (1.0 + zoom),
+        Some(_) => 0.2, // mirrored edges, so nothing is lost
+        None => {
+            let [x, y, turn, grow] = [x, y, turn, grow].map(|path| corrections(path, &free, stiff));
+            let needs = (0..moves.len()).map(|n| {
+                let [across, down] = sides(turn[n], grow[n]);
+                (2.0 * (x[n].abs() + across) / width).max(2.0 * (y[n].abs() + down) / height)
+            });
+            needs.fold(0.0, f64::max).min(1.0 - 1.0 / (1.0 + MOST_ZOOM))
+        }
+    };
+    // A shot that was still already stays as it is, to the pixel.
+    if lost * width.max(height) < 1.0 {
+        return vec![Steadied::default(); moves.len()];
+    }
+    let turn = corrections(turn, &vec![0.4 * lost * (height / width).min(width / height); moves.len()], stiff);
+    let grow = corrections(grow, &vec![0.2 * lost; moves.len()], stiff);
+    let left: Vec<[f64; 2]> = turn.iter().zip(&grow).map(|(turn, grow)| sides(*turn, *grow)).collect();
+    let x = corrections(x, &left.iter().map(|sides| lost * width / 2.0 - sides[0]).collect::<Vec<_>>(), stiff);
+    let y = corrections(y, &left.iter().map(|sides| lost * height / 2.0 - sides[1]).collect::<Vec<_>>(), stiff);
+    let zoom = if zoom == Some(0.0) { 0.0 } else { 1.0 / (1.0 - lost) - 1.0 };
+    (0..moves.len()).map(|n| Steadied { shift: [x[n], y[n]], turn: turn[n], grow: grow[n], zoom }).collect()
+}
+
+// How far each point of a path has to move to be on a calm one, at most `most` away.
+fn corrections(path: &[f64], most: &[f64], stiff: f64) -> Vec<f64> {
+    // Where the calm path strays too far, it is held closer to the old one, a little more each round, until it fits:
+    // so it bends early and gently, instead of running into a wall.
+    let mut hold = vec![1.0; path.len()];
+    let mut away = Vec::new();
+    for _ in 0..80 {
+        away = smooth_path(path, &hold, stiff).iter().zip(path).map(|(calm, own)| calm - own).collect();
+        let mut fits = true;
+        for ((hold, away), most) in hold.iter_mut().zip(&away).zip(most) {
+            let part = away.abs() / most.max(1e-9);
+            fits &= part <= 1.01;
+            *hold = (*hold * part * part).max(1.0);
+        }
+        if fits {
+            break;
+        }
+    }
+    away.iter().zip(most).map(|(away, most)| away.clamp(-most.max(0.0), most.max(0.0))).collect()
+}
+
+// The path that is close to this one (each point as much as its `hold`) and bends little (`stiff`): the lowest sum of
+// hold * distance² + stiff * bend². Solved exactly (each point only touches the two on either side of it).
+fn smooth_path(path: &[f64], hold: &[f64], stiff: f64) -> Vec<f64> {
+    let n = path.len();
+    let (mut own, mut one, mut two) = (hold.to_vec(), vec![0.0; n], vec![0.0; n]); // the matrix: its diagonal, and the two under it
+    for k in 0..n.saturating_sub(2) {
+        own[k] += stiff;
+        own[k + 1] += 4.0 * stiff;
+        own[k + 2] += stiff;
+        one[k + 1] -= 2.0 * stiff;
+        one[k + 2] -= 2.0 * stiff;
+        two[k + 2] += stiff;
+    }
+    let mut calm: Vec<f64> = path.iter().zip(hold).map(|(p, h)| p * h).collect();
+    for k in 0..n {
+        if k >= 2 {
+            let part = two[k] / own[k - 2];
+            one[k] -= two[k] * one[k - 1];
+            own[k] -= part * two[k];
+            calm[k] -= part * calm[k - 2];
+            two[k] = part;
+        }
+        if k >= 1 {
+            let part = one[k] / own[k - 1];
+            own[k] -= part * one[k];
+            calm[k] -= part * calm[k - 1];
+            one[k] = part;
+        }
+    }
+    for k in (0..n).rev() {
+        calm[k] /= own[k];
+        if k + 1 < n {
+            calm[k] -= one[k + 1] * calm[k + 1];
+        }
+        if k + 2 < n {
+            calm[k] -= two[k + 2] * calm[k + 2];
+        }
+    }
+    calm
+}
+
+// A small grey picture, for following movement.
+struct Grey {
+    width: usize,
+    height: usize,
+    light: Vec<f32>,
+}
+
+impl Grey {
+    fn of(frame: &Frame) -> Grey {
+        let light = frame.pixels.chunks_exact(4).map(|p| (0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])) / 255.0).collect();
+        Grey { width: frame.width as usize, height: frame.height as usize, light }
+    }
+
+    fn half(&self) -> Grey {
+        let (width, height) = (self.width / 2, self.height / 2);
+        let at = |x: usize, y: usize| self.light[y * self.width + x];
+        let light = (0..height).flat_map(|y| (0..width).map(move |x| (x * 2, y * 2))).map(|(x, y)| (at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1)) / 4.0).collect();
+        Grey { width, height, light }
+    }
+
+    // The light between pixels. The point must be inside.
+    fn at(&self, x: f32, y: f32) -> f32 {
+        let (left, top) = (x as usize, y as usize);
+        let (across, down) = (x - left as f32, y - top as f32);
+        let row = |y: usize| {
+            let at = y * self.width + left;
+            self.light[at] + (self.light[at + 1] - self.light[at]) * across
+        };
+        let (upper, lower) = (row(top), row(top + 1));
+        upper + (lower - upper) * down
+    }
+
+    fn holds(&self, x: f32, y: f32, edge: f32) -> bool {
+        x >= edge && y >= edge && x < self.width as f32 - 1.0 - edge && y < self.height as f32 - 1.0 - edge
+    }
+}
+
+// Points that are easy to follow (corners and texture), one from every part of the picture that has one, so the scene
+// decides and not one busy thing in it.
+fn good_points(picture: &Grey) -> Vec<[f32; 2]> {
+    const CELL: usize = 16;
+    let (width, height) = (picture.width, picture.height);
+    let at = |x: usize, y: usize| picture.light[y * width + x];
+    let mut points = Vec::new();
+    for top in (CELL / 2..height.saturating_sub(CELL)).step_by(CELL) {
+        for left in (CELL / 2..width.saturating_sub(CELL)).step_by(CELL) {
+            let mut best = (4e-4, None); // flatter than this is noise
+            for y in (top..top + CELL).step_by(3) {
+                for x in (left..left + CELL).step_by(3) {
+                    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+                    for v in y - 3..=y + 3 {
+                        for u in x - 3..=x + 3 {
+                            let (gx, gy) = (at(u + 1, v) - at(u - 1, v), at(u, v + 1) - at(u, v - 1));
+                            (xx, xy, yy) = (xx + gx * gx, xy + gx * gy, yy + gy * gy);
+                        }
+                    }
+                    let weakest = ((xx + yy) - ((xx - yy) * (xx - yy) + 4.0 * xy * xy).sqrt()) / 98.0;
+                    if weakest > best.0 {
+                        best = (weakest, Some([x as f32, y as f32]));
+                    }
+                }
+            }
+            points.extend(best.1);
+        }
+    }
+    points
+}
+
+// Where a point of one picture is in the next (Lucas and Kanade: from the smallest copy of the pictures to the biggest),
+// or None when it cannot be followed. sizes: the pictures from big to small, each half the one before.
+fn follow_point(before: &[Grey], after: &[Grey], [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+    const REACH: i32 = 7;
+    let mut moved = [0.0f32; 2];
+    let mut seen = Vec::with_capacity(225);
+    for level in (0..before.len()).rev() {
+        moved = moved.map(|v| v * 2.0);
+        let scale = 1.0 / (1 << level) as f32;
+        let (px, py) = ((x + 0.5) * scale - 0.5, (y + 0.5) * scale - 0.5);
+        let (from, to) = (&before[level], &after[level]);
+        if !from.holds(px, py, REACH as f32 + 1.0) {
+            continue; // too near the edge of a small copy: the bigger ones can still find it
+        }
+        seen.clear();
+        let (mut xx, mut xy, mut yy, mut mean) = (0.0, 0.0, 0.0, 0.0);
+        for v in -REACH..=REACH {
+            for u in -REACH..=REACH {
+                let (u, v) = (px + u as f32, py + v as f32);
+                let (gx, gy) = ((from.at(u + 1.0, v) - from.at(u - 1.0, v)) / 2.0, (from.at(u, v + 1.0) - from.at(u, v - 1.0)) / 2.0);
+                let light = from.at(u, v);
+                (xx, xy, yy, mean) = (xx + gx * gx, xy + gx * gy, yy + gy * gy, mean + light);
+                seen.push([u, v, light, gx, gy]);
+            }
+        }
+        let count = seen.len() as f32;
+        mean /= count;
+        let whole = xx * yy - xy * xy;
+        if whole < 1e-9 {
+            continue;
+        }
+        let mut off = f32::INFINITY;
+        for _ in 0..12 {
+            if !to.holds(px + moved[0], py + moved[1], REACH as f32) {
+                return None;
+            }
+            // Light is compared from its middle, so a camera that opens up does not look like movement.
+            let now = |[u, v, ..]: [f32; 5]| to.at(u + moved[0], v + moved[1]);
+            let bright = seen.iter().map(|s| now(*s)).sum::<f32>() / count - mean;
+            let (mut bx, mut by) = (0.0, 0.0);
+            off = 0.0;
+            for s in &seen {
+                let other = s[2] - now(*s) + bright;
+                (bx, by, off) = (bx + other * s[3], by + other * s[4], off + other.abs());
+            }
+            let step = [(yy * bx - xy * by) / whole, (xx * by - xy * bx) / whole];
+            moved = [moved[0] + step[0], moved[1] + step[1]];
+            if step[0].abs() + step[1].abs() < 0.01 {
+                break;
+            }
+        }
+        // It looks different there: something else, or a blur.
+        let contrast = seen.iter().map(|s| (s[2] - mean).abs()).sum::<f32>();
+        if level == 0 && off > (0.6 * contrast).max(0.02 * count) {
+            return None;
+        }
+    }
+    Some(moved)
+}
+
+// How the camera moved the picture from one frame to the next: x and y (parts of its width and height), its turn
+// (radians) and its growth (a part); None when there is no telling. Things that move on their own are left out: it is
+// the one movement most points agree on.
+fn camera_move(before: &[Grey], after: &[Grey]) -> Option<[f64; 4]> {
+    let (width, height) = (before[0].width as f64, before[0].height as f64);
+    let points = good_points(&before[0]);
+    // Each point from the middle of the picture, and how it moved.
+    let moved: Vec<[f64; 4]> = points
+        .iter()
+        .filter_map(|p| follow_point(before, after, *p).map(|m| [f64::from(p[0]) + 0.5 - width / 2.0, f64::from(p[1]) + 0.5 - height / 2.0, f64::from(m[0]), f64::from(m[1])]))
+        .collect();
+    if moved.len() < 12 || moved.len() * 4 < points.len() {
+        return None;
+    }
+    let off = |[x, y, turn, grow]: [f64; 4], p: &[f64; 4]| (x + grow * p[0] - turn * p[1] - p[2]).hypot(y + turn * p[0] + grow * p[1] - p[3]);
+    // Two points give a movement: the pair that the most others agree with.
+    let mut seed = 1u64;
+    let mut pick = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        moved[(seed >> 33) as usize % moved.len()]
+    };
+    let mut best = (0, [0.0; 4]);
+    for _ in 0..150 {
+        let (a, b) = (pick(), pick());
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let apart = dx * dx + dy * dy;
+        if apart < 400.0 {
+            continue;
+        }
+        let (mx, my) = (b[2] - a[2], b[3] - a[3]);
+        let (grow, turn) = ((dx * mx + dy * my) / apart, (dx * my - dy * mx) / apart);
+        let guess = [a[2] - grow * a[0] + turn * a[1], a[3] - turn * a[0] - grow * a[1], turn, grow];
+        let agree = moved.iter().filter(|p| off(guess, p) < 0.8).count();
+        if agree > best.0 {
+            best = (agree, guess);
+        }
+    }
+    if best.0 < 10 || best.0 * 4 < moved.len() {
+        return None;
+    }
+    // Then the best fit to all that agree, twice.
+    let mut found = best.1;
+    for _ in 0..2 {
+        let agree: Vec<&[f64; 4]> = moved.iter().filter(|p| off(found, p) < 0.8).collect();
+        let count = agree.len() as f64;
+        let mean = |n: usize| agree.iter().map(|p| p[n]).sum::<f64>() / count;
+        let [cx, cy, mx, my] = [mean(0), mean(1), mean(2), mean(3)];
+        let (mut spread, mut grow, mut turn) = (1e-9, 0.0, 0.0);
+        for p in &agree {
+            let [x, y, u, v] = [p[0] - cx, p[1] - cy, p[2] - mx, p[3] - my];
+            spread += x * x + y * y;
+            grow += x * u + y * v;
+            turn += x * v - y * u;
+        }
+        (grow, turn) = (grow / spread, turn / spread);
+        found = [mx - grow * cx + turn * cy, my - turn * cx - grow * cy, turn, grow];
+    }
+    Some([found[0] / width, found[1] / height, found[2], found[3]])
+}
+
+// How the camera moved up to each frame of a video (see camera_move), None where a new shot begins.
+fn camera_moves(input: &str, source: &VideoInfo, fps: f64) -> Result<Vec<Option<[f64; 4]>>> {
+    let small = (640.0 / f64::from(source.width.max(source.height))).min(1.0);
+    let options = FrameOptions { fps: Some(fps), width: Some(even(f64::from(source.width) * small).max(64)), ..Default::default() };
+    let mut frames = read_frames(input, &options)?.ahead(8);
+    let mut moves = Vec::new();
+    let mut last: Option<Vec<Grey>> = None;
+    loop {
+        // A few frames at a time, on every core.
+        let batch = frames.by_ref().take(32).collect::<Result<Vec<_>>>()?;
+        if batch.is_empty() {
+            break;
+        }
+        let mut sizes: Vec<Vec<Grey>> = last.take().into_iter().collect();
+        let first = sizes.is_empty();
+        sizes.par_extend(batch.par_iter().map(|frame| {
+            let big = Grey::of(frame);
+            let middle = big.half();
+            let small = middle.half();
+            vec![big, middle, small]
+        }));
+        if first {
+            moves.push(None);
+        }
+        moves.par_extend(sizes.par_windows(2).map(|pair| {
+            // Nothing to hold on to: another shot when the picture is another one, else a plain wall or a blur.
+            camera_move(&pair[0], &pair[1]).or_else(|| {
+                let (a, b) = (&pair[0][2].light, &pair[1][2].light);
+                let change = a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.len() as f32;
+                (change < 0.06).then_some([0.0; 4])
+            })
+        }));
+        last = sizes.pop();
+    }
+    Ok(moves)
 }
 
 /// Where and when a layer shows in `overlay` (x, y: its centre as fractions of the frame; width: fraction of the frame width).
@@ -2641,10 +3039,9 @@ pub fn commands() -> Commands {
         ),
         (
             "stabilize",
-            Command::new("stabilize <input> <output> [--strength 0..1] [--zoom 0.05]  (calms shaky handheld video; zoom hides the moving edges)", |a| {
+            Command::new("stabilize <input> <output> [--strength 0..1] [--zoom 0.05]  (calms shaky handheld video; zoom hides the moving edges: by itself as much as each shot needs, 0 keeps the whole picture)", |a| {
                 let (input, output) = in_out(a)?;
-                stabilize(&input, &output, optional_number_flag(a, "strength", 0.5)?, optional_number_flag(a, "zoom", 0.05)?)?;
-                answer(())
+                answer(stabilize(&input, &output, optional_number_flag(a, "strength", 0.5)?, a.number("zoom")?)?)
             }),
         ),
         (
