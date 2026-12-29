@@ -434,6 +434,8 @@ fn colors_a_video_does_not_explain_are_read_like_players_read_them() {
         let made = |name: &str| file(&format!("untagged-{size}-{name}"));
         ok(&["video", "frame", &video, &made("still.png"), "--time", "0.5"]);
         near_color("video frame", &rgba(&made("still.png"), Some("1x1+20+20"))[..3]);
+        ok(&["video", "frame", &video, &made("still.jpg"), "--time", "0.5"]);
+        near_color("video frame .jpg", &image::open(made("still.jpg")).unwrap().to_rgb8().get_pixel(20, 20).0);
         ok(&["video", "flip", &video, &made("flip.mp4"), "--direction", "horizontal"]);
         near_color("video flip", &frame(&made("flip.mp4")));
         ok(&["video", "reverse", &video, &made("reverse.mp4")]);
