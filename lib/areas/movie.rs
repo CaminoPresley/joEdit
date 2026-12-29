@@ -3109,6 +3109,14 @@ struct Stretch {
     filters: String,
     cut: Option<f64>,
     length: f64,
+    slow: Option<Slow>, // still to be done before the filters
+}
+
+// Sound slower than half speed, which ffmpeg only slows down in steps that smear every beat: video::slow_sound does it.
+struct Slow {
+    filters: String, // what makes it ready to be slowed down
+    reads: f64,      // how many seconds of it
+    speed: f64,
 }
 
 impl Stretch {
@@ -3178,8 +3186,11 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                 input.extend(strings!["-i", clip]);
                 // A sound that starts late is silent until then. (Its samples are counted anew before the silence at the end:
                 // where none are left at another speed, ffmpeg gives some without a time, and `trimmed` would never end.)
-                filters += &format!("aresample=async=1:first_pts=0,{}{AUDIO_FORMAT},volume={},asetpts=N/SR/TB,apad,{}", tempo_filter(speed), num(volume), trimmed(*long));
-                stretches.push(Stretch { input, filters, cut: *cut, length: *long });
+                filters += "aresample=async=1:first_pts=0,";
+                let slow = (speed < 0.5).then(|| Slow { filters: format!("{}{AUDIO_FORMAT}", std::mem::take(&mut filters)), reads: footage_read(scene, *long), speed });
+                let ready = if slow.is_some() { String::new() } else { format!("{}{AUDIO_FORMAT},", tempo_filter(speed)) };
+                filters += &format!("{ready}volume={},asetpts=N/SR/TB,apad,{}", num(volume), trimmed(*long));
+                stretches.push(Stretch { input, filters, cut: *cut, length: *long, slow });
                 silent = false;
             }
             _ => {
@@ -3187,7 +3198,7 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                 // Silent scenes in a row are one silence (unless a sound still fades out when the next one comes).
                 match stretches.last_mut().filter(|last| silent && last.stands_clear(*cut)) {
                     Some(last) => last.length += long - cut.unwrap_or(0.0),
-                    None => stretches.push(Stretch { input: Vec::new(), filters: String::new(), cut: *cut, length: *long }),
+                    None => stretches.push(Stretch { input: Vec::new(), filters: String::new(), cut: *cut, length: *long, slow: None }),
                 }
                 silent = true;
                 if let Some(last) = stretches.last_mut() {
@@ -3201,6 +3212,17 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
     if kept(&file).is_some() {
         touch(&file);
         return Ok(file);
+    }
+    for (n, stretch) in stretches.iter_mut().enumerate() {
+        let Some(slow) = stretch.slow.take() else { continue };
+        let (as_it_is, slowed) = (ctx.temp_file(&format!("as-it-is-{n}.f32")), ctx.temp_file(&format!("slow-{n}.f32")));
+        let graph = format!("[0:a:0]{},apad,atrim=end={}[sound]", slow.filters, num(round_to(slow.reads, 6)));
+        ffmpeg(&[&stretch.input[..], &strings!["-filter_complex", graph, "-map", "[sound]", "-ac", 2, "-c:a", "pcm_f32le", "-f", "f32le", as_it_is]].concat())?;
+        let samples: Vec<f32> = fs::read(&as_it_is)?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let mut file = std::io::BufWriter::new(fs::File::create(&slowed)?);
+        video::slow_sound(&samples, 2, slow.speed, |sample| file.write_all(&sample.to_le_bytes()))?;
+        file.flush()?;
+        stretch.input = strings!["-f", "f32le", "-ar", 48000, "-ac", 2, "-i", slowed];
     }
     // -copyts (see reading_from) counts for everything one ffmpeg reads. So a clip that needs it is read by one of its own.
     for (n, stretch) in stretches.iter_mut().enumerate().filter(|(_, stretch)| stretch.input.iter().any(|arg| arg == "-copyts")) {
@@ -3221,7 +3243,7 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                 files += 1;
                 join_stretches(&few, &strings!["-c:a", "pcm_f32le", file])?;
                 let length = few.iter().map(|one| one.length).sum::<f64>() - few.iter().skip(1).filter_map(|one| one.cut).sum::<f64>();
-                let joined = Stretch { input: strings!["-i", file], filters: "anull".into(), cut: few[0].cut, length };
+                let joined = Stretch { input: strings!["-i", file], filters: "anull".into(), cut: few[0].cut, length, slow: None };
                 few.clear();
                 if stretch.stands_clear(cuts.get(n + 1).copied().flatten()) { longer.push(joined) } else { few.push(joined) }
             }
