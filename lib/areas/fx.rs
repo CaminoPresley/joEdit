@@ -2081,11 +2081,12 @@ pub fn run_transition(shader: &TransitionShader, from: &Picture, to: &Picture, p
         return shader.shader.draw(width, height, &[&from.blurred(sigma)?, &to.blurred(sigma)?], &borrowed(&numbers));
     }
     if shader.squares {
-        // As the shader works them out.
-        let (now, steps, least) = (eased as f32, shader.settings["steps"].at(progress)[0] as f32, shader.settings["squaresMin"].at(progress));
+        // As the shader works them out, for which both settings are whole numbers.
+        let whole = |name: &str| -> Vec<f32> { shader.settings[name].at(progress).iter().map(|n| (*n as f32).round()).collect() };
+        let (now, steps, least) = (eased as f32, whole("steps")[0], whole("squaresMin"));
         let near = now.min(1.0 - now);
         let dist = if steps > 0.0 { (near * steps).ceil() / steps } else { near };
-        let (wide, high) = (2.0 * dist / least[0] as f32 * width as f32, 2.0 * dist / least[1] as f32 * height as f32);
+        let (wide, high) = (2.0 * dist / least[0] * width as f32, 2.0 * dist / least[1] * height as f32);
         return shader.shader.draw(width, height, &[&cells(from, wide, high)?, &cells(to, wide, high)?], &borrowed(&numbers));
     }
     if shader.sizes {

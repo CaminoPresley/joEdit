@@ -576,6 +576,11 @@ fn cells_show_the_mean_of_what_they_cover_in_any_shape() {
         let made = half_way("pixelize", set, &stripes);
         assert!(spread(&made) > spread(&stripes) * 0.95, "{set}: {} became {}", spread(&stripes), spread(&made));
     }
+    // Settings that move are rounded as the graphics chip rounds them: with 0.3 steps there are none, and the cells are tiny.
+    let halves = picture(&|x, _| if x < width / 2 { 220 } else { 30 });
+    let moving = fx::prepare_transition("pixelize", &fx::parse_set("steps=0@0>10@1").unwrap()).unwrap();
+    let made = fx::transition_frame(&moving, &halves, &halves, width, height, 0.03).unwrap();
+    assert!(spread(&made) > spread(&halves) * 0.95, "steps that begin: {} became {}", spread(&halves), spread(&made));
     // One white pixel in 16: every cell of 32 x 18 is as bright as they are together (in light: 1/16 of white).
     let dots = picture(&|x, y| if x % 4 == 0 && y % 4 == 0 { 255 } else { 0 });
     for name in ["pixelize", "hexagonalize"] {
