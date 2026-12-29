@@ -64,6 +64,8 @@ pub struct SpeakOptions {
     pub style: Option<String>,    // expressive: how to say it ("warm, unhurried")
     pub language: Option<String>, // expressive: en, zh, de, es, fr, ja, ko
     pub seed: Option<f64>,        // expressive: another number is another take
+    /// An empty line in the text is a longer pause. Films leave it out: their voice-overs keep the length they were cut to.
+    pub paragraphs: bool,
 }
 
 // ---------- Text to sounds (phonemes) ----------
@@ -231,7 +233,7 @@ const MONEY: &[(&str, [&str; 4])] = &[
     ("¥", ["yen", "yen", "", ""]),
 ];
 
-// Units after a number: (as written, one, many). Letters people spell out (fps, GB as "G B") are left to the voice.
+// Units after a number: (as written, one, many).
 const UNITS: &[(&str, &str, &str)] = &[
     ("km/h", "kilometer per hour", "kilometers per hour"), ("mph", "mile per hour", "miles per hour"), ("fps", "frame per second", "frames per second"),
     ("°C", "degree Celsius", "degrees Celsius"), ("°F", "degree Fahrenheit", "degrees Fahrenheit"), ("°", "degree", "degrees"),
@@ -239,31 +241,38 @@ const UNITS: &[(&str, &str, &str)] = &[
     ("GHz", "gigahertz", "gigahertz"), ("MHz", "megahertz", "megahertz"), ("kHz", "kilohertz", "kilohertz"), ("Hz", "hertz", "hertz"),
     ("TB", "terabyte", "terabytes"), ("GB", "gigabyte", "gigabytes"), ("MB", "megabyte", "megabytes"), ("KB", "kilobyte", "kilobytes"), ("kB", "kilobyte", "kilobytes"),
     ("kg", "kilogram", "kilograms"), ("mg", "milligram", "milligrams"), ("km", "kilometer", "kilometers"), ("cm", "centimeter", "centimeters"), ("mm", "millimeter", "millimeters"),
-    ("ml", "milliliter", "milliliters"), ("lbs", "pounds", "pounds"), ("lb", "pound", "pounds"), ("oz", "ounce", "ounces"), ("ft", "foot", "feet"),
+    ("ml", "milliliter", "milliliters"), ("lbs", "pound", "pounds"), ("lb", "pound", "pounds"), ("oz", "ounce", "ounces"), ("ft", "foot", "feet"),
     ("ms", "millisecond", "milliseconds"), ("min", "minute", "minutes"), ("px", "pixel", "pixels"), ("dB", "decibel", "decibels"),
     ("g", "gram", "grams"), ("m", "meter", "meters"), ("x", "times", "times"),
 ];
 
-// Short forms and what they stand for: (pattern, words). Those at the end of a sentence keep their full stop.
+// Words that start a sentence and are no part of a name: "on Baker St. She left" ends a sentence, "St. Paul" does not.
+const STARTERS: &str = "The|He|She|It|We|They|I|You|But|And|Or|In|A|An|This|That|These|Those|There|Then|So|When|Where|While|If|His|Her|My|Our|Your|Their|Its|No|Yes|What|Who|Why|How|Now|For|On|At|As|By|To|From|With|After|Before|Not|One|Two|Everyone|Nobody|Both|All|Some|Is|Was|Did|Do|Let|Please";
+
+// What stands before a name: (as written, words).
+const TITLES: &[(&str, &str)] = &[
+    ("Prof", "Professor"), ("Gen", "General"), ("Sen", "Senator"), ("Rep", "Representative"), ("Gov", "Governor"), ("Lt", "Lieutenant"), ("Capt", "Captain"),
+    ("Sgt", "Sergeant"), ("Col", "Colonel"), ("Rev", "Reverend"), ("Hon", "Honorable"), ("Mt", "Mount"),
+];
+
+// What stands after a name: "Baker St.", "Acme Inc.".
+const AFTER_NAMES: &[(&str, &str)] = &[
+    ("St", "Street"), ("Ave", "Avenue"), ("Rd", "Road"), ("Blvd", "Boulevard"), ("Jr", "Junior"), ("Inc", "Incorporated"), ("Ltd", "Limited"), ("Corp", "Corporation"), ("Co", "Company"),
+];
+
+// Other short forms and signs and what they stand for: (pattern, words). A form is here only when the words around it
+// leave no doubt; any other is said by espeak-ng ("I said no. 5 people came" is not number 5).
 const SHORT_FORMS: &[(&str, &str)] = &[
-    (r"\bProf\.(?= [A-Z])", "Professor"), (r"\bGen\.(?= [A-Z])", "General"), (r"\bSen\.(?= [A-Z])", "Senator"), (r"\bRep\.(?= [A-Z])", "Representative"),
-    (r"\bGov\.(?= [A-Z])", "Governor"), (r"\bLt\.(?= [A-Z])", "Lieutenant"), (r"\bCapt\.(?= [A-Z])", "Captain"), (r"\bSgt\.(?= [A-Z])", "Sergeant"),
-    (r"\bCol\.(?= [A-Z])", "Colonel"), (r"\bRev\.(?= [A-Z])", "Reverend"), (r"\bHon\.(?= [A-Z])", "Honorable"), (r"\bMt\.(?= [A-Z])", "Mount"),
-    // "Baker St. in" is a street, "St. Paul" a saint.
-    (r"(?<=[a-z] )St\.??(?= [a-z]|[,;:!?]|\.?$)", "Street"), (r"\bSt\.(?= [A-Z])", "Saint"),
-    (r"(?<=[a-z] )Ave\b\.??(?= [a-z]|[,;:!?]|\.?$)", "Avenue"), (r"(?<=[a-z] )Rd\b\.??(?= [a-z]|[,;:!?]|\.?$)", "Road"), (r"(?<=[a-z] )Blvd\b\.??(?= [a-z]|[,;:!?]|\.?$)", "Boulevard"),
-    (r"\bJr\b\.?(?= [a-z]|[,;:!?])", "Junior"), (r"\bSr\b\.?(?= [a-z]|[,;:!?])", "Senior"), (r"\bJr\b", "Junior"),
-    (r"\bInc\.(?= [a-z]|[,;:!?])", "Incorporated"), (r"\bInc\b", "Incorporated"), (r"\bLtd\.(?= [a-z]|[,;:!?])", "Limited"), (r"\bLtd\b", "Limited"),
-    (r"\bCorp\.(?= [a-z]|[,;:!?])", "Corporation"), (r"\bCorp\b", "Corporation"), (r"(?<=[a-z] )Co\.(?= [a-z]|[,;:!?])", "Company"),
-    (r"\b[Vv]s\b\.?", "versus"), (r"\bapprox\.", "approximately"), (r"\bdept\.", "department"), (r"\b[Ee]st\. (?=\d)", "established "), (r"\bmin\.(?= [a-z])", "minutes"),
-    (r"\b[Nn]o\. ?(?=\d)", "number "), (r"\bNos\. ?(?=\d)", "numbers "), (r"\b[Ff]ig\. ?(?=\d)", "figure "), (r"\b[Vv]ol\. ?(?=\d)", "volume "), (r"\b[Ee]p\. ?(?=\d)", "episode "),
-    (r"\bpp\. ?(?=\d)", "pages "), (r"\bp\. ?(?=\d)", "page "), (r"\b[Cc]h\. ?(?=\d)", "chapter "), (r"\b[vV](?=\d+(?:\.\d+)*\b)", "version "),
-    (r"\bMon\.(?=[ ,-])", "Monday"), (r"\bTues?\.(?=[ ,-])", "Tuesday"), (r"\bWed\.(?=[ ,-])", "Wednesday"), (r"\bThu(?:rs?)?\.(?=[ ,-])", "Thursday"), (r"\bFri\.(?=[ ,-])", "Friday"),
-    (r"\bMon\b(?=\.|-)", "Monday"), (r"\bWed\b(?=\.|-)", "Wednesday"), (r"\bFri\b", "Friday"),
-    (r"\bSat\.(?= [a-z0-9]|,|-)", "Saturday"), (r"\bSun\.(?= [a-z0-9]|,|-)", "Sunday"),
-    (r"\bw/o\b", "without"), (r"\bw/(?= ?[a-z])", "with "), (r"\b24/7\b", "24 7"), (r"\b9/11\b", "9 11"), (r"\band/or\b", "and or"), (r"(?<![/\w.])([a-z]{2,})/([a-z]{2,})(?![/\w])", "$1 or $2"),
-    (r"\b([CF])#", "${1} sharp"), (r"\bC\+\+", "C plus plus"), (r"#(?=\d)", "number "), (r"#(?=[A-Za-z])", "hashtag "), (r"[~≈] ?(?=[\d$€£])", "about "), (r" ?≥ ?", " at least "), (r" ?≤ ?", " at most "), (r" ?± ?", " plus or minus "),
-    (r"(?<=\d) ?[x×] ?(?=\d)", " by "), (r" × ", " times "), (r" ?→ ?", " to "), (r"[™®©]", ""),
+    (r"\bSr\.(?= [a-z])", "Senior"), (r"\b[Vv]s\b\.?", "versus"), (r"\bapprox\.", "approximately"), (r"\bdept\.", "department"), (r"(?<=\d) ?(min|lbs?|oz|ft)\.(?= [a-z])", " $1"),
+    (r"\b[Ee]st\. (?=(?:1[5-9]|20)\d\d(?:[.,;:!?)]|$))", "established "),
+    (r"\bNos\. ?(?=\d)", "numbers "), (r"\bFig\. ?(?=\d)|(?<=\(|see |See |in |In )fig\. ?(?=\d)", "figure "), (r"\b[Vv]ol\. ?(?=\d)", "volume "), (r"\b[Ee]p\. ?(?=\d)", "episode "),
+    (r"\bpp\. ?(?=\d)", "pages "), (r"(?<=\(|see |See |on |On |, )p\. ?(?=\d)", "page "), (r"\b[vV](?=\d+\.\d)", "version "),
+    (r"\bMon\.(?= [a-z]|,)|\bMon(?=[-–](?:Tue|Wed|Thu|Fri|Sat|Sun))", "Monday"), (r"\bTues?\.(?= [a-z]|,)", "Tuesday"), (r"\bWed\.(?= [a-z]|,)|\bWed(?=[-–](?:Thu|Fri|Sat|Sun))", "Wednesday"),
+    (r"\bThu(?:rs?)?\.(?= [a-z]|,)", "Thursday"), (r"\bFri\.(?= [a-z]|,)|\bFri\b", "Friday"), (r"\bSat\.(?= [a-z]|,)", "Saturday"), (r"\bSun\.(?= [a-z]|,)", "Sunday"),
+    (r"(?<![/\w])w/o\b", "without"), (r"(?<![/\w])w/(?= ?[a-z])", "with "), (r"(?<![\d/])24/7(?![\d/])", "24 7"), (r"(?<![\d/])9/11(?![\d/]| of)", "9 11"),
+    (r"\band/or\b", "and or"), (r"(?<![/\w.])(he|she|his|her|him|He|She|His|Her)/(she|he|her|hers|his)(?![/\w])", "$1 or $2"),
+    (r"\b([CF])#(?!\w)", "${1} sharp"), (r"\bC\+\+", "C plus plus"), (r"(?<!\w)#(?=\d{1,4}\b)", "number "), (r"(?<!\w)#(?=[A-Za-z])(?![0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?\b)", "hashtag "),
+    (r"[~≈] ?(?=[\d$€£])", "about "), (r"\b(\d{3,5})[x×](\d{3,5})\b", "$1 by $2"), (r"[™®]", ""),
 ];
 
 // A number, one part of money or a measure: 5, 1,250, 2.5.
@@ -327,34 +336,69 @@ fn spelled(letters: &str) -> String {
 }
 
 // English text the way a narrator says it: web addresses, dates, times, money, units, fractions, telephone numbers,
-// Roman numerals and short forms in words. Done to the whole text, before it is cut into sentences ("Dr. Smith").
-fn read_english(text: &str, american: bool) -> String {
+// Roman numerals and short forms in words, each only where the words around it make it certain. What may mean two things
+// ("5/6/2026", "Part 1/2") is left as it is, for espeak-ng. Done to the whole text, before it is cut into sentences.
+fn read_english(text: &str) -> String {
     let mut text = text.replace(['‘', '’'], "'").replace(['\u{a0}', '\u{202f}', '\u{2009}'], " ").replace(['\u{2011}', '\u{2212}'], "-");
-    // Web and mail addresses, and file names: "joe@site.com" → "joe at site dot com".
+    let starts = |word: &str| STARTERS.split('|').any(|starter| starter == word);
+    let capital = |word: &str| word.starts_with(char::is_uppercase);
+    let group = |f: &fancy_regex::Captures, n: usize| f.get(n).map_or(String::new(), |g| g.as_str().to_string());
+    // Web and mail addresses, and file names: "joe@site.com" → "joe at site dot com". Endings that are words too
+    // ("it", "me") need more than a full stop: a mistyped "end.it was" is no address.
     let address = |found: &str| {
         let mut said = found.replace('@', " at ").replace('.', " dot ").replace('/', " slash ").replace('_', " underscore ").replace('-', " dash ").replace('&', " and ").replace('=', " equals ").replace(['?', '#'], " ").replace(':', " colon ");
         said = said.trim().trim_end_matches("slash").trim_end().replace("www ", "W W W ");
         said.split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    rewrite(&mut text, r"(?i)\b(?:https?://)?((?:[a-z0-9_.+-]+@)?(?:[a-z0-9-]+\.)+(?:com|org|net|io|ai|dev|app|co|edu|gov|uk|de|fr|es|it|eu|us|ca|tv|me|info|js|ts|py|rs|json|html|css|txt|md|pdf|png|jpg|gif|svg|mp3|mp4|mov|wav|zip|exe)\b(?:/[\w./?=&#%-]*[\w/])?)", |f| address(&f[1]));
-    // Dates: 2026-12-29, 12/29/2026 (day first in British English, or when only that can be a date).
+    rewrite(&mut text, r"\b(?:https?://((?:[\w-]+\.)+[a-z]{2,}\b(?:/[\w./?=&#%-]*[\w/])?)|((?:[\w.+-]+@|www\.)(?:[\w-]+\.)+[a-z]{2,}\b(?:/[\w./?=&#%-]*[\w/])?)|((?:[\w-]+\.)+(?:com|COM|org|net|NET|io|ai|dev|edu|gov|uk|js|ts|py|rs|json|html|css|txt|md|pdf|png|jpg|gif|svg|mp3|mp4|mov|wav|zip|exe)\b(?:/[\w./?=&#%-]*[\w/])?))", |f| address(&(group(f, 1) + &group(f, 2) + &group(f, 3))));
+    // Dates: 2026-12-29, 12/29/2026. In 5/6/2026 the day may be either number, so it is left alone.
     let number = |text: &str| text.parse::<u32>().unwrap_or(0);
-    rewrite(&mut text, r"\b(\d{4})-(\d{2})-(\d{2})\b", |f| say_date(&f[1], number(&f[2]), number(&f[3])).unwrap_or(f[0].to_string()));
-    rewrite(&mut text, r"\b(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})\b", |f| {
+    rewrite(&mut text, r"\b(\d{4})-(\d{2})-(\d{2})\b(?!-)", |f| say_date(&f[1], number(&f[2]), number(&f[3])).unwrap_or(f[0].to_string()));
+    rewrite(&mut text, r"(?<![\d/])(\d{1,2})/(\d{1,2})/(\d{4})\b(?!/)", |f| {
         let (first, second) = (number(&f[1]), number(&f[2]));
-        let (month, day) = if first > 12 || !american && second <= 12 { (second, first) } else { (first, second) };
-        say_date(&f[3], month, day).unwrap_or(f[0].to_string())
+        let (month, day) = if first > 12 { (second, first) } else { (first, second) };
+        if day > 12 || day == month { say_date(&f[3], month, day) } else { None }.unwrap_or(f[0].to_string())
     });
-    rewrite(&mut text, r"\b(Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\b\.?(?= \d)", |f| MONTHS.iter().find(|m| m.starts_with(&f[1])).unwrap_or(&"").to_string());
-    rewrite(&mut text, &format!(r"\b({}) (\d{{1,2}})(?=,? \d{{4}}\b|[,;.!?]|$)(?!\.\d)", MONTHS.join("|")), |f| format!("{} {}", &f[1], ordinal(number(&f[2]))));
-    // Initials: "U.S." → "U S". The last full stop stays where it can also end the sentence.
+    // "Jan" is a name too.
+    rewrite(&mut text, r"\b(?:(Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\b\.?(?= \d)|(?<=[Oo]n |[Ii]n |[Ss]ince |[Uu]ntil )(Jan)\b\.?(?= \d)|(Jan)\b\.?(?= \d{1,2}, \d{4}\b| \d{4}\b))", |f| {
+        let short = group(f, 1) + &group(f, 2) + &group(f, 3);
+        MONTHS.iter().find(|m| m.starts_with(&short)).unwrap_or(&"").to_string()
+    });
+    rewrite(&mut text, &format!(r"\b({}) (\d{{1,2}})(?=,? \d{{4}}\b|[,;.!?]|$)(?![.,]\d)", MONTHS.join("|")), |f| match number(&f[2]) {
+        day @ 1..=31 => format!("{} {}", &f[1], ordinal(day)),
+        _ => f[0].to_string(),
+    });
+    // Initials: "U.S." → "U S". The full stop goes only where the sentence goes on for certain.
     rewrite(&mut text, r"\b(?:e\.g|i\.e)\.,?", |f| if f[0].starts_with('e') { "for example," } else { "that is," }.to_string());
     rewrite(&mut text, r"(\d|o'clock) ?([AaPp])\.?[Mm]\b(?:\.(?= [a-z]|[,;:!?]))?", |f| format!("{} {} em", &f[1], if f[2].eq_ignore_ascii_case("a") { "ay" } else { "pee" }));
-    rewrite(&mut text, r"\b((?:[A-Za-z]\.){2,})(?=(\s*$|\s+(?:The|He|She|It|We|They|I|You|But|And|In|A|An|This|That|These|There|So|When|If|His|Her|My|Our|Their|Its|No|Yes|What|Now|For|On|At|As|By)\b)?)", |f| format!("{}{}", spelled(&f[1]), if f.get(2).is_some() { "." } else { "" }));
-    rewrite(&mut text, r"\b([A-Z])([/&])([A-Z])\b", |f| format!("{}{}{}", spelled(&f[1]), if &f[2] == "&" { " and " } else { " " }, spelled(&f[3])));
-    // The marks of a list say nothing; a dash with spaces around it is a pause, also typed as "-" or "--".
-    rewrite(&mut text, r"(?m)^[ \t]*[-*•][ \t]+", |_| String::new());
-    rewrite(&mut text, r"(?<!\d)[ \t]+-{1,3}[ \t]+|[ \t]+-{2,3}[ \t]+|(?<=\w)--(?=\w)", |_| " — ".to_string());
+    rewrite(&mut text, r"\b((?:[A-Za-z]\.){2,})(?=(\s+[a-z]|[,;:!?)'-])?)", |f| spelled(&f[1]) + if f.get(2).is_some() { "" } else { "." });
+    rewrite(&mut text, r"(?<![\w/&])(?:([A-Z])&([A-Z])|(N/A|I/O|A/B|A/C))(?![\w/&])", |f| match f.get(3) {
+        Some(letters) => spelled(letters.as_str()),
+        None => format!("{} and {}", spelled(&f[1]), spelled(&f[2])),
+    });
+    // Titles before a name, and what stands after one. "St." is a street after a name and a saint before one; between
+    // two names ("Baker St. Paul came") it may be either.
+    let titles: Vec<&str> = TITLES.iter().map(|(short, _)| *short).collect();
+    rewrite(&mut text, &format!(r"\b({})\. (?=[A-Z][a-z])(?!(?:{STARTERS})\b)", titles.join("|")), |f| {
+        let (_, words) = TITLES.iter().find(|(short, _)| *short == &f[1]).unwrap_or(&("", ""));
+        format!("{words} ")
+    });
+    let after: Vec<&str> = AFTER_NAMES.iter().map(|(short, _)| *short).collect();
+    rewrite(&mut text, &format!(r"\b([A-Z][\w'&-]*|\d+(?:st|nd|rd|th))(,?) ({})\b(\.?)(?=(\s+[a-z]|[,;:!?)])?(\s*$|\s+(?:{STARTERS})\b)?)", after.join("|")), |f| {
+        let (_, words) = AFTER_NAMES.iter().find(|(short, _)| *short == &f[3]).unwrap_or(&("", ""));
+        let (goes_on, ends) = (f.get(5).is_some(), f.get(6).is_some());
+        if starts(&f[1]) || matches!(&f[3], "St" | "Co") && !goes_on && !ends {
+            return f[0].to_string();
+        }
+        format!("{}{} {words}{}", &f[1], &f[2], if goes_on { "" } else { &f[4] })
+    });
+    rewrite(&mut text, &format!(r"(?:(\S+) )?\bSt\. (?=[A-Z][a-z])(?!(?:{STARTERS})\b)"), |f| {
+        let before = group(f, 1);
+        let certain = !before.starts_with(|c: char| c.is_uppercase() || c.is_numeric()) || starts(&before) || before.ends_with(['.', ',', '!', '?', ';', ':']) || ["Mount", "Fort", "Port", "Lake", "East", "West", "North", "South"].contains(&before.as_str());
+        if certain { format!("{before}{}Saint ", if before.is_empty() { "" } else { " " }) } else { f[0].to_string() }
+    });
+    // "Chanel No. 5" is a number, "I said no. 5 people came" is not.
+    rewrite(&mut text, r"\b(\w+) No\. ?(?=\d)", |f| if ["said", "say", "says", "answered", "replied", "shouted", "yelled", "wrote", "told", "voted", "just", "simply"].contains(&&f[1]) { f[0].to_string() } else { format!("{} number ", &f[1]) });
     for (find, put) in SHORT_FORMS {
         if let std::borrow::Cow::Owned(new) = pattern(find).replace_all(&text, *put) {
             text = new;
@@ -362,52 +406,81 @@ fn read_english(text: &str, american: bool) -> String {
     }
     rewrite(&mut text, r"(?<=[$€£])\.(?=\d)", |_| "0.".to_string());
     // Money, before or after the number, also from one number to another and per something.
-    rewrite(&mut text, &format!(r"(?:\bUS)?([$€£¥]) ?({NUMBER})[-–]\$?({NUMBER})\b"), |f| format!("{} to {}", &f[2], say_money(&f[1], &f[3], "")));
-    rewrite(&mut text, &format!(r"(?:\bUS)?([$€£¥]) ?({NUMBER})((?:[KkMBT]|bn|mn|tn|m)\b| (?:hundred|thousand|(?:[bm]|tr)illion)\b)?"), |f| say_money(&f[1], &f[2], f.get(3).map_or("", |s| s.as_str())));
+    rewrite(&mut text, &format!(r"(?:\bUS)?([$€£¥]) ?({NUMBER})[-–]\$?({NUMBER})\b(?![-–]|,?\d)"), |f| format!("{} to {}", &f[2], say_money(&f[1], &f[3], "")));
+    rewrite(&mut text, &format!(r"(?:\bUS)?([$€£¥]) ?({NUMBER})((?:[KkMBT]|bn|mn|tn|m)\b| (?:hundred|thousand|(?:[bm]|tr)illion)\b)?"), |f| say_money(&f[1], &f[2], &group(f, 3)));
     rewrite(&mut text, &format!(r"\b({NUMBER}) ?([€£¥])"), |f| say_money(&f[2], &f[1], ""));
     rewrite(&mut text, r"(?<=dollars|dollar|cents|euros|euro|pounds|pound|pence)/(?=[a-z])", |_| " per ".to_string());
-    rewrite(&mut text, r"\+(\d{1,3}(?:[ .-]\(?\d{2,4}\)?){2,4})\b", |f| f[1].split([' ', '.', '-']).map(spelled).collect::<Vec<_>>().join(", "));
-    // Telephone numbers, digit by digit; fractions; units; times; scores and shapes (16:9).
-    rewrite(&mut text, r"(?<![\d.,-])(?:(\+?\d{1,2})[ .-])?(?:\(?(\d{3})\)?[ .-])?(\d{3})[-.](\d{4})\b(?!-\d)", |f| {
-        (1..=4).filter_map(|n| f.get(n)).map(|part| spelled(part.as_str())).collect::<Vec<_>>().join(", ")
+    // Telephone numbers, digit by digit: with the + of a country, or with an area code (555-1234 may be a range).
+    rewrite(&mut text, r"\+(\d{1,3}(?:[ .-]\(?\d{2,4}\)?){2,4})\b(?![-.]?\d)", |f| {
+        if f[1].chars().filter(char::is_ascii_digit).count() < 8 { return f[0].to_string() }
+        f[1].split([' ', '.', '-']).map(spelled).collect::<Vec<_>>().join(", ")
     });
-    rewrite(&mut text, r"(?:\b(\d+)[ -]|(\d)(?=[½¼¾⅓⅔]))?(?:(?<![\d/])([1-9])/([2348])(?![\d/])|([½¼¾⅓⅔]))", |f| {
-        let part = match (f.get(5).map(|c| c.as_str()), f.get(3).map_or("", |n| n.as_str()), f.get(4).map_or("", |n| n.as_str())) {
-            (Some("½"), ..) | (_, "1", "2") => "one half",
-            (Some("¼"), ..) | (_, "1", "4") => "one quarter",
-            (Some("¾"), ..) | (_, "3", "4") => "three quarters",
-            (Some("⅓"), ..) | (_, "1", "3") => "one third",
-            (Some("⅔"), ..) | (_, "2", "3") => "two thirds",
+    rewrite(&mut text, r"(?<![\d.,+-])(?:(1)[ .-])?(?:\((\d{3})\) ?|(\d{3})([-.]))(\d{3})([-.])(\d{4})\b(?![-.]?\d)", |f| {
+        if !group(f, 4).is_empty() && f[4] != f[6] { return f[0].to_string() }
+        [1, 2, 3, 5, 7].iter().filter_map(|n| f.get(*n)).map(|part| spelled(part.as_str())).collect::<Vec<_>>().join(", ")
+    });
+    // Fractions: after a whole number, before what is measured, or as one sign. "Part 1/2" is one of two.
+    rewrite(&mut text, r"(?:\b(\d+)[ -]|(\d)(?=[½¼¾⅓⅔])|(?i:\b(part|episode|page|step|video|day|week|chapter|round|level|phase|lesson|slide|unit) ))?(?:(?<![\d/])([1-9])/([2348])(?![\d/])(?=( (?:of|cups?|inch(?:es)?|miles?|hours?|teaspoons?|tablespoons?|tsp|tbsp|pounds?|way|full|an?|the|off)\b)?)|([½¼¾⅓⅔]))", |f| {
+        let part = match (group(f, 7).as_str(), group(f, 4).as_str(), group(f, 5).as_str()) {
+            ("½", ..) | (_, "1", "2") => "one half",
+            ("¼", ..) | (_, "1", "4") => "one quarter",
+            ("¾", ..) | (_, "3", "4") => "three quarters",
+            ("⅓", ..) | (_, "1", "3") => "one third",
+            ("⅔", ..) | (_, "2", "3") => "two thirds",
             (_, "1", "8") => "one eighth",
             _ => return f[0].to_string(),
         };
+        let counted = group(f, 3);
+        if f.get(7).is_none() && f.get(6).is_none() || !counted.is_empty() && f.get(7).is_none() {
+            return f[0].to_string();
+        }
         match f.get(1).or(f.get(2)) {
             Some(whole) => format!("{} and {}", whole.as_str(), part.replace("one half", "a half").replace("one quarter", "a quarter")),
-            None => part.to_string(),
+            None if counted.is_empty() => part.to_string(),
+            None => format!("{counted} {part}"),
         }
     });
+    // Units. "a 5 km run" has one kilometer; "5m views" and "5g" may be other things than meters and grams.
     let units: Vec<&str> = UNITS.iter().map(|(unit, ..)| *unit).collect();
-    rewrite(&mut text, &format!(r"(?<![\w.])(-?)({NUMBER}) ?({})(?![\w°/])", units.join("|")), |f| {
-        let (_, one, many) = UNITS.iter().find(|(unit, ..)| *unit == &f[3]).unwrap_or(&("", "", ""));
-        format!("{}{} {}", if f[1].is_empty() { "" } else { "minus " }, &f[2], if &f[2] == "1" { one } else { many })
+    rewrite(&mut text, &format!(r"(?<![\w.])((?:[Aa]n? )?)(-?)({NUMBER})( ?)({})(?![\w°/])(?=(?: ([a-z]+))?)", units.join("|")), |f| {
+        let (_, one, many) = UNITS.iter().find(|(unit, ..)| *unit == &f[5]).unwrap_or(&("", "", ""));
+        let (apart, next) = (!f[4].is_empty(), group(f, 6));
+        let next = next.as_str();
+        let certain = match &f[5] {
+            "x" => !apart && (next.ends_with("er") || ["more", "less", "as", "the"].contains(&next)),
+            "g" => apart || next == "of",
+            "m" if apart => !["people", "users", "views", "followers", "subscribers", "downloads", "dollars", "euros", "customers", "years"].contains(&next),
+            "m" => ["deep", "long", "tall", "wide", "high", "away", "apart", "race", "sprint", "below", "above", "from"].contains(&next),
+            _ => true,
+        };
+        if !certain {
+            return f[0].to_string();
+        }
+        let before_thing = !f[1].is_empty() && !next.is_empty() && !["away", "from", "of", "to", "and", "or", "in", "per", "is"].contains(&next);
+        format!("{}{}{} {}", &f[1], if f[2].is_empty() { "" } else { "minus " }, &f[3], if &f[3] == "1" || before_thing { one } else { many })
     });
     rewrite(&mut text, r"(?<![\d:])((?:[01]?\d|2[0-3])):([0-5]\d)(?![\d:])( (?:ay|pee) em)?", |f| {
-        let (hours, minutes, half) = (number(&f[1]), number(&f[2]), f.get(3).map_or("", |half| half.as_str()));
+        let (hours, minutes, half) = (number(&f[1]), number(&f[2]), group(f, 3));
         match minutes {
             0 if !half.is_empty() => format!("{hours}{half}"),
-            0 if hours > 12 || hours == 0 => format!("{hours} hundred"),
+            0 if hours > 12 || hours == 0 => f[0].to_string(),
             0 => format!("{hours} o'clock"),
             1..10 => format!("{hours} oh {minutes}{half}"),
             _ => format!("{hours} {minutes}{half}"),
         }
     });
-    rewrite(&mut text, r"(?<![\d:])(\d+):(\d+)(?![\d:])", |f| format!("{} to {}", &f[1], &f[2]));
-    // Versions: "3.0.0" → "3 point 0 point 0".
-    rewrite(&mut text, r"\b\d+(?:\.\d+){2,}\b", |f| f[0].replace('.', " point "));
-    // Roman numerals after a name or a thing that is counted: "Henry VIII", "Chapter IV".
-    rewrite(&mut text, r"\b(Henry|Elizabeth|Louis|George|Charles|William|Edward|James|Richard|Philip|Napoleon|John Paul|Benedict|Pius|Leo|Catherine|Frederick|Nicholas) ([IVX]+)\b", |f| roman(&f[2]).filter(|_| &f[2] != "I" || &f[1] != "George").map_or(f[0].to_string(), |n| format!("{} the {}", &f[1], ordinal(n))));
-    rewrite(&mut text, r"\b([A-Z][a-z]{2,}) ([IVX]{2,})\b", |f| roman(&f[2]).map_or(f[0].to_string(), |n| format!("{} {n}", &f[1])));
-    rewrite(&mut text, r"\b(IV|VI)\b", |f| spelled(&f[1]));
+    // Scores and the shapes of pictures, not the verses of a book ("John 3:8").
+    rewrite(&mut text, r"\b([\w']+) (\d+):(\d+)(?![\d:])", |f| {
+        let shape = ["16:9", "9:16", "21:9", "4:3", "1:1"].contains(&format!("{}:{}", &f[2], &f[3]).as_str());
+        let certain = if shape { !["verse", "verses", "chapter"].contains(&&f[1]) && (!capital(&f[1]) || starts(&f[1])) } else { ["ratio", "won", "lost", "odds", "score", "a", "by"].contains(&&f[1]) };
+        if certain { format!("{} {} to {}", &f[1], &f[2], &f[3]) } else { f[0].to_string() }
+    });
+    // Versions: "3.0.0" → "3 point 0 point 0" (and no dates: 29.12.2026).
+    rewrite(&mut text, r"(?<![\w.])\d+(?:\.\d+){2,}\b(?<!\.\d{4})", |f| f[0].replace('.', " point "));
+    // Roman numerals after a ruler's name or a thing that is counted: "Henry VIII", "Chapter IV". One letter alone may be
+    // a word or an initial ("Tell James I will be late").
+    rewrite(&mut text, r"\b(Henry|Elizabeth|Louis|George|Charles|William|Edward|James|Richard|Philip|Napoleon|John Paul|Benedict|Pius|Leo|Catherine|Frederick|Nicholas) ([IVX]{2,})\b", |f| roman(&f[2]).map_or(f[0].to_string(), |n| format!("{} the {}", &f[1], ordinal(n))));
+    rewrite(&mut text, r"\b(Chapter|Part|Volume|Book|Act|Scene|Section|Article|Title|Phase|Stage|Type|Class|Level|Episode|Season|War|Bowl|Appendix|Figure|Table|Grade|Mark|Fantasy|Rocky) ([IVX]{2,})\b", |f| roman(&f[2]).map_or(f[0].to_string(), |n| format!("{} {n}", &f[1])));
     text
 }
 
@@ -421,46 +494,46 @@ struct Reading {
     at: &'static str,
     slash: &'static str,
     and: &'static str,
-    half: &'static str,
     hours: [&'static str; 2],            // after the hour of a time, with minutes and without: "8 heures 30"
     cents: &'static str,                 // between money and its cents: "3 euros con 50"
-    money: &'static [(&'static str, &'static str, &'static str)], // sign, one, many
-    short: &'static [(&'static str, &'static str)], // short forms and units: (pattern, words)
+    money: &'static [(&'static str, &'static str, &'static str)], // sign, one (with its article), many
+    units: &'static [(&'static str, &'static str, &'static str)], // the same for units
+    short: &'static [(&'static str, &'static str)], // short forms: (pattern, words)
 }
 
 const SPANISH: Reading = Reading {
-    thousands: r"\.", comma: "coma", point: "punto", at: "arroba", slash: "barra", and: "y", half: "medio", hours: [" y ", ""], cents: "con",
-    money: &[("€", "euro", "euros"), ("$", "dólar", "dólares"), ("£", "libra", "libras")],
+    thousands: r"\.", comma: "coma", point: "punto", at: "arroba", slash: "barra", and: "y", hours: [" y ", ""], cents: "con",
+    money: &[("€", "un euro", "euros"), ("$", "un dólar", "dólares"), ("£", "una libra", "libras")],
+    units: &[("km/h", "un kilómetro por hora", "kilómetros por hora"), ("km", "un kilómetro", "kilómetros"), ("kg", "un kilo", "kilos"), ("cm", "un centímetro", "centímetros"), ("°C", "un grado", "grados")],
     short: &[
         (r"\bSr\.", "señor"), (r"\bSra\.", "señora"), (r"\bSrta\.", "señorita"), (r"\bDr\.", "doctor"), (r"\bDra\.", "doctora"), (r"\bUds\.", "ustedes"), (r"\bUd\.", "usted"),
         (r"\bEE\. ?UU\.", "Estados Unidos"), (r"\bp\. ?ej\.", "por ejemplo"), (r"\betc\.(?=[ ,;])", "etcétera"), (r"\b[Nn]\.?[º°] ?(?=\d)", "número "),
-        (r"(?<=\d) ?km/h\b", " kilómetros por hora"), (r"(?<=\d) ?km\b", " kilómetros"), (r"(?<=\d) ?kg\b", " kilos"), (r"(?<=\d) ?cm\b", " centímetros"), (r"(?<=\d) ?°C\b", " grados"),
     ],
 };
 const FRENCH: Reading = Reading {
-    thousands: r"[ .]", comma: "virgule", point: "point", at: "arobase", slash: "barre oblique", and: "et", half: "un demi", hours: [" heures ", " heures"], cents: "",
-    money: &[("€", "euro", "euros"), ("$", "dollar", "dollars"), ("£", "livre", "livres")],
+    thousands: r"[ .]", comma: "virgule", point: "point", at: "arobase", slash: "barre oblique", and: "et", hours: [" heures ", " heures"], cents: "",
+    money: &[("€", "un euro", "euros"), ("$", "un dollar", "dollars"), ("£", "une livre", "livres")],
+    units: &[("km/h", "un kilomètre heure", "kilomètres heure"), ("km", "un kilomètre", "kilomètres"), ("kg", "un kilo", "kilos"), ("cm", "un centimètre", "centimètres"), ("°C", "un degré", "degrés")],
     short: &[
         (r"\bM\.(?= [A-ZÉ])", "monsieur"), (r"\bMM\.(?= [A-ZÉ])", "messieurs"), (r"\bMme\b", "madame"), (r"\bMlle\b", "mademoiselle"), (r"\bDr\b\.?", "docteur"),
         (r"\bp\. ?ex\.", "par exemple"), (r"\betc\.(?=[ ,;])", "et cetera"), (r"\b[Nn][º°] ?(?=\d)", "numéro "), (r"(?<=\d) ?h ?(?=[0-5]\d\b)", " heures "), (r"(?<=\d) ?h\b", " heures"),
-        (r"(?<=\d) ?km/h\b", " kilomètres heure"), (r"(?<=\d) ?km\b", " kilomètres"), (r"(?<=\d) ?kg\b", " kilos"), (r"(?<=\d) ?cm\b", " centimètres"), (r"(?<=\d) ?°C\b", " degrés"),
     ],
 };
 const ITALIAN: Reading = Reading {
-    thousands: r"\.", comma: "virgola", point: "punto", at: "chiocciola", slash: "barra", and: "e", half: "mezzo", hours: [" e ", ""], cents: "e",
-    money: &[("€", "euro", "euro"), ("$", "dollaro", "dollari"), ("£", "sterlina", "sterline")],
+    thousands: r"\.", comma: "virgola", point: "punto", at: "chiocciola", slash: "barra", and: "e", hours: [" e ", ""], cents: "e",
+    money: &[("€", "un euro", "euro"), ("$", "un dollaro", "dollari"), ("£", "una sterlina", "sterline")],
+    units: &[("km/h", "un chilometro orario", "chilometri orari"), ("km", "un chilometro", "chilometri"), ("kg", "un chilo", "chili"), ("cm", "un centimetro", "centimetri"), ("°C", "un grado", "gradi")],
     short: &[
         (r"\bSig\.ra\b\.?", "signora"), (r"\bSig\.", "signor"), (r"\bDott\.ssa\b", "dottoressa"), (r"\bDott\.", "dottor"), (r"\bDr\.", "dottor"), (r"\bProf\.(?= [A-Z])", "professor"),
         (r"\bp\. ?es\.", "per esempio"), (r"\b(?:ecc|etc)\.(?=[ ,;])", "eccetera"), (r"\b(?:ecc|etc)\b", "eccetera"), (r"\b[Nn]\.?[º°]? (?=\d)", "numero "),
-        (r"(?<=\d) ?km/h\b", " chilometri orari"), (r"(?<=\d) ?km\b", " chilometri"), (r"(?<=\d) ?kg\b", " chili"), (r"(?<=\d) ?cm\b", " centimetri"), (r"(?<=\d) ?°C\b", " gradi"),
     ],
 };
 const PORTUGUESE: Reading = Reading {
-    thousands: r"\.", comma: "vírgula", point: "ponto", at: "arroba", slash: "barra", and: "e", half: "meio", hours: [" e ", " horas"], cents: "e",
-    money: &[("R$", "real", "reais"), ("€", "euro", "euros"), ("$", "dólar", "dólares"), ("£", "libra", "libras")],
+    thousands: r"\.", comma: "vírgula", point: "ponto", at: "arroba", slash: "barra", and: "e", hours: [" e ", " horas"], cents: "e",
+    money: &[("R$", "um real", "reais"), ("€", "um euro", "euros"), ("$", "um dólar", "dólares"), ("£", "uma libra", "libras")],
+    units: &[("km/h", "um quilômetro por hora", "quilômetros por hora"), ("km", "um quilômetro", "quilômetros"), ("kg", "um quilo", "quilos"), ("cm", "um centímetro", "centímetros"), ("°C", "um grau", "graus")],
     short: &[
         (r"\bSr\.", "senhor"), (r"\bSra\.", "senhora"), (r"\bDr\.", "doutor"), (r"\bDra\.", "doutora"), (r"\bp\. ?ex\.", "por exemplo"), (r"\betc\.(?=[ ,;])", "etcétera"), (r"\b[Nn]\.?[º°] ?(?=\d)", "número "),
-        (r"(?<=\d) ?km/h\b", " quilômetros por hora"), (r"(?<=\d) ?km\b", " quilômetros"), (r"(?<=\d) ?kg\b", " quilos"), (r"(?<=\d) ?cm\b", " centímetros"), (r"(?<=\d) ?°C\b", " graus"),
     ],
 };
 
@@ -486,12 +559,16 @@ fn read_other(text: &str, language: &str) -> String {
     let money = |sign: &str, whole: &str, cents: Option<&str>| {
         let Some((_, one, many)) = how.money.iter().find(|(s, ..)| *s == sign) else { return format!("{whole} {sign}") };
         let cents = cents.filter(|cents| !cents.trim_matches('0').is_empty()).map_or(String::new(), |cents| format!(" {} {cents}", how.cents));
-        format!("{whole} {}{cents}", if whole == "1" { one } else { many })
+        if whole == "1" { format!("{one}{cents}") } else { format!("{whole} {many}{cents}") }
     };
     rewrite(&mut text, &format!(r"\b(\d+)(?:[.,](\d\d))? ?({})", signs.join("|")), |f| money(&f[3], &f[1], f.get(2).map(|c| c.as_str())));
     rewrite(&mut text, &format!(r"({}) ?(\d+)(?:[.,](\d\d))?\b", signs.join("|")), |f| money(&f[1], &f[2], f.get(3).map(|c| c.as_str())));
     rewrite(&mut text, r"(?<![\d:])(\d|[01]\d|2[0-3]):([0-5]\d)(?![\d:])", |f| if &f[2] == "00" { format!("{}{}", &f[1], how.hours[1]) } else { format!("{}{}{}", &f[1], how.hours[0], f[2].trim_start_matches('0')) });
-    rewrite(&mut text, r"(?<![\d/])1/2(?![\d/])|½", |_| how.half.to_string());
+    let units: Vec<&str> = how.units.iter().map(|(unit, ..)| *unit).collect();
+    rewrite(&mut text, &format!(r"(?<![\w.,])(\d+(?:[.,]\d+)?) ?({})(?![\w/])", units.join("|")), |f| {
+        let (_, one, many) = how.units.iter().find(|(unit, ..)| *unit == &f[2]).unwrap_or(&("", "", ""));
+        if &f[1] == "1" { one.to_string() } else { format!("{} {many}", &f[1]) }
+    });
     rewrite(&mut text, r"(?<=\d),(?=\d)", |_| format!(" {} ", how.comma));
     rewrite(&mut text, r"(?<=\d)\.(?=\d)", |_| format!(" {} ", how.point));
     rewrite(&mut text, " & ", |_| format!(" {} ", how.and));
@@ -537,7 +614,7 @@ fn normalize_english(text: &str) -> String {
     text = pattern(r"(?<=\d),(?=\d{3}\b)").replace_all(&text, "").into_owned();
     rewrite(&mut text, r"(?<![A-Za-z\d])\d*\.\d+", |found| point_num(&found[0]));
     rewrite(&mut text, r"(?<=[A-Za-z])\.(?=\d)", |_| " ".to_string()); // H.264
-    let rest: &[(&str, &str)] = &[(r"(?<=\d) ?[-–] ?(?=\d)", " to "), (r"(?<=\d),(?=\d)", ", ")];
+    let rest: &[(&str, &str)] = &[(r"(?<=\d)[-–](?=\d)", " to "), (r"(?<=\d),(?=\d)", ", ")];
     for (find, put) in rest {
         text = pattern(find).replace_all(&text, *put).into_owned();
     }
@@ -600,7 +677,8 @@ fn listed_word(word: &str, american: bool) -> Result<Option<String>> {
 
 // The sounds of a word made from a listed one: "Sam's", "reigned", "emailing" (as Misaki does it).
 fn inflected(word: &str, american: bool, listed: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let stem = |ending: &str| word.strip_suffix(ending).filter(|stem| stem.len() > 2 && word != "does");
+    // At least three letters: "–ing" has no word before its ending.
+    let stem = |ending: &str| word.strip_suffix(ending).filter(|stem| stem.chars().filter(|c| c.is_alphabetic()).count() > 2 && word != "does");
     let last = |sounds: &str| sounds.chars().next_back().unwrap_or(' ');
     let weak = if american { "ᵻ" } else { "ɪ" };
     // An American t between vowels is a tap: "greeted".
@@ -619,7 +697,7 @@ fn inflected(word: &str, american: bool, listed: &dyn Fn(&str) -> Option<String>
     let base = |stem: &str| {
         let letters: Vec<char> = stem.chars().rev().collect();
         let vowel = |at: usize| letters.get(at).is_some_and(|c| "aeiouy".contains(*c));
-        if letters[0] == letters[1] {
+        if letters.get(1) == Some(&letters[0]) {
             return listed(stem).or_else(|| listed(&stem[..stem.len() - letters[0].len_utf8()]));
         }
         match (listed(stem), listed(&format!("{stem}e"))) {
@@ -640,28 +718,18 @@ fn inflected(word: &str, american: bool, listed: &dyn Fn(&str) -> Option<String>
     Some(tapped(sounds) + "ɪŋ")
 }
 
-// Words written the same and said in two ways, by the words beside them (espeak-ng knows the usual verbs and nouns:
-// record, present, object). Answers a spelling that is always read the right way, or none.
+// Words written the same and said in two ways. espeak-ng tells most of them apart by the words beside them ("They record
+// a song"); these it says wrong where the words leave no doubt. Answers a spelling that is always read the right way.
 fn said_two_ways(words: &[&str], at: usize) -> Option<&'static str> {
     let word = |n: Option<usize>| n.and_then(|n| words.get(n)).map(|w| w.to_lowercase()).unwrap_or_default();
     let (before, after) = (word(at.checked_sub(1)), word(Some(at + 1)));
     let is = |word: &str, list: &[&str]| list.contains(&word);
-    let the = ["the", "a", "an", "this", "that", "its", "their", "his", "her", "my", "our", "your", "of", "no", "any", "some", "every", "in", "for", "common", "personal", "daily"];
-    let done = ["have", "has", "had", "was", "were", "been", "be", "is", "are", "being", "i've", "we've", "you've", "they've", "he's", "she's", "it's", "never", "already", "just"];
+    let an_order = at == 0 || is(&before, &["please", "don't"]);
     match word(Some(at)).as_str() {
-        "use" if !is(&before, &the) => Some("ewes"),
-        "read" if is(&before, &done) || words[at..].iter().any(|word| is(word, &["yesterday", "ago"])) => Some("red"),
-        "live" if at > 0 && words[at] == "Live" => Some("lyve"),
-        "live" => {
-            let on_air = ["a", "the", "this", "our", "is", "are", "was", "go", "goes", "going", "went", "gone", "streamed", "streaming", "broadcast", "recorded", "performed", "it's", "we're", "that's", "now"];
-            let shows = ["music", "show", "shows", "stream", "streams", "streaming", "event", "events", "concert", "concerts", "performance", "performances", "audience", "tv", "broadcast", "coverage", "demo", "video", "chat", "session", "sessions", "band", "updates", "recording", "recordings", "album"];
-            Some(if is(&before, &on_air) || is(&after, &shows) { "lyve" } else { "liv" })
-        }
-        "lives" => Some(if is(&before, &the) || is(&before, &["save", "saves", "saved", "saving", "many", "all", "these", "those", "people's", "human", "real"]) { "lyves" } else { "livs" }),
-        "close" => Some(if after == "to" && before != "to" || is(&before, &["a", "very", "so", "too", "really", "pretty", "stay", "get", "got", "getting", "come", "up", "how", "as", "his", "her", "my", "our", "their"]) { "cloce" } else { "cloze" }),
-        "wind" if is(&after, &["up", "down", "back", "through"]) || before == "to" => Some("wined"),
-        "tear" | "tears" if is(&after, &["down", "up", "apart", "off", "out", "through", "it", "into"]) || is(&before, &["to", "will", "don't", "can"]) => Some(if words[at].ends_with('s') { "tares" } else { "tare" }),
-        "bass" if !is(&after, &["fishing", "boat"]) && before != "sea" => Some("base"),
+        "read" if at == 1 && is(&before, &["he", "she"]) => Some("red"), // "She read it", not "Did she read it"
+        "close" if an_order && is(&after, &["the", "your", "this", "that", "it", "my", "our", "his", "her", "their", "its", "all"]) => Some("cloze"),
+        "tear" if an_order && is(&after, &["it", "off", "the", "this", "open", "out", "apart"]) => Some("tare"),
+        "lives" if is(&before, &["everyone", "everybody", "nobody", "someone", "somebody", "mother", "father", "sister", "brother", "daughter", "son", "wife", "husband"]) => Some("livs"),
         _ => None,
     }
 }
@@ -683,33 +751,47 @@ const STAND_INS: [(&str, &str); 2] = [("zuzzub", "zˈʌzʌb"), ("uzzub", "ˈʌz�
 // A piece of English without punctuation as Kokoro's sounds: the listed words as they are listed, the rest by espeak-ng.
 fn english_words(piece: &str, american: bool) -> Result<String> {
     let words: Vec<&str> = piece.split_whitespace().collect();
-    let mut listed = Vec::new();
+    let words: Vec<&str> = (0..words.len()).map(|at| said_two_ways(&words, at).unwrap_or(words[at])).collect();
+    let mut listed = std::collections::VecDeque::new();
     let mut read = Vec::new();
-    for (at, &word) in words.iter().enumerate() {
-        if let Some(spelling) = said_two_ways(&words, at) {
-            read.push(spelling);
-        } else if let Some(sounds) = letters_with_s(word, american)?.map_or_else(|| listed_word(word, american), |sounds| Ok(Some(sounds)))? {
+    for &word in &words {
+        if let Some(sounds) = letters_with_s(word, american)?.map_or_else(|| listed_word(word, american), |sounds| Ok(Some(sounds)))? {
             let vowel = sounds.trim_start_matches(['ˈ', 'ˌ']).starts_with(['æ', 'ɑ', 'ɒ', 'a', 'ɔ', 'ə', 'ɛ', 'ɜ', 'ɪ', 'i', 'ʊ', 'u', 'ʌ', 'A', 'I', 'O', 'Q', 'W', 'Y', 'ᵊ']);
             read.push(STAND_INS[usize::from(vowel)].0);
-            listed.push(sounds);
+            listed.push_back(sounds);
         } else {
             read.push(word);
         }
     }
-    let mut sounds = kokoro_alphabet(&phonemes(&read.join(" "), if american { "en-us" } else { "en" })?, american);
-    // Put the listed words back, first to last (the consonant one holds the vowel one: look for the earliest).
-    let mut done = String::new();
-    for word in listed {
-        let found = STAND_INS.iter().filter_map(|(_, said)| sounds.find(said).map(|at| (at, std::cmp::Reverse(said.len())))).min();
-        let Some((at, std::cmp::Reverse(length))) = found else {
-            // A stand-in was not said as expected: read the piece without the list.
-            return Ok(kokoro_alphabet(&phonemes(piece, if american { "en-us" } else { "en" })?, american));
-        };
-        done += &sounds[..at];
-        done += &word;
-        sounds.drain(..at + length);
+    let espeak = |words: &[&str]| phonemes(&words.join(" "), if american { "en-us" } else { "en" });
+    let whole = espeak(&words)?;
+    if listed.is_empty() {
+        return Ok(kokoro_alphabet(&whole, american));
     }
-    Ok(done + &sounds)
+    // Where both readings have the same number of words, the others are taken from the reading of the words themselves:
+    // how espeak-ng says "live" or "record" depends on the words beside it.
+    let marked = espeak(&read)?;
+    let same = whole.split(' ').count() == marked.split(' ').count();
+    let mut said = Vec::new(); // the sounds between the listed words, and the listed words, in order
+    let mut between = String::new();
+    for (marked, own) in marked.split(' ').zip(whole.split(' ').chain(std::iter::repeat(""))) {
+        // The consonant stand-in holds the vowel one: it is looked for first.
+        match STAND_INS.iter().find_map(|(_, sounds)| marked.split_once(sounds)) {
+            Some((start, end)) => {
+                let Some(word) = listed.pop_front() else { break };
+                between += start;
+                said.push(kokoro_alphabet(&between, american));
+                said.push(word);
+                between = format!("{end} ");
+            }
+            None => between += &format!("{} ", if same { own } else { marked }),
+        }
+    }
+    if !listed.is_empty() {
+        // A stand-in was not said as expected: the piece is read without the list.
+        return Ok(kokoro_alphabet(&whole, american));
+    }
+    Ok(said.concat() + kokoro_alphabet(&between, american).trim_end())
 }
 
 // espeak-ng's English sounds in the alphabet Kokoro 1.0 learned: one letter for each diphthong and affricate, no length
@@ -758,8 +840,7 @@ fn other_sounds(text: &str, language: &str) -> Result<String> {
 /// Text the way a Kokoro voice reads it: "Dr. Lee paid $5." is "Doctor Lee paid 5 dollars."
 pub fn reading(text: &str, voice: &str) -> String {
     match espeak_language(voice) {
-        "en-us" => normalize_english(&read_english(text, true)),
-        "en" => normalize_english(&read_english(text, false)),
+        "en-us" | "en" => normalize_english(&read_english(text)),
         language => read_other(text, language),
     }
 }
@@ -891,10 +972,9 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-// Text with one line for each paragraph. An empty line starts a new one, and so does the mark of a list ("- "); other
-// line breaks are spaces (many scripts have lines of 80 letters).
+// Text with one line for each paragraph (an empty line starts a new one); other line breaks are spaces.
 fn paragraphs(text: &str) -> String {
-    pattern(r"\n\s*\n|\n(?=\s*[-*•]\s)").split(text).flatten().map(one_line).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n")
+    pattern(r"\n\s*\n").split(text).flatten().map(one_line).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 // Long text is spoken in pieces of about `most` letters: paragraphs, then sentences. Answers each with the pause after it.
@@ -945,8 +1025,9 @@ fn kokoro_generate(sounds: &str, voice: &str, speed: f64) -> Result<Vec<f32>> {
     Ok(audio.to_vec())
 }
 
-// Speak text with a Kokoro voice. Returns 24000-per-second mono sound.
-fn kokoro_speak(text: &str, voice: &str, speed: f64) -> Result<Vec<f32>> {
+// Speak text with a Kokoro voice. Returns 24000-per-second mono sound. For a film (paragraphs: false) the pieces follow
+// each other as they always did, so a voice-over still fits the picture that was cut to it.
+fn kokoro_speak(text: &str, voice: &str, speed: f64, paragraphs: bool) -> Result<Vec<f32>> {
     require_model("kokoro")?;
     let text = &reading(text, voice);
     let vocabulary = kokoro_vocabulary()?;
@@ -962,15 +1043,22 @@ fn kokoro_speak(text: &str, voice: &str, speed: f64) -> Result<Vec<f32>> {
         }
     }
     let mut all = Vec::new();
-    for (n, (sounds, _)) in parts.iter().enumerate() {
+    let mut pause_before = 0.0;
+    for (sounds, pause) in &parts {
         let next = kokoro_generate(sounds, voice, speed)?;
-        if n == 0 {
+        if !paragraphs {
+            all.extend(next);
+            all.extend(std::iter::repeat_n(0.0, if *pause < SENTENCE_PAUSE { 1440 } else { 3600 }));
+        } else if all.is_empty() {
             all = next;
         } else {
-            join_speech(&mut all, &next, parts[n - 1].1 / speed);
+            join_speech(&mut all, &next, pause_before / speed);
         }
+        pause_before = *pause;
     }
-    all.extend(std::iter::repeat_n(0.0, 3600)); // a breath at the end
+    if paragraphs {
+        all.extend(std::iter::repeat_n(0.0, 3600)); // a breath at the end
+    }
     Ok(all)
 }
 
@@ -1149,7 +1237,7 @@ pub const VOICE_TAGS: &[(&str, &[&str])] = &[
 const EXPRESSIVE_LANGUAGES: &[&str] = &["en", "zh", "de", "es", "fr", "ja", "ko"];
 
 // The text with its tags the way the model reads them, the same text without tags (for word times and for the other
-// engines; a line for each paragraph), and the tags nothing can say (left out). Only [one or two words] in square brackets are tags.
+// engines), and the tags nothing can say (left out). Only [one or two words] in square brackets are tags.
 fn read_tags(text: &str) -> (String, String, Vec<String>) {
     let mut unknown = Vec::new();
     let tag = pattern(r"\[([A-Za-z][A-Za-z -]{0,30})\]");
@@ -1163,7 +1251,7 @@ fn read_tags(text: &str) -> (String, String, Vec<String>) {
             }
         }
     });
-    (one_line(&tagged), paragraphs(&tag.replace_all(text, "")), unknown)
+    (one_line(&tagged), tag.replace_all(text, "").into_owned(), unknown)
 }
 
 // The language of a text by its script (the Latin alphabet: English, unless --language says otherwise).
@@ -1365,6 +1453,7 @@ pub fn speak(output: &str, text: &str, options: &SpeakOptions) -> Result<Answer>
     let (engine, voice_name, warning) = choose_engine(text, options)?;
     warnings.extend(warning);
     let (tagged, untagged, unknown) = read_tags(text);
+    let untagged = if options.paragraphs { paragraphs(&untagged) } else { one_line(&untagged) };
     if !unknown.is_empty() {
         let tags: Vec<String> = VOICE_TAGS.iter().map(|(tag, _)| format!("[{tag}]")).collect();
         warnings.push(format!("Left out {}: no voice can say it. Tags: {}. Put a mood in --style and a sound effect in sound generate.", unknown.join(" "), tags.join(" ")));
@@ -1411,7 +1500,7 @@ pub fn speak(output: &str, text: &str, options: &SpeakOptions) -> Result<Answer>
             _ => {
                 let voice_name = voice_name.as_deref().unwrap_or("af_heart");
                 let (spoken, warnings) = speakable(&untagged, voice_name, true)?;
-                let speech = kokoro_speak(&spoken, voice_name, speed)?;
+                let speech = kokoro_speak(&spoken, voice_name, speed, options.paragraphs)?;
                 crate::areas::sound::write_wav(&raw, std::slice::from_ref(&speech), 24000)?;
                 result.insert("voice".into(), json!(voice_name));
                 (spoken, warnings, language(voice_name))
@@ -2168,6 +2257,7 @@ pub fn commands() -> Commands {
                     style: a.flag_string("style"),
                     language: a.flag_string("language"),
                     seed: a.number("seed")?,
+                    paragraphs: true,
                 };
                 speak(a.arg(0), &text_flag(a)?, &options)
             }),

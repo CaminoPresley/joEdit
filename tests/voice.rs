@@ -48,40 +48,129 @@ fn speak_with_kokoro_in_english_and_spanish() {
 fn numbers_signs_and_short_forms_are_read_as_a_narrator_says_them() {
     for (text, said) in [
         ("Dr. Smith lives on St. James St. now.", "Doctor Smith lives on Saint James Street now."),
+        ("He lives on Baker St. She left.", "He lives on Baker Street. She left."),
         ("It costs $2.5M, or $1,250.50 a month.", "It costs 2 point 5 million dollars, or 1250 dollars and 50 cents a month."),
         ("Meet me at 10:30 AM on 12/29/2026.", "Meet me at 10 30 ay em on December 29th, 20 26."),
         ("5kg at 60 mph, -3°C outside", "5 kilograms at 60 miles per hour, minus 3 degrees Celsius outside"),
-        ("Call 555-0142.", "Call 5 5 5, 0 1 4 2."),
+        ("I ran a 5 km race, 5 km in all.", "I ran a 5 kilometer race, 5 kilometers in all."),
+        ("Call 212-555-0142.", "Call 2 1 2, 5 5 5, 0 1 4 2."),
         ("Go to www.example.com/start", "Go to W W W dot example dot com slash start"),
         ("Henry VIII, Chapter IV", "Henry the 8th, Chapter 4"),
-        ("- one\n- two", "one\ntwo"),
         ("He and/or she runs 100km/h with TCP/IP.", "He and or she runs 100 kilometers per hour with TCP/IP."),
         ("It costs $.99 on 5th Ave.", "It costs 99 cents on 5th Avenue."),
         ("+44 20 7946 0958 in 1984", "4 4, 2 0, 7 9 4 6, 0 9 5 8 in 19 84"),
         ("Version 3.0.0 is 1/2 the size", "Version 3 point 0 point 0 is one half the size"),
+        ("Chanel No. 5, see Fig. 2", "Chanel number 5, see figure 2"),
     ] {
         assert_eq!(voice::reading(text, "af_heart"), said);
     }
-    // The British say the day first.
-    assert_eq!(voice::reading("On 03/04/2026.", "bm_george"), "On April 3rd, 20 26.");
-    assert_eq!(voice::reading("On 03/04/2026.", "af_heart"), "On March 4th, 20 26.");
-    assert_eq!(voice::reading("Cuesta 3,50 € a las 8:30.", "ef_dora"), "Cuesta 3 euros con 50 a las 8 y 30.");
-    assert_eq!(voice::reading("M. Dupont arrive à 8 h 30.", "ff_siwis"), "monsieur Dupont arrive à 8 heures 30.");
+    for (voice, text, said) in [
+        ("ef_dora", "Cuesta 3,50 € a las 8:30.", "Cuesta 3 euros con 50 a las 8 y 30."),
+        ("ff_siwis", "M. Dupont arrive à 8 h 30.", "monsieur Dupont arrive à 8 heures 30."),
+        // One of something is singular.
+        ("ef_dora", "1 kg de arroz, 2 kg de pan y 1 €", "un kilo de arroz, 2 kilos de pan y un euro"),
+        ("ff_siwis", "1 kg de riz, 2 kg de pain", "un kilo de riz, 2 kilos de pain"),
+        ("if_sara", "1 kg di riso, 2 kg di pane", "un chilo di riso, 2 chili di pane"),
+        ("pf_dora", "1 kg de arroz, 2 km", "um quilo de arroz, 2 quilômetros"),
+    ] {
+        assert_eq!(voice::reading(text, voice), said);
+    }
+}
+
+#[test]
+fn what_may_mean_two_things_is_left_as_it_is_written() {
+    for text in [
+        "Please tell James I will be late.",
+        "I said no. 5 children agreed.",
+        "Run it in src/lib today.",
+        "Part 1/2 is here.",
+        "Meet on 5/6/99.",
+        "John 3:8 says so.",
+        "A V8 engine and 5m views on 5g.",
+        "The IV drip.",
+        "- red - yellow - green",
+        "Click File → Save.",
+        "Rev. B is out, for Gen. Z too.",
+        "She stopped.It was late.",
+    ] {
+        assert_eq!(voice::reading(text, "af_heart").replace('-', "."), text.replace('-', "."));
+    }
+    assert_eq!(voice::reading("It measured 123.4567 meters.", "af_heart"), "It measured 123 point 4 5 6 7 meters.");
+    assert_eq!(voice::reading("Go to Baker St. Paul came.", "af_heart"), "Go to Baker St. Paul came.");
+    assert_eq!(voice::reading("Call 555-1234.", "af_heart"), "Call 555 to 12 34.");
 }
 
 #[test]
 fn words_have_the_sounds_kokoro_learned() {
-    let us = |text: &str| voice::sounds(text, "af_heart").unwrap();
+    let us = |text: &str| voice::sounds(&voice::reading(text, "af_heart"), "af_heart").unwrap();
     // From the list of words, also with an ending; the sentence around them stays as it was.
     assert_eq!(us("The housing opened."), "ðə hˈWzɪŋ ˈOpᵊnd.");
-    // Two words that are written the same.
-    assert_ne!(us("I use it."), us("I juice it."));
-    assert!(us("They live here.").contains("lˈɪv") && us("The show is live.").contains("lˈIv"));
-    assert!(us("I have read it.").contains("ɹˈɛd") && us("I will read it.").contains("ɹˈid"));
+    // Words that are written the same, told apart by the words beside them.
+    for (text, sounds) in [
+        ("I use it.", "I jˈuz ɪt."),
+        ("They make use of it.", "ðA mˌAk jˈus ʌv ɪt."),
+        ("They live here.", "ðA lˈɪv hˈɪɹ."),
+        ("The show is live.", "ðə ʃˈO ɪz lˈIv."),
+        ("The band is playing live tonight.", "ðə bˈænd ɪz plˈAɪŋ lˈIv tənˈIt."),
+        ("A cat has nine lives.", "ɐ kˈæt hɐz nˈIn lˈIvz."),
+        ("My mother lives here.", "mI mˈʌðəɹ lˈɪvz hˈɪɹ."),
+        ("I have read it.", "I hæv ɹˈɛd ɪt."),
+        ("I will read it.", "I wɪl ɹˈid ɪt."),
+        ("Did she read it yesterday?", "dˈɪd ʃi ɹˈid ɪt jˈɛstəɹdˌA?"),
+        ("She read it yesterday.", "ʃi ɹˈɛd ɪt jˈɛstəɹdˌA."),
+        ("I heard the wind through my window.", "I hˈɜɹd ðə wˈɪnd θɹu mI wˈɪndO."),
+        ("Please stand close.", "plˈiz stˈænd klˈOs."),
+        ("Please close the door.", "plˈiz klˈOz ðə dˈɔɹ."),
+        ("They record a song.", "ðA ɹᵻkˈɔɹd ɐ sˈɔŋ."),
+        // An ending alone is no word made from another.
+        ("Add the suffix –ing to the verb.", "ˈæd ðə sˈʌfɪks ˈɪŋ tə ðə vˈɜɹb."),
+        ("The ending –ed marks the past.", "ðɪ ˈɛndɪŋ ˈɛd mˈɑɹks ðə pˈæst."),
+        // Said as they are written, where a reading would change what is meant.
+        ("Please tell James I will be late.", "plˈiz tˈɛl ʤˈAmz I wɪl bi lˈAt."),
+        ("It measured 123.4567 meters.", "ɪt mˈɛʒəɹd wˈʌn hˈʌndɹɪd twˈɛnti θɹˈi pˈYnt fˈɔɹ fˈIv sˈɪks sˈɛvən mˈiTəɹz."),
+        ("I said no. 5 children agreed.", "I sˈɛd nˈO. fˈIv ʧˈɪldɹᵊn əɡɹˈid."),
+        ("Save app.js in src/lib and run npm test.", "sˈAv ˈæp dˈɑt ʤˌAˈɛs ɪn ˌɛsˌɑɹsˈi slˈæʃ lˈɪb ænd ɹˈʌn ˌɛnpˌiˈɛm tˈɛst."),
+        ("He lives on Baker St. She left.", "hi lˈɪvz ˌɔn bˈAkəɹ stɹˈit. ʃi lˈɛft."),
+    ] {
+        assert_eq!(us(text), sounds, "{text}");
+    }
+    let spanish = voice::sounds(&voice::reading("1 kg de arroz", "ef_dora"), "ef_dora").unwrap();
+    assert_eq!(spanish, "ˈuŋ kˈilo ðe arˈoθ");
     // Brackets and quotes make a pause.
     assert!(us("He (the captain) said “go”.").contains('('));
     // A word of another language is said, not the mark espeak-ng puts beside it.
     assert!(!voice::sounds("Le week-end avec le marketing", "ff_siwis").unwrap().contains("(en)"));
+}
+
+#[test]
+fn odd_text_is_read_without_a_fault() {
+    let bits = [
+        "", " ", "-", "–", "—", "–ing", "–ed", "éed", "ñing", "ééing", "ßs", "’s", "'s", "s", "ed", "ing", "ies", "aaing", "bbed", "🎉", "🎉ing", "日本", "日本ed", "é", "É", "Ünal's", "naïve", "№", "½", "¼ed",
+        "1", "12", "1984s", "1984", "٣٤٥٦", "１９８４", "3.14", ".5", "5.", "1,250", "$", "$.99", "$5", "€٥.٥", "£", "%", "#", "#é", "&", "@", "a@b", "a@b.com", "www.", "www.é.com", "https://", "/", "//", "1/2", "12/29/2026",
+        "99/99/9999", "2026-13-45", "Jan. 99", "May 0,", "May 99.", "St.", "St. É", "Élan St.", "No. 5", "U.S.", "É.U.", "a.m.", "5 am", "Henry XXXX", "Chapter IVX", "XIV", "°", "5°", "-5°C", "1x", "10x10", "16:9", "99:99", ":", "...", "…",
+        "(", ")", "[", "\"", "“", "«", "»", "'", "’", "\n", "\n\n", "\t", "\u{301}", "\u{200d}", "\u{feff}", "\u{a0}", "¿", "¡", "+44 20 7946 0958", "+٤٤ ٢٠", "(212) 555-0142", "a", "I", "A", "APIs", "ÉÉs", "read", "close", "lives", "tear",
+    ];
+    // The same made-up strings every time.
+    let mut seed = 1u64;
+    let mut next = |most: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % most
+    };
+    for bit in bits {
+        for voice in ["af_heart", "bf_emma", "ef_dora", "ff_siwis", "if_sara", "pf_dora"] {
+            voice::sounds(&voice::reading(bit, voice), voice).unwrap();
+        }
+    }
+    for n in 0..5000 {
+        let text: String = (0..1 + next(6)).map(|_| bits[next(bits.len())].to_string() + ["", " ", " "][next(3)]).collect();
+        let voice = ["af_heart", "bf_emma", "af_heart", "bf_emma", "ef_dora", "ff_siwis", "if_sara", "pf_dora"][n % 8];
+        let read = std::panic::catch_unwind(|| {
+            let read = voice::reading(&text, voice);
+            // espeak-ng takes some milliseconds a piece: one in five is also turned into sounds.
+            if n % 10 < 2 { voice::sounds(&read, voice).map(|_| ()) } else { Ok(()) }
+        });
+        assert!(matches!(read, Ok(Ok(()))), "{voice}: {text:?}");
+    }
 }
 
 #[test]
@@ -391,6 +480,24 @@ fn a_new_paragraph_is_a_longer_pause_than_a_new_sentence() {
     let sentences = pause("sentences.wav", "The boats are home. The harbor is quiet.");
     let paragraphs = pause("paragraphs.wav", "The boats are home.\n\nThe harbor is quiet.");
     assert!((0.25..0.85).contains(&sentences) && (0.85..1.2).contains(&paragraphs), "{sentences} {paragraphs}");
+}
+
+#[test]
+fn a_voice_over_in_a_film_is_as_long_as_its_words_without_longer_pauses() {
+    if !has_model("kokoro") {
+        return skip("kokoro model not installed");
+    }
+    let seconds = |text: &str, paragraphs: bool| {
+        voice::speak(&file("over.wav"), text, &voice::SpeakOptions { paragraphs, ..Default::default() }).unwrap();
+        duration(&file("over.wav"))
+    };
+    // The lengths joEdit 4.0 gave them (its list 1.9 s, its paragraphs 4.55 s): films are cut to these.
+    let list = "- red\n- yellow\n- green";
+    assert!(seconds(list, false) < 2.0 && seconds(list, true) < 2.0);
+    let text = "The boats are home.\n\nThe harbor is quiet.\n\nThe lights go out.\n\nGood night.";
+    let (film, spoken) = (seconds(text, false), seconds(text, true));
+    near(film, seconds(&text.replace("\n\n", " "), false), 0.01);
+    assert!(film + 1.0 < spoken, "{film} {spoken}");
 }
 
 #[test]
