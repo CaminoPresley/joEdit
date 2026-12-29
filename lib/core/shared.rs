@@ -600,10 +600,11 @@ pub const FINAL_PRESET: &str = "faster";
 pub const FINAL_CRF: &str = "17";
 
 // ---------- NVIDIA's video encoder (NVENC) ----------
-// A chip of its own on the graphics card, which leaves the processor free. Measured on an RTX 4060 with 1080p footage
-// (clean, grainy, dark), these settings at QP = CRF + 1 are as sharp as x264 "faster" or sharper (at 17: SSIM 0.9918 for
-// both and PSNR 0.6 dB better, with 12% fewer bytes; grain 0.9655 against 0.9521, with 25% more) in 40% of the time or
-// less, and as x265 "fast" in 10 to 20% of the time. B-frames get 3 more, not ffmpeg's 5 or so, which blurred grain.
+// A chip of its own on the graphics card, which leaves the processor free. Measured on an RTX 4060 against a lossless
+// 1080p render (clear, dark and grainy footage, gradients, text), these settings at QP = CRF + 1 have a better SSIM than
+// x264 "faster" at 17 and x265 "fast" at 22 on every kind (a film: 0.9914 against 0.9902, HEVC 0.9888 against 0.9867), in
+// files a third and two thirds bigger. What that took: spatial AQ (gradients, without which they fell behind), B-frames 3
+// steps coarser, not ffmpeg's 5 or so (grain), and for HEVC finer colours and preset p6 (small coloured text).
 
 // Set when it failed in this run: from then on the processor encodes.
 static NVENC_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -658,11 +659,14 @@ fn nvidia_driver() -> Option<String> {
 /// ffmpeg's settings for NVIDIA's encoder. codec: "h264" or "hevc" (see has_nvenc); quality: like x264's and x265's CRF.
 /// The BT.709 tags go into the stream afterwards: this encoder takes them from the frames, which often have none.
 pub fn nvenc(codec: &str, quality: f64) -> Vec<String> {
-    let mut args = strings!["-c:v", format!("{codec}_nvenc"), "-preset", "p4", "-tune", "hq", "-rc", "constqp", "-qp", js_round(quality + 1.0).min(51.0)];
-    args.extend(strings!["-bf", "3", "-b_ref_mode", "middle", "-b_qfactor", "1", "-b_qoffset", "3"]);
+    let preset = if codec == "h264" { "p4" } else { "p6" };
+    let mut args = strings!["-c:v", format!("{codec}_nvenc"), "-preset", preset, "-tune", "hq", "-rc", "constqp", "-qp", js_round(quality + 1.0).min(51.0)];
+    args.extend(strings!["-spatial-aq", "1", "-bf", "3", "-b_ref_mode", "middle", "-b_qfactor", "1", "-b_qoffset", "3"]);
     args.extend(strings!["-bsf:v", format!("{codec}_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1")]);
     if codec == "h264" {
         args.extend(strings!["-profile:v", "high"]);
+    } else {
+        args.extend(strings!["-qp_cb_offset", "-6", "-qp_cr_offset", "-6"]);
     }
     args
 }

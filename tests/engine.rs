@@ -242,6 +242,34 @@ fn frames_missing_at_the_end_of_footage_are_an_error() {
 }
 
 #[test]
+fn nvidias_encoder_is_as_sharp_as_the_processors() {
+    use joedit::core::shared::{FFMPEG, FINAL_CRF, FINAL_PRESET, has_nvenc, nvenc};
+    // How like the original a source looks after encoding (SSIM).
+    let sharpness = |source: &str, encoder: &[String]| {
+        let source = &format!("{source},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p");
+        let output = file("sharpness.mp4");
+        let settings: Vec<&str> = encoder.iter().map(String::as_str).collect();
+        run_ffmpeg(&[&["-loglevel", "error", "-y", "-f", "lavfi", "-i", source, "-colorspace", "bt709"][..], &settings, &[&output]].concat());
+        let compare = "[0]format=yuv420p[a];[1]format=yuv420p[b];[a][b]ssim";
+        let said = std::process::Command::new(FFMPEG.as_str()).args(["-hide_banner", "-i", &output, "-f", "lavfi", "-i", source, "-lavfi", compare, "-f", "null", "-"]).output().unwrap().stderr;
+        let said = String::from_utf8_lossy(&said).into_owned();
+        said.split("All:").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|number| number.parse::<f64>().ok()).unwrap_or_else(|| panic!("{said}"))
+    };
+    let args = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let processor = [("h264", 17.0, args(&format!("-c:v libx264 -preset {FINAL_PRESET} -crf {FINAL_CRF}"))), ("hevc", 22.0, args("-c:v libx265 -preset fast -crf 22 -x265-params log-level=error:open-gop=0"))];
+    for (codec, quality, processor) in processor {
+        if !has_nvenc(codec) {
+            continue;
+        }
+        for source in ["gradients=s=1280x720:r=24:d=1:seed=4:speed=0.01:c0=0x0B1026:c1=0x3A2B57:c2=0xC08050:n=3", "testsrc2=s=1280x720:r=24:d=1", "testsrc2=s=1280x720:r=24:d=1,noise=alls=12:allf=t:all_seed=1"] {
+            let (card, processor) = (sharpness(source, &nvenc(codec, quality)), sharpness(source, &processor));
+            println!("{codec} {source}: {card} {processor}");
+            assert!(card >= processor, "{codec}, {source}: {card} on the card, {processor} on the processor");
+        }
+    }
+}
+
+#[test]
 fn a_damaged_video_is_told_about_and_never_replaced() {
     let (whole, cut, made) = (file("replace.mp4"), file("replace-cut.mp4"), file("replace-made.mp4"));
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=5", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &whole]);
