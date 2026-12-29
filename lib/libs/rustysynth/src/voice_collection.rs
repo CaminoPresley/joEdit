@@ -36,13 +36,17 @@ impl VoiceCollection {
         channel: i32,
     ) -> Option<&mut Voice> {
         // If an exclusive class is assigned to the region, find a voice with the same class.
-        // If found, reuse it to avoid playing multiple voices with the same class at a time.
+        // joEdit: it is faded out quickly while the new one starts (reusing it cut its sound off with a click, and a
+        // stereo pair, two voices of one note, lost its first side).
         let exclusive_class = region.get_exclusive_class();
         if exclusive_class != 0 {
             for i in 0..self.active_voice_count {
-                let voice = &self.voices[i];
-                if voice.exclusive_class() == exclusive_class && voice.channel() == channel {
-                    return Some(&mut self.voices[i]);
+                let voice = &mut self.voices[i];
+                if voice.exclusive_class() == exclusive_class
+                    && voice.channel() == channel
+                    && voice.voice_length() > 0
+                {
+                    voice.choke();
                 }
             }
         }

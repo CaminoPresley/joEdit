@@ -69,7 +69,7 @@ rquickjs = { version = "0.15.0", features = ["loader", "array-buffer"] }
 # music: 4x up and back for the master's limiter (the rubato web-audio-api's hrtf already brings).
 rubato = "3.0.0"
 rustfft = "6.4.1"
-# rustysynth 1.3.8 (libs/rustysynth) with one change: auto_allocate_voices, so no sounding note is cut when many play.
+# rustysynth 1.3.8 (libs/rustysynth) with joEdit's changes, listed in its Cargo.toml.
 rustysynth = { path = "libs/rustysynth" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }

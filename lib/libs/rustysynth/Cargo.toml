@@ -1,5 +1,9 @@
-# rustysynth 1.3.8 (https://github.com/sinshu/rustysynth, MIT) with one joEdit change:
-# SynthesizerSettings.auto_allocate_voices (src/synthesizer_settings.rs, src/voice_collection.rs).
+# rustysynth 1.3.8 (https://github.com/sinshu/rustysynth, MIT) with these joEdit changes:
+# - SynthesizerSettings.auto_allocate_voices: no sounding note is cut (src/synthesizer_settings.rs, voice_collection.rs).
+# - A SoundFont's own modulators for velocity and key, settled when a note starts (src/modulator.rs and the regions).
+# - Samples are read through a 16-point windowed sinc instead of a straight line (src/oscillator.rs).
+# - A note of an exclusive class fades the one it stops instead of cutting it (src/voice.rs, voice_collection.rs).
+# - Samples without any sound are skipped instead of refused (src/soundfont.rs, synthesizer.rs).
 [package]
 name = "rustysynth"
 version = "1.3.8"

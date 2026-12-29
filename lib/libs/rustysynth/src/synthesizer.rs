@@ -236,8 +236,10 @@ impl Synthesizer {
             if preset_region.contains(key, velocity) {
                 let instrument = &self.sound_font.instruments[preset_region.instrument];
                 for instrument_region in instrument.regions.iter() {
-                    if instrument_region.contains(key, velocity) {
-                        let region_pair = RegionPair::new(preset_region, instrument_region);
+                    if instrument_region.contains(key, velocity)
+                        && instrument_region.sample_start < instrument_region.sample_end
+                    {
+                        let region_pair = RegionPair::new(preset_region, instrument_region, key, velocity);
 
                         if let Some(value) = self.voices.request_new(instrument_region, channel) {
                             value.start(&region_pair, channel, key, velocity)

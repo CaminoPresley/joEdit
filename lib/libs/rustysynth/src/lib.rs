@@ -29,6 +29,7 @@ mod channel;
 mod envelope_stage;
 mod lfo;
 mod modulation_envelope;
+mod modulator;
 mod oscillator;
 mod region_ex;
 mod region_pair;

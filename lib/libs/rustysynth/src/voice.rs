@@ -138,7 +138,8 @@ impl Voice {
             // I'm not sure why, but this indeed improves the loudness variability.
             let sample_attenuation = 0.4_f32 * region.get_initial_attenuation();
             let filter_attenuation = 0.5_f32 * region.get_initial_filter_q();
-            let decibels = 2_f32 * SoundFontMath::linear_to_decibels(velocity as f32 / 127_f32)
+            // joEdit: the velocity curve comes from the SoundFont's modulators.
+            let decibels = -region.get_modulated_attenuation()
                 - sample_attenuation
                 - filter_attenuation;
             // Some SoundFonts specify invalid negative initial attenuation values.
@@ -149,7 +150,7 @@ impl Voice {
         }
 
         self.cutoff = region.get_initial_filter_cutoff_frequency();
-        self.resonance = SoundFontMath::decibels_to_linear(region.get_initial_filter_q());
+        self.resonance = SoundFontMath::decibels_to_linear(SoundFontMath::max(region.get_initial_filter_q(), 0_f32));
 
         self.vib_lfo_to_pitch = 0.01_f32 * region.get_vibrato_lfo_to_pitch() as f32;
         self.mod_lfo_to_pitch = 0.01_f32 * region.get_modulation_lfo_to_pitch() as f32;
@@ -188,6 +189,13 @@ impl Voice {
 
     pub(crate) fn kill(&mut self) {
         self.note_gain = 0_f32;
+    }
+
+    // joEdit: stop like a hi-hat closing: silent within a tenth of a second, no click.
+    pub(crate) fn choke(&mut self) {
+        self.exclusive_class = 0;
+        self.vol_env.choke();
+        self.voice_state = VoiceState::Released;
     }
 
     pub(crate) fn process(&mut self, data: &[i16], channels: &[Channel]) -> bool {
