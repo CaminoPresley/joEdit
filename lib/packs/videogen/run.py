@@ -11,7 +11,7 @@
 #
 # This file knows how a clip is made; the engine runs the models: wan_mlx.py on Apple Silicon, wan_torch.py on NVIDIA.
 # An engine has words(prompt), encode(model, pictures), network(model, part) and decode(model, latents), all with numpy
-# arrays, channels last. The same seed gives the same noise on both.
+# arrays, channels last, and rest(), which leaves the card. The same seed gives the same noise on both.
 # Longer clips are made in pieces of up to 5 seconds: each piece starts from the last frame of the one before.
 import argparse
 import hashlib
@@ -31,7 +31,7 @@ FPS = {"wan-5b": 24, "wan-14b": 16}
 
 # Every model file is pinned in models.json, so an install today and one next year are the same.
 MODELS = joedit_pack.pinned_models("videogen")
-# The small decoder for the 5B model on Macs (MIT): the address names the commit, and the file is checked.
+# The small decoder for the 5B model (MIT): the address names the commit, and the file is checked.
 TINY = ("https://raw.githubusercontent.com/madebyollin/taehv/9055eee0391548d1787938d040a161cbe396bf98/safetensors/taew2_2_super.safetensors",
         "06503c1f388993e5314e2d1c7ab1276af57b4adab2f467196ceff100d3a216c4")
 TINY_FILE = os.path.join(joedit_pack.PACKS, "videogen", "models", "taew2_2_super.safetensors")
@@ -59,7 +59,7 @@ def download():
     wanted = ["wan-5b"] + [f"wan-{name}" for name in extra]
     for model in wanted:
         joedit_pack.download_model("videogen", MODELS[model])
-    if MAC and not os.path.exists(TINY_FILE):
+    if not os.path.exists(TINY_FILE):
         with urllib.request.urlopen(TINY[0]) as page:
             data = page.read()
         if hashlib.sha256(data).hexdigest() != TINY[1]:
@@ -210,6 +210,16 @@ def picture(path, width, height):
 
 
 def make(models, args, progress):
+    try:
+        result = make_clip(models, args, progress)
+    finally:  # however it ended: finished, stopped or failed
+        models["engine"].rest()
+    if result["model"] == "wan-5b" and not os.path.exists(TINY_FILE):
+        result["warnings"] = ["The small video decoder is missing (this pack was installed before joEdit 4.1), so the clip took longer. Get it with: joedit install videogen"]
+    return result
+
+
+def make_clip(models, args, progress):
     import numpy
     from PIL import Image
 
