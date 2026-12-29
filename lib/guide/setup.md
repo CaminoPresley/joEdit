@@ -54,8 +54,8 @@ Everything works the same on all three; `doctor` gives each fix for this system.
 - **How fast is this computer?** `bench` runs one fixed job per pack (and for `clone`) twice: cold (loading the models) and warm. Use it before planning heavy work. Measured on a 24 GB Mac with an M5 Pro: a 768x768 picture 8 s cold and 6 s warm, a
   1920x1080 one with one to three references 29 to 64 s, an edit at 1024x1024 21 s, a 5 s clip from a still 8 to 10 minutes with the 14B model (`--draft` 2.5 minutes), one from words with the 5B model 104 s (`--draft` 37 s), a sound 26 to 32 s, a line in the expressive
   voice 6 to 14 s, a talking face 1 to 1.5 s for each second of speech. With joEdit 3.2 on a 24 GB Apple Silicon laptop: a 30 s song 98 s cold and 47 s warm, a cloned sentence 8 s cold and 4 s warm.
-  On a Windows PC with an NVIDIA RTX 4060 (8 GB) and 32 GB of RAM: a 1280x720 picture 9 s, a 1920x1080 one 17 s (27 s from two references), a line in the expressive voice 6 s, a generated sound 20 s, a talking face 17 s for 6 s of speech,
-  a 5 s clip 107 s with the 5B model, and with the 14B model 3.2 minutes for 2.5 s, 6.6 minutes for 4.8 s (1280x720, drawn at 480p). Models there take about 25 GB for pictures and 51 GB for video with `--extra 14b`.
+  On a Windows PC with an NVIDIA RTX 4060 (8 GB) and 32 GB of RAM: a 1280x720 picture 7 s (10 s from a reference), a 1920x1080 one 16 s, a 30 s song 13 s, a line in the expressive voice 6 s, a generated sound 20 s, a talking face 17 s for 6 s of speech,
+  a 5 s clip 30 s with the 5B model (starting a pack adds 15 to 30 s), and with the 14B model 3.2 minutes for 2.5 s, 6.6 minutes for 4.8 s (1280x720, drawn at 480p). Models there take about 25 GB for pictures and 51 GB for video with `--extra 14b`.
 
 ```
 doctor                                      tools, libraries, machine (RAM, GPU memory, free disk), and what can be added
