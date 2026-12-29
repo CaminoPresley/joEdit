@@ -4510,10 +4510,11 @@ fn synth_kit(events: &[Event], tempo: f64, seed: f64, eight_o_eight: bool, tonic
     for (n, e) in sorted.iter().enumerate() {
         let Some((name, _)) = DRUM_SOUNDS.iter().find(|(_, note)| f64::from(*note) == e.pitch) else { continue };
         let start = at(e.beat);
-        // As on the machine, a sound plays once at a time: its next hit (for a hat, any hat) stops it.
+        // As on the machine, a sound plays once at a time: its next hit (for a hat, any hat) stops it. Of two hats on one
+        // step only the later one in the pattern sounds, as with the sampled kits.
         let hat = |pitch: f64| ["hat", "pedalhat", "openhat"].iter().any(|name| drum(name) == pitch);
         let stops = |next: &&Event| next.pitch == e.pitch || (hat(e.pitch) && hat(next.pitch));
-        let choke = sorted[n + 1..].iter().filter(stops).map(|next| at(next.beat)).find(|next| *next > start).map(|next| next - start);
+        let choke = sorted[n + 1..].iter().filter(stops).map(|next| at(next.beat)).find(|next| *next > start || hat(e.pitch)).map(|next| next - start);
         let (samples, pan, level) = machine_hit(name, (e.velocity / 127.0).clamp(0.0, 1.0), eight_o_eight, kick_hz, &mut noise, choke);
         let (left, right) = pan_gains(pan);
         let (left, right) = (left * level, right * level);
@@ -5358,7 +5359,7 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
     let level = lufs(&channels);
     let gain = if level > -90.0 { 10f64.powf((-20.0 - level) / 20.0) } else { 1.0 };
     scale(&mut channels, gain);
-    let finish = || {
+    let finish = |output: &str| {
         with_temp_dir(|temporary| match &master {
             Some(master) => master_mix(channels, output, master, temporary),
             None => {
@@ -5370,15 +5371,18 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
     };
     let Some(folder) = stems else {
         drop(parts); // the master needs only the mix
-        finish()?;
+        finish(output)?;
         return answer(result);
     };
-    // The stems wait in a hidden folder inside theirs until the master is done: a compose that fails leaves the stems
-    // and the stems.json of the last one as they were.
+    // The stems wait in a hidden folder inside theirs until the master is done, then all get their names together: a
+    // compose that fails leaves the master, the stems and the stems.json of the last one as they were.
     let is_new = !Path::new(folder).exists();
     std::fs::create_dir_all(folder)?;
     let made = with_temp_dir_in(Path::new(folder), ".joedit-", |waiting| {
         let mut files: Vec<String> = parts.iter().map(|stem| format!("{}.wav", stem.name)).collect();
+        if let Some(file) = files.iter().find(|file| same_place(&Path::new(folder).join(file), Path::new(&final_output(output)))) {
+            bail!("The song and its part \"{file}\" would be the same file: give the song another name, or --stems another folder.");
+        }
         parts.par_iter_mut().zip(&files).try_for_each(|(stem, file)| {
             scale(&mut stem.channels, gain);
             sound::write_wav(&file_in(waiting, file), &stem.channels, RATE)
@@ -5398,11 +5402,9 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
         let notes = "These add up to the mix before the master (the master's compressor, tone and limiter come after). level: each stem's measured loudness (LUFS) in the mix before gain staging.";
         write_json_file(waiting.join("stems.json"), &json!({ "tempo": tempo, "beatsPerBar": bar_beats(&score)?, "stems": manifest, "notes": notes }))?;
         drop(parts); // the master needs only the mix
-        finish()?;
         files.push("stems.json".to_string());
-        for file in &files {
-            put_in_place(&waiting.join(file), &Path::new(folder).join(file)).with_context(|| format!("Could not write {file} in {folder}"))?;
-        }
+        let stems: Vec<_> = files.iter().map(|file| (waiting.join(file), Path::new(folder).join(file))).collect();
+        replace_together(output, finish, &stems)?;
         Ok(files)
     });
     if made.is_err() && is_new {
