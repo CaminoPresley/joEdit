@@ -654,12 +654,22 @@ pub fn overlay(input: &str, layer: &str, output: &str, options: &OverlayOptions)
         bail!("--width is a part of the video's width, more than 0 up to 1 (0 = the layer's own size).");
     }
     let fade = options.fade.unwrap_or(0.0).min((end - at) / 2.0);
-    // A picture is repeated for the whole video; a video layer starts at `at`.
-    let source = if is_picture { strings!["-loop", "1", "-t", main.duration, "-i", layer] } else { strings!["-itsoffset", at, "-i", layer] };
+    // A picture is made ready once, then repeated for the whole video; a video layer starts at `at`. (A GIF moves.)
+    let repeated = is_picture && !has_extension(layer, &["gif"]);
+    let source = if repeated {
+        strings!["-i", layer]
+    } else if is_picture {
+        strings!["-loop", "1", "-t", main.duration, "-i", layer]
+    } else {
+        strings!["-itsoffset", at, "-i", layer]
+    };
     let scale = if width == 0.0 { "scale=iw:ih".to_string() } else { format!("scale={}:-2", even(f64::from(main.width) * width)) };
     let mut look = vec![format!("{layer_sdr}{scale}"), "format=rgba".to_string()];
     if opacity < 1.0 {
         look.push(format!("colorchannelmixer=aa={opacity}"));
+    }
+    if repeated {
+        look.push(format!("loop=-1:1,settb=AVTB,setpts=N/{}/TB,trim=end={}", edit_fps(&main), main.duration));
     }
     if fade > 0.0 {
         look.push(format!("fade=t=in:st={at}:d={fade}:alpha=1"));
