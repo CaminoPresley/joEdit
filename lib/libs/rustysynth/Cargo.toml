@@ -3,6 +3,7 @@
 # - A SoundFont's own modulators for velocity and key, settled when a note starts (src/modulator.rs and the regions).
 # - Samples are read through a 16-point windowed sinc instead of a straight line (src/oscillator.rs).
 # - A note of an exclusive class fades the one it stops instead of cutting it (src/voice.rs, voice_collection.rs).
+# - Which preset a bank and program play is a type of its own, for whoever loads the samples (src/synthesizer.rs).
 # - Samples without any sound are skipped instead of refused (src/soundfont.rs, synthesizer.rs).
 [package]
 name = "rustysynth"

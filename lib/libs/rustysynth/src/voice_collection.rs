@@ -34,19 +34,24 @@ impl VoiceCollection {
         &mut self,
         region: &InstrumentRegion,
         channel: i32,
+        note: u64,
     ) -> Option<&mut Voice> {
         // If an exclusive class is assigned to the region, find a voice with the same class.
         // joEdit: it is faded out quickly while the new one starts (reusing it cut its sound off with a click, and a
-        // stereo pair, two voices of one note, lost its first side).
+        // stereo pair, two voices of one note, lost its first side). A voice that has not sounded yet never does.
         let exclusive_class = region.get_exclusive_class();
         if exclusive_class != 0 {
             for i in 0..self.active_voice_count {
                 let voice = &mut self.voices[i];
                 if voice.exclusive_class() == exclusive_class
                     && voice.channel() == channel
-                    && voice.voice_length() > 0
+                    && voice.note() != note
                 {
-                    voice.choke();
+                    if voice.voice_length() > 0 {
+                        voice.choke();
+                    } else {
+                        voice.kill();
+                    }
                 }
             }
         }

@@ -15,6 +15,51 @@ use crate::soundfont_math::SoundFontMath;
 use crate::synthesizer_settings::SynthesizerSettings;
 use crate::voice_collection::VoiceCollection;
 
+/// joEdit: which preset of a SoundFont a bank and patch number play (moved out of `Synthesizer`, so whoever loads only
+/// the samples that will play chooses the same preset).
+#[derive(Debug)]
+pub struct PresetChoice {
+    lookup: HashMap<i32, usize>,
+    default: usize,
+}
+
+impl PresetChoice {
+    /// `presets` - The bank and patch number of each preset, in the SoundFont's order.
+    pub fn new(presets: impl Iterator<Item = (i32, i32)>) -> Self {
+        let mut lookup: HashMap<i32, usize> = HashMap::new();
+        let mut min_preset_id = i32::MAX;
+        let mut default: usize = 0;
+        for (i, (bank_number, patch_number)) in presets.enumerate() {
+            // The preset ID is Int32, where the upper 16 bits represent the bank number
+            // and the lower 16 bits represent the patch number.
+            // This ID is used to search for presets by the combination of bank number
+            // and patch number.
+            let preset_id = (bank_number << 16) | patch_number;
+            lookup.insert(preset_id, i);
+
+            // The preset with the minimum ID number will be default.
+            // If the SoundFont is GM compatible, the piano will be chosen.
+            if preset_id < min_preset_id {
+                default = i;
+                min_preset_id = preset_id;
+            }
+        }
+        Self { lookup, default }
+    }
+
+    /// The place in the SoundFont's list of the preset that plays.
+    pub fn choose(&self, bank_number: i32, patch_number: i32) -> usize {
+        // Try fallback to the GM sound set.
+        // Normally, the given patch number + the bank number 0 will work.
+        // For drums (bank number >= 128), it seems to be better to select the standard set (128:0).
+        let gm_preset_id = if bank_number < 128 { patch_number } else { 128 << 16 };
+
+        // If no corresponding preset was found. Use the default one...
+        let preset_id = (bank_number << 16) | patch_number;
+        self.lookup.get(&preset_id).or_else(|| self.lookup.get(&gm_preset_id)).copied().unwrap_or(self.default)
+    }
+}
+
 /// An instance of the SoundFont synthesizer.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -24,8 +69,9 @@ pub struct Synthesizer {
     pub(crate) block_size: usize,
     pub(crate) maximum_polyphony: usize,
 
-    preset_lookup: HashMap<i32, usize>,
-    default_preset: usize,
+    presets: PresetChoice,
+    // joEdit: how many notes were started; a voice remembers the number of its note.
+    notes: u64,
 
     channels: Vec<Channel>,
 
@@ -61,27 +107,7 @@ impl Synthesizer {
     ) -> Result<Self, SynthesizerError> {
         settings.validate()?;
 
-        let mut preset_lookup: HashMap<i32, usize> = HashMap::new();
-
-        let mut min_preset_id = i32::MAX;
-        let mut default_preset: usize = 0;
-        for i in 0..sound_font.presets.len() {
-            let preset = &sound_font.presets[i];
-
-            // The preset ID is Int32, where the upper 16 bits represent the bank number
-            // and the lower 16 bits represent the patch number.
-            // This ID is used to search for presets by the combination of bank number
-            // and patch number.
-            let preset_id = (preset.bank_number << 16) | preset.patch_number;
-            preset_lookup.insert(preset_id, i);
-
-            // The preset with the minimum ID number will be default.
-            // If the SoundFont is GM compatible, the piano will be chosen.
-            if preset_id < min_preset_id {
-                default_preset = i;
-                min_preset_id = preset_id;
-            }
-        }
+        let presets = PresetChoice::new(sound_font.presets.iter().map(|p| (p.bank_number, p.patch_number)));
 
         let mut channels: Vec<Channel> = Vec::new();
         for i in 0..Synthesizer::CHANNEL_COUNT {
@@ -110,8 +136,8 @@ impl Synthesizer {
             sample_rate: settings.sample_rate,
             block_size: settings.block_size,
             maximum_polyphony: settings.maximum_polyphony,
-            preset_lookup,
-            default_preset,
+            presets,
+            notes: 0,
             channels,
             voices,
             block_left,
@@ -209,29 +235,9 @@ impl Synthesizer {
 
         let channel_info = &self.channels[channel as usize];
 
-        let preset_id = (channel_info.get_bank_number() << 16) | channel_info.get_patch_number();
-
-        let mut preset = self.default_preset;
-        match self.preset_lookup.get(&preset_id) {
-            Some(value) => preset = *value,
-            None => {
-                // Try fallback to the GM sound set.
-                // Normally, the given patch number + the bank number 0 will work.
-                // For drums (bank number >= 128), it seems to be better to select the standard set (128:0).
-                let gm_preset_id = if channel_info.get_bank_number() < 128 {
-                    channel_info.get_patch_number()
-                } else {
-                    128 << 16
-                };
-
-                // If no corresponding preset was found. Use the default one...
-                if let Some(value) = self.preset_lookup.get(&gm_preset_id) {
-                    preset = *value
-                }
-            }
-        }
-
+        let preset = self.presets.choose(channel_info.get_bank_number(), channel_info.get_patch_number());
         let preset = &self.sound_font.presets[preset];
+        self.notes += 1;
         for preset_region in preset.regions.iter() {
             if preset_region.contains(key, velocity) {
                 let instrument = &self.sound_font.instruments[preset_region.instrument];
@@ -241,8 +247,8 @@ impl Synthesizer {
                     {
                         let region_pair = RegionPair::new(preset_region, instrument_region, key, velocity);
 
-                        if let Some(value) = self.voices.request_new(instrument_region, channel) {
-                            value.start(&region_pair, channel, key, velocity)
+                        if let Some(value) = self.voices.request_new(instrument_region, channel, self.notes) {
+                            value.start(&region_pair, channel, key, velocity, self.notes)
                         }
                     }
                 }

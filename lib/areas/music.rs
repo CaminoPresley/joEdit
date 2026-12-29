@@ -3562,8 +3562,8 @@ fn decode_vorbis(ogg: &[u8]) -> Result<Vec<i16>> {
 }
 
 // The samples these (bank, program)s of a SoundFont play, by number: each preset's zones name instruments, whose zones
-// name samples. A program it does not have plays another in its place (as rustysynth chooses: the same program in bank
-// 0, for drums the standard kit, else the first preset).
+// name samples. rustysynth itself says which preset a program plays (two can have the same number, and a program that is
+// missing plays another in its place).
 fn samples_of(pdta: &[([u8; 4], &[u8])], programs: &[(u16, u16)]) -> std::collections::HashSet<usize> {
     const INSTRUMENT: u16 = 41;
     const SAMPLE: u16 = 53;
@@ -3577,12 +3577,10 @@ fn samples_of(pdta: &[([u8; 4], &[u8])], programs: &[(u16, u16)]) -> std::collec
     };
     let presets = list(b"phdr");
     let count = (presets.len() / 38).saturating_sub(1); // the last one only marks the end
-    let preset = |bank: u16, program: u16| (0..count).find(|n| (number(presets, n * 38 + 22), number(presets, n * 38 + 20)) == (bank, program));
-    let first = (0..count).min_by_key(|n| (number(presets, n * 38 + 22), number(presets, n * 38 + 20)));
+    let choice = rustysynth::PresetChoice::new((0..count).map(|n| (i32::from(number(presets, n * 38 + 22)), i32::from(number(presets, n * 38 + 20)))));
     let mut samples = std::collections::HashSet::new();
     for &(bank, program) in programs {
-        let instead = if bank < 128 { preset(0, program) } else { preset(128, 0) };
-        let Some(n) = preset(bank, program).or(instead).or(first) else { continue };
+        let n = choice.choose(i32::from(bank), i32::from(program));
         for instrument in named(presets, 38, 24, list(b"pbag"), list(b"pgen"), INSTRUMENT, n) {
             samples.extend(named(list(b"inst"), 22, 20, list(b"ibag"), list(b"igen"), SAMPLE, instrument));
         }
@@ -3950,9 +3948,17 @@ pub fn score_to_midi(score: &Score) -> Result<Midi> {
     midi_of(score, &arrange(score)?)
 }
 
+/// How many beats a score lasts: what `compose` answers as `beats`, without playing it (for a sound that is there).
+pub fn score_beats(score: &Score) -> Result<f64> {
+    Ok(round(length_in_beats(score, &arrange(score)?)?))
+}
+
+fn length_in_beats(score: &Score, arranged: &Arranged) -> Result<f64> {
+    Ok((arranged.bars * bar_beats(score)?).max(arranged.beats))
+}
+
 fn midi_of(score: &Score, arranged: &Arranged) -> Result<Midi> {
-    let beats_per_bar = score.beats_per_bar.unwrap_or(4.0);
-    let beats = (arranged.bars * beats_per_bar).max(arranged.beats);
+    let beats = length_in_beats(score, arranged)?;
     let drums = perform_drums(score, &arranged.drums)?;
     if arranged.parts.iter().all(|p| p.events.is_empty()) && drums.is_empty() {
         bail!("The score has no notes. Add \"tracks\" (notes, melody or chords) or \"drums\".");
@@ -5238,7 +5244,7 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
     }
     let tempo = score.tempo.unwrap_or(120.0);
     let arranged = arrange(&score)?;
-    let beats = (arranged.bars * bar_beats(&score)?).max(arranged.beats);
+    let beats = length_in_beats(&score, &arranged)?;
     let seconds = round((beats * 60.0) / tempo);
     let mut result = json!({ "tempo": tempo, "beats": round(beats), "seconds": seconds });
     if let Some(sections) = section_times(&score)? {
@@ -5352,12 +5358,30 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
     let level = lufs(&channels);
     let gain = if level > -90.0 { 10f64.powf((-20.0 - level) / 20.0) } else { 1.0 };
     scale(&mut channels, gain);
-    if let Some(folder) = stems {
-        std::fs::create_dir_all(folder)?;
-        let files: Vec<String> = parts.iter().map(|stem| path_string(Path::new(folder).join(format!("{}.wav", stem.name)))).collect();
+    let finish = || {
+        with_temp_dir(|temporary| match &master {
+            Some(master) => master_mix(channels, output, master, temporary),
+            None => {
+                let raw = file_in(temporary, "raw.wav");
+                sound::write_wav(&raw, &channels, RATE)?;
+                sound::normalize(&raw, output).map(|_| ())
+            }
+        })
+    };
+    let Some(folder) = stems else {
+        drop(parts); // the master needs only the mix
+        finish()?;
+        return answer(result);
+    };
+    // The stems wait in a hidden folder inside theirs until the master is done: a compose that fails leaves the stems
+    // and the stems.json of the last one as they were.
+    let is_new = !Path::new(folder).exists();
+    std::fs::create_dir_all(folder)?;
+    let made = with_temp_dir_in(Path::new(folder), ".joedit-", |waiting| {
+        let mut files: Vec<String> = parts.iter().map(|stem| format!("{}.wav", stem.name)).collect();
         parts.par_iter_mut().zip(&files).try_for_each(|(stem, file)| {
             scale(&mut stem.channels, gain);
-            sound::write_wav(file, &stem.channels, RATE)
+            sound::write_wav(&file_in(waiting, file), &stem.channels, RATE)
         })?;
         let mut manifest = Vec::new();
         for (stem, (_, level)) in parts.iter().zip(&levels) {
@@ -5372,18 +5396,20 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
             manifest.push(entry);
         }
         let notes = "These add up to the mix before the master (the master's compressor, tone and limiter come after). level: each stem's measured loudness (LUFS) in the mix before gain staging.";
-        write_json_file(Path::new(folder).join("stems.json"), &json!({ "tempo": tempo, "beatsPerBar": bar_beats(&score)?, "stems": manifest, "notes": notes }))?;
-        result["stems"] = json!(files);
-    }
-    drop(parts); // the master needs only the mix
-    with_temp_dir(|folder| match &master {
-        Some(master) => master_mix(channels, output, master, folder),
-        None => {
-            let raw = file_in(folder, "raw.wav");
-            sound::write_wav(&raw, &channels, RATE)?;
-            sound::normalize(&raw, output).map(|_| ())
+        write_json_file(waiting.join("stems.json"), &json!({ "tempo": tempo, "beatsPerBar": bar_beats(&score)?, "stems": manifest, "notes": notes }))?;
+        drop(parts); // the master needs only the mix
+        finish()?;
+        files.push("stems.json".to_string());
+        for file in &files {
+            put_in_place(&waiting.join(file), &Path::new(folder).join(file)).with_context(|| format!("Could not write {file} in {folder}"))?;
         }
-    })?;
+        Ok(files)
+    });
+    if made.is_err() && is_new {
+        let _ = std::fs::remove_dir(folder); // only when it is empty
+    }
+    let stems: Vec<String> = made?.iter().filter(|file| *file != "stems.json").map(|file| path_string(Path::new(folder).join(file))).collect();
+    result["stems"] = json!(stems);
     answer(result)
 }
 
@@ -7127,47 +7153,62 @@ pub fn repaint(input: &str, output: &str, start: f64, end: f64, prompt: &str, op
             options.seed,
             output,
             |seed| run_pack("song", &with_seed(&args, seed)),
-            |file, to| splice(&source, file, start, end, to),
+            |file, to| splice(input, &source, file, start, end, to),
         )?;
         answer(with_duration(result, output)?)
     })
 }
 
-// The original outside start..end and the new take inside it, matched in level, with quarter-second crossfades.
-fn splice(original: &str, new: &str, start: f64, end: f64, output: &str) -> Result<()> {
-    let old = sound::decode(original, 0.0, None)?;
-    let take = sound::decode(new, 0.0, None)?;
+/// The new take inside start..end and the original itself outside it, with quarter-second crossfades. The take is
+/// matched in level: `source` is the original as the song pack got it (at its own loudness).
+pub fn splice(original: &str, source: &str, new: &str, start: f64, end: f64, output: &str) -> Result<()> {
+    let mut out = sound::decode(original, 0.0, None)?;
+    let mut take = sound::decode(new, 0.0, None)?;
     let rate = f64::from(RATE);
-    let fade = 0.25 * rate;
     let (from, to) = ((start * rate) as usize, (end * rate) as usize);
-    // Level: compare the two around the edges, where both have the same music.
+    // Level: back from the source's to the original's, then compare the two around the edges, where both have the same
+    // music.
+    let (loud, given) = (rms(&out), rms(&sound::decode(source, 0.0, None)?));
+    let back = if loud > 1e-9 && given > 1e-9 { loud / given } else { 1.0 };
     let span = (1.5 * rate) as usize;
     let edges = [(from.saturating_sub(span), from), (to, to + span)];
     let (mut a, mut b) = (0.0, 0.0);
     for (x, y) in edges {
-        a += rms(&stretch(&old, x, y));
+        a += rms(&stretch(&out, x, y));
         b += rms(&stretch(&take, x, y));
     }
-    let gain = if b > 1e-9 && a > 1e-9 { (a / b).clamp(0.25, 4.0) } else { 1.0 };
-    let mut out = old.clone();
-    for (c, channel) in out.iter_mut().enumerate() {
-        for (i, v) in channel.iter_mut().enumerate() {
-            let i_f = i as f64;
-            let mix = if i_f < from as f64 - fade || i_f > to as f64 + fade {
-                0.0
-            } else if i_f < from as f64 {
-                1.0 - (from as f64 - i_f) / fade
-            } else if i_f > to as f64 {
-                1.0 - (i_f - to as f64) / fade
+    let gain = if b > 1e-9 && a > 1e-9 { (a / b).clamp(0.25 * back, 4.0 * back) } else { back };
+    // A take that would clip at that level is limited: to the original's own peak, or -1.5 dB when that is lower.
+    let peak = |sound: &[Vec<f32>]| sound.iter().flatten().fold(0f32, |most, v| most.max(v.abs()));
+    let ceiling = peak(&out).clamp(0.84, 0.99);
+    if peak(&take) * gain as f32 > ceiling {
+        take = limit(&take, 20.0 * gain.log10(), 20.0 * f64::from(ceiling).log10())?;
+    } else {
+        scale(&mut take, gain);
+    }
+    // In a crossfade both play the same music, more or less in step: how much (0 to 1) says how far their sum would
+    // stick out, and that much is taken off, so the level holds through the seam.
+    let fade = (0.25 * rate) as usize;
+    let alike = |x: usize, y: usize| {
+        let (old, new) = (stretch(&out, x, y), stretch(&take, x, y));
+        let both: f64 = old.iter().flatten().zip(new.iter().flatten()).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
+        let size = (old.len() * old[0].len()) as f64;
+        (both / (size * rms(&old) * rms(&new)).max(1e-9)).clamp(0.0, 1.0)
+    };
+    let (alike_in, alike_out) = (alike(from.saturating_sub(fade), from), alike(to, to + fade));
+    for (channel, new) in out.iter_mut().zip(&take) {
+        let stop = (to + fade).min(channel.len());
+        for (i, v) in channel.iter_mut().enumerate().take(stop).skip(from.saturating_sub(fade)) {
+            let (mix, alike) = if i < from {
+                (1.0 - (from - i) as f64 / fade as f64, alike_in)
+            } else if i > to {
+                (1.0 - (i - to) as f64 / fade as f64, alike_out)
             } else {
-                1.0
+                (1.0, 0.0)
             };
-            if mix > 0.0 {
-                let new = take[c].get(i).copied().unwrap_or(0.0) as f64 * gain;
-                // Equal-power crossfade.
-                let angle = mix * std::f64::consts::FRAC_PI_2;
-                *v = (f64::from(*v) * angle.cos() + new * angle.sin()) as f32;
-            }
+            let new = new.get(i).copied().map_or(0.0, f64::from);
+            let (old_part, new_part) = ((1.0 - mix) * std::f64::consts::FRAC_PI_2).sin_cos();
+            *v = ((f64::from(*v) * old_part + new * new_part) / (1.0 + 2.0 * alike * old_part * new_part).sqrt()) as f32;
         }
     }
     sound::save_sound(&out, output)
@@ -7659,7 +7700,7 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
                         { "name": "outro", "bars": 4, "chords": "Abmaj9 | Gm7 | Fm9 | Ebmaj9", "drums": false, "energy": 2 }
                     ],
                     "tracks": [
-                        { "id": "rhodes", "instrument": "rhodes", "role": "chords", "rhythm": { "intro": "pad", "outro": "pad", "default": "neo-soul" } },
+                        { "id": "rhodes", "instrument": "rhodes", "role": "chords", "rhythm": { "intro": "pad", "outro": "pad", "default": "neo-soul" }, "double": true },
                         { "id": "bass", "instrument": "finger bass", "rhythm": "lock", "sections": ["verse", "chorus", "verse2", "chorus2"] },
                         { "id": "pad", "instrument": "synth:pad", "role": "pad", "sections": ["chorus", "chorus2"], "volume": 0.6 },
                         { "id": "guitar", "instrument": "clean guitar", "role": "lead", "sections": ["verse", "chorus", "verse2", "chorus2"], "melody": {
@@ -7689,7 +7730,7 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
                     "tracks": [
                         { "id": "choir", "instrument": "choir", "role": "pad", "octave": 4 },
                         { "id": "808", "instrument": "synth:808", "rhythm": "808", "sections": ["hook", "verse", "hook2"] },
-                        { "id": "bell", "instrument": "synth:bell", "role": "lead", "sections": ["intro", "hook", "hook2", "outro"], "melody": {
+                        { "id": "bell", "instrument": "synth:bell", "role": "lead", "double": true, "sections": ["intro", "hook", "hook2", "outro"], "melody": {
                             "intro": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1",
                             "outro": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 C6:2 F5:2",
                             "hook2": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1 F6:0.75 C6:0.75 Ab5:0.5 Bb5:0.75 C6:0.75 G5:0.5 Ab5:1.5 F5:0.5 Db6:2 Db6:0.75 F6:0.75 Db6:0.5 Bb5:0.75 Ab5:0.75 F5:0.5 G5:2 E5:1 C5:1", "default": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1 C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 Ab5:1.5 F5:0.5 C5:2 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 C6:2 -:2" } },

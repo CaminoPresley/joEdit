@@ -673,7 +673,7 @@ pub fn write_json_file(path: impl AsRef<Path>, data: &impl Serialize) -> Result<
 
 // Give a file written under a temporary name its real one. Windows refuses while another program (a virus scanner, say)
 // reads either of them: try again for a second.
-fn put_in_place(temporary: &Path, path: &Path) -> std::io::Result<()> {
+pub fn put_in_place(temporary: &Path, path: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         let Err(error) = fs::rename(temporary, path) else { return Ok(()) };
@@ -699,7 +699,12 @@ pub fn concat_line(path: &str) -> String {
 
 /// Create a temporary folder, give it to `work`, and always delete it afterwards.
 pub fn with_temp_dir<T>(work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-    let folder = make_temp_dir("joedit-")?;
+    with_temp_dir_in(&std::env::temp_dir(), "joedit-", work)
+}
+
+/// The same in a folder of your choice, so files made there get their real place in it without being copied.
+pub fn with_temp_dir_in<T>(parent: &Path, prefix: &str, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let folder = make_temp_dir_in(parent, prefix)?;
     let result = work(&folder);
     remove_folder(&folder);
     result
@@ -711,8 +716,12 @@ static TEMP_FOLDERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// A new empty folder in the system's temporary folder (mkdtemp). The caller deletes it (with `remove_folder`);
 /// if the program is stopped first, it is deleted then.
 pub fn make_temp_dir(prefix: &str) -> Result<PathBuf> {
+    make_temp_dir_in(&std::env::temp_dir(), prefix)
+}
+
+fn make_temp_dir_in(parent: &Path, prefix: &str) -> Result<PathBuf> {
     for _ in 0..20 {
-        let folder = std::env::temp_dir().join(format!("{prefix}{}", random_id(6)));
+        let folder = parent.join(format!("{prefix}{}", random_id(6)));
         match fs::create_dir(&folder) {
             Ok(()) => {
                 TEMP_FOLDERS.lock().unwrap_or_else(|e| e.into_inner()).push(folder.clone());

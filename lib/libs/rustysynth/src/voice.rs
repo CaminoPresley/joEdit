@@ -50,6 +50,8 @@ pub(crate) struct Voice {
     pub(crate) current_chorus_send: f32,
 
     exclusive_class: i32,
+    // joEdit: which note-on this voice belongs to (a stereo or layered note is several voices).
+    note: u64,
     channel: i32,
     key: i32,
     velocity: i32,
@@ -103,6 +105,7 @@ impl Voice {
             current_reverb_send: 0_f32,
             current_chorus_send: 0_f32,
             exclusive_class: 0,
+            note: 0,
             channel: 0,
             key: 0,
             velocity: 0,
@@ -127,7 +130,8 @@ impl Voice {
         }
     }
 
-    pub(crate) fn start(&mut self, region: &RegionPair, channel: i32, key: i32, velocity: i32) {
+    pub(crate) fn start(&mut self, region: &RegionPair, channel: i32, key: i32, velocity: i32, note: u64) {
+        self.note = note;
         self.exclusive_class = region.get_exclusive_class();
         self.channel = channel;
         self.key = key;
@@ -306,6 +310,10 @@ impl Voice {
 
     pub(crate) fn voice_length(&self) -> usize {
         self.voice_length
+    }
+
+    pub(crate) fn note(&self) -> u64 {
+        self.note
     }
 
     pub(crate) fn exclusive_class(&self) -> i32 {
