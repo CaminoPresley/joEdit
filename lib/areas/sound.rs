@@ -84,6 +84,7 @@ impl Shape {
             // "5 channels (FL+FR+LFE+BL+BR)": a layout without a name.
             Some(name) if name.contains('+') => name.rsplit('(').next().unwrap_or(name).trim_end_matches(')').to_string(),
             Some(name) => name.clone(),
+            None if channels <= 2 => ["mono", "stereo"][channels - 1].to_string(),
             // Not said: what FFmpeg takes that many channels for (from nine up it has no idea).
             None if channels <= 8 => format!("{channels}c"),
             None => format!("{channels}C"),
@@ -123,6 +124,11 @@ struct SoundReader {
     ffmpeg: Option<(std::process::Child, Messages)>,
     input: String,
     shape: Shape,
+    from: f64,
+    to: Option<f64>,
+    own: bool,     // its times are the sound track's own, not the picture's
+    pace: f64,     // seconds of the file in a second of samples (a filter can play it faster)
+    frames: usize, // read so far
 }
 
 /// Where the blocks come from. A thread reads what FFmpeg decodes, a few blocks ahead, so decoding goes on meanwhile.
@@ -139,7 +145,9 @@ impl SoundReader {
     /// a video's picture has.
     fn open(input: &str, from: f64, to: Option<f64>) -> Result<SoundReader> {
         let filter = if has_extension(input, SOUND_FILES) { STEREO.to_string() } else { format!("{FROM_THE_START},{STEREO}") };
-        SoundReader::start(input, from, to, Shape::stereo(), &filter)
+        let mut reader = SoundReader::start(input, from, to, Shape::stereo(), &filter)?;
+        reader.own = false;
+        Ok(reader)
     }
 
     /// The first sound track of a file in a shape, through an FFmpeg filter ("anull": none), from its own first sample on.
@@ -149,13 +157,14 @@ impl SoundReader {
 
     fn start(input: &str, from: f64, to: Option<f64>, shape: Shape, filter: &str) -> Result<SoundReader> {
         require_file(input)?;
-        let mut args = strings!["-hide_banner", "-loglevel", "error"];
+        // (At "info", FFmpeg says how long the file is: see `check`.)
+        let mut args = strings!["-hide_banner", "-nostats", "-loglevel", "level+info"];
         if from != 0.0 {
             args.extend(strings!["-ss", from]);
         }
         args.extend(strings!["-i", input]);
         if let Some(to) = to {
-            args.extend(strings!["-t", (to - from).max(0.01)]);
+            args.extend(strings!["-t", (to - from).max(1.0 / f64::from(RATE))]);
         }
         args.extend(strings!["-map", "0:a:0", "-vn", "-af", filter, "-ch_layout", shape.layout, "-ar", shape.rate, "-f", "f32le", "-"]);
         // Started with spawn_safely and messages in a file, so no other program can hold this pipe open.
@@ -175,12 +184,12 @@ impl SoundReader {
                 }
             }
         });
-        Ok(SoundReader { source: Source::Ahead(blocks), ffmpeg: Some((child, messages)), input: input.to_string(), shape })
+        Ok(SoundReader { source: Source::Ahead(blocks), ffmpeg: Some((child, messages)), input: input.to_string(), shape, from, to, own: true, pace: 1.0, frames: 0 })
     }
 
     /// Unpacked stereo samples that joEdit wrote (see `write_samples`).
     fn samples(file: &str) -> Result<SoundReader> {
-        Ok(SoundReader { source: Source::File(fs::File::open(file)?), ffmpeg: None, input: file.to_string(), shape: Shape::stereo() })
+        Ok(SoundReader { source: Source::File(fs::File::open(file)?), ffmpeg: None, input: file.to_string(), shape: Shape::stereo(), from: 0.0, to: None, own: true, pace: 1.0, frames: 0 })
     }
 
     /// The next block (whole, but for the last one). False: the sound has ended.
@@ -191,15 +200,68 @@ impl SoundReader {
             Source::File(file) => read_block(file, BLOCK * channels)?,
         };
         block.truncate(block.len() / channels * channels);
+        self.frames += block.len() / channels;
         if block.len() < BLOCK * channels
             && let Some((mut child, messages)) = self.ffmpeg.take()
-            && !child.wait()?.success()
         {
-            info(&self.input)?; // a clear message when the file has no sound
-            bail!("ffmpeg failed: {}", messages.read().trim());
+            let worked = child.wait()?.success();
+            let log = messages.read();
+            if !worked {
+                if probe(&self.input)?.audio().is_none() {
+                    bail!("No audio in {}.", self.input);
+                }
+                bail!("ffmpeg failed: {}", why(&log));
+            }
+            self.check(&log)?;
         }
         Ok(!block.is_empty())
     }
+
+    // The sound has ended: is that all of it? Of a damaged file the rest is missing, which the answer says. FFmpeg that
+    // stopped early for another reason is a failure: half a sound must never replace a whole one.
+    fn check(&self, log: &str) -> Result<()> {
+        let got = self.from + self.frames as f64 / f64::from(self.shape.rate) * self.pace;
+        let is_short = |end: f64| self.to.map_or(end, |to| to.min(end)) - got > 0.1;
+        // The file's longest track, as FFmpeg's log has it ("Duration: 00:01:02.50, ..."): mostly that is enough to know.
+        let clock = log.split_once("Duration: ").and_then(|(_, rest)| rest.split(',').next()).unwrap_or_default();
+        let said = clock.split(':').fold(0.0, |sum, part| sum * 60.0 + part.parse::<f64>().unwrap_or(0.0));
+        if !is_short(said) {
+            return Ok(());
+        }
+        let probed = probe(&self.input)?;
+        let Some(audio) = probed.audio() else { return Ok(()) };
+        let start = if self.own { 0.0 } else { audio.start };
+        let end = start + audio.duration.unwrap_or(said - audio.start);
+        if !is_short(end) {
+            return Ok(());
+        }
+        if let Some(error) = errors_in(log).first() {
+            warn_damaged(&self.input, got - start, end - start, error);
+            return Ok(());
+        }
+        // Some files only guess how long they are. What they hold tells.
+        let packets = run_bytes("ffprobe", &strings!["-v", "error", "-select_streams", "a:0", "-show_entries", "packet=duration_time", "-of", "csv=p=0", self.input])?;
+        let held: f64 = String::from_utf8_lossy(&packets).lines().filter_map(|line| line.trim_end_matches(',').parse::<f64>().ok()).sum();
+        if is_short(start + held) {
+            bail!("FFmpeg stopped early: it gave {} of the {} seconds of sound in {}. Nothing was changed; try again.", round(got - start), round(held), self.input);
+        }
+        Ok(())
+    }
+}
+
+// The errors in a log of FFmpeg's (written with "-loglevel level+...").
+fn errors_in(log: &str) -> Vec<&str> {
+    log.lines().filter_map(|line| line.split_once("[error] ").or_else(|| line.split_once("[fatal] "))).map(|(_, error)| error).collect()
+}
+
+// Why FFmpeg failed: its errors, or the last thing it said.
+fn why(log: &str) -> String {
+    let errors = errors_in(log);
+    if errors.is_empty() { log.lines().last().unwrap_or("it did not say why").to_string() } else { errors.join("\n") }
+}
+
+fn warn_damaged(input: &str, got: f64, whole: f64, error: &str) {
+    warn(&format!("{input} is damaged: only {} of its {} seconds of sound could be read, the rest is missing ({error}).", round(got), round(whole)));
 }
 
 impl Drop for SoundReader {
@@ -238,7 +300,6 @@ fn write_samples(file: &mut impl Write, samples: &[f32]) -> std::io::Result<()> 
 #[derive(Clone, Copy, Default)]
 struct Beside<'a> {
     from: Option<(&'a str, &'a Probe)>, // the file it was made from: its picture (or cover) and its tags are kept
-    shortest: bool,                     // end with the shorter of picture and sound
     deep: bool,                         // a .wav keeps 24 bits (always when `from` has them)
 }
 
@@ -247,6 +308,10 @@ struct Beside<'a> {
 struct SoundWriter {
     child: std::process::Child,
     blocks: Option<SyncSender<Vec<f32>>>,
+    handed: std::thread::JoinHandle<std::io::Result<()>>,
+    channels: usize,
+    seconds: f64, // handed over
+    rate: u32,
     messages: Messages,
 }
 
@@ -263,12 +328,10 @@ impl SoundWriter {
             args.extend(picture);
             args.extend(strings!["-map", "0:a"]);
         }
-        args.extend(sound_codec(output, shape.rate, beside.deep || beside.from.is_some_and(|(_, probed)| is_deep(probed))));
-        if beside.shortest {
-            args.push("-shortest".into());
-        }
+        args.extend(sound_codec(output, shape, beside.deep || beside.from.is_some_and(|(_, probed)| is_deep(probed))));
         args.push(output.to_string());
-        let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
+        // (At "verbose", FFmpeg says how much it wrote: see `finish`.)
+        let mut all = strings!["-hide_banner", "-nostats", "-loglevel", "level+verbose", "-y"];
         all.extend(bt709(&args));
         let (messages, stderr) = Messages::new()?;
         let mut command = std::process::Command::new(FFMPEG.as_str());
@@ -276,13 +339,13 @@ impl SoundWriter {
         let mut child = spawn_safely(&mut command)?;
         let mut stdin = child.stdin.take().context("ffmpeg has no input.")?;
         let (blocks, waiting) = sync_channel::<Vec<f32>>(WAITING);
-        // FFmpeg closes the pipe when it stops early: an error (told by `finish`), or a picture that ended before (-shortest).
-        std::thread::spawn(move || while waiting.recv().is_ok_and(|block| write_samples(&mut stdin, &block).is_ok()) {});
-        Ok(SoundWriter { child, blocks: Some(blocks), messages })
+        let handed = std::thread::spawn(move || waiting.iter().try_for_each(|block| write_samples(&mut stdin, &block)));
+        Ok(SoundWriter { child, blocks: Some(blocks), handed, channels: shape.channels, seconds: 0.0, rate: shape.rate, messages })
     }
 
     fn write(&mut self, block: &[f32]) -> Result<()> {
-        // (Not taken any more: FFmpeg has stopped.)
+        self.seconds += (block.len() / self.channels) as f64 / f64::from(self.rate);
+        // (Not taken any more: FFmpeg has stopped, and `finish` tells why.)
         if self.blocks.as_ref().is_some_and(|blocks| blocks.send(block.to_vec()).is_err()) {
             self.blocks = None;
         }
@@ -291,8 +354,22 @@ impl SoundWriter {
 
     fn finish(mut self) -> Result<()> {
         self.blocks = None;
-        if !self.child.wait()?.success() {
-            bail!("ffmpeg failed: {}", self.messages.read().trim());
+        let handed = self.handed.join().map_err(|_| anyhow!("Writing the sound stopped unexpectedly."))?;
+        let worked = self.child.wait()?.success();
+        let log = self.messages.read();
+        if !worked {
+            bail!("ffmpeg failed: {}", why(&log));
+        }
+        if let Err(error) = handed {
+            bail!("FFmpeg stopped before the sound was written ({error}). Nothing was changed; try again.");
+        }
+        // It says "Audio: aac (LC), 48000 Hz, ..." of its output, and "94 frames encoded (96000 samples)" at the end: all that
+        // was handed over, or the sound is not whole.
+        let number = |pattern: &str| Some(js_number(&regex::Regex::new(pattern).ok()?.captures(&log)?[1]));
+        if let (Some(rate), Some(samples)) = (number(r"(?s)Output #0.*?Audio: [^\n]*? (\d+) Hz"), number(r"frames encoded \((\d+) samples\)"))
+            && self.seconds - samples / rate > 0.01
+        {
+            bail!("FFmpeg stopped early: it wrote {} of the {} seconds of sound. Nothing was changed; try again.", round(samples / rate), round(self.seconds));
         }
         Ok(())
     }
@@ -353,7 +430,11 @@ pub fn save_sound(channels: &[Vec<f32>], output: &str) -> Result<()> {
 
 // save_sound for borrowed channels.
 fn save_slices(channels: &[&[f32]], output: &str) -> Result<()> {
-    let layout = if channels.len() == 1 { "mono".to_string() } else { format!("{}c", channels.len()) };
+    let layout = match channels.len() {
+        1 => "mono".to_string(),
+        2 => "stereo".to_string(),
+        count => format!("{count}c"),
+    };
     let mut writer = SoundWriter::create(output, &Shape { rate: RATE, channels: channels.len(), layout }, Beside::default())?;
     let mut block = Vec::with_capacity(BLOCK * channels.len());
     let frames = channels.first().map_or(0, |c| c.len());
@@ -557,7 +638,9 @@ pub fn match_reference(input: &str, output: &str, reference: &str, strength: f64
     });
     let (before, target) = (before?, target?);
     let gains: Vec<f64> = before.iter().zip(&target).map(|(level, goal)| round_to(((goal - level) * strength).clamp(-12.0, 12.0), 1)).collect();
-    let filter: Vec<String> = BAND_CENTERS.iter().zip(&gains).map(|(center, gain)| format!("equalizer=f={center}:t=o:w=1:g={gain}")).collect();
+    // (A filter at or over half the sample rate, the highest tone there can be, would leave nothing of the sound.)
+    let highest = f64::from(info(input)?.sample_rate) / 2.0;
+    let filter: Vec<String> = BAND_CENTERS.iter().zip(&gains).filter(|(center, _)| **center < highest).map(|(center, gain)| format!("equalizer=f={center}:t=o:w=1:g={gain}")).collect();
     // A video keeps its picture as it is.
     let (mut meter, mut measured) = (BandMeter::new(RATE), false);
     edit_limited(input, output, &filter.join(","), &mut |shape, block| {
@@ -577,20 +660,20 @@ pub fn match_reference(input: &str, output: &str, reference: &str, strength: f64
 const TICK: usize = RATE as usize / 1000;
 
 // The true peak is the top of the wave between the samples too: three points between every two samples, each from the
-// 16 samples around it.
-const TAPS: usize = 16;
+// 32 samples around it, exactly as FFmpeg's ebur128 (`listen loudness`) finds them.
+const TAPS: usize = 32;
 const AHEAD: usize = TAPS / 2; // a sample's peak is known this many samples later
 
-// For each point between two samples: how much each of the samples around it counts (a sinc under a Hamming window).
+// For each point between two samples: how much each of the samples around it counts (a sinc under a Kaiser window).
 fn points_between() -> [[f32; TAPS]; 3] {
+    // The Bessel function I0, as a series.
+    let bessel = |x: f64| (1..40).fold((1.0, 1.0), |(sum, term), k| { let term = term * (x / 2.0 / f64::from(k)).powi(2); (sum + term, term) }).0;
     [0.25, 0.5, 0.75].map(|part: f64| {
-        let mut taps: [f64; TAPS] = std::array::from_fn(|k| {
-            let x = std::f64::consts::PI * (k as f64 - (AHEAD as f64 - 1.0) - part);
-            x.sin() / x * (0.54 + 0.46 * (x / AHEAD as f64).cos())
-        });
-        let sum: f64 = taps.iter().sum();
-        taps.iter_mut().for_each(|tap| *tap /= sum);
-        taps.map(|tap| tap as f32)
+        std::array::from_fn(|k| {
+            let away = k as f64 - (AHEAD as f64 - 1.0) - part;
+            let x = std::f64::consts::PI * away;
+            (x.sin() / x * bessel(9.0 * (1.0 - (away / AHEAD as f64).powi(2)).max(0.0).sqrt()) / bessel(9.0)) as f32
+        })
     })
 }
 
@@ -616,15 +699,14 @@ impl PeakFinder {
         self.peaks.resize(frames, 0.0);
         for (c, channel) in self.channels.iter_mut().enumerate() {
             channel.extend(block.chunks_exact(count).map(|frame| frame[c]));
+            let tops: Vec<f32> = channel.chunks(GROUP).map(|group| group.iter().fold(0.0f32, |most, v| most.max(v.abs()))).collect();
             for (group, peaks) in self.peaks.chunks_mut(GROUP).enumerate() {
                 let near = &channel[group * GROUP..];
-                let mut top = 0.0f32;
                 for (peak, v) in peaks.iter_mut().zip(&near[AHEAD - 1..]) {
                     *peak = peak.max(v.abs());
-                    top = top.max(v.abs());
                 }
-                // Between samples a wave can stand up to twice as high as at the samples beside it.
-                if top.max(near[AHEAD + peaks.len() - 1].abs()) * 2.0 <= over {
+                // Between samples a wave can stand up to 2.36 times as high as at the samples around it.
+                if tops[group..].iter().take(3).fold(0.0f32, |most, top| most.max(*top)) * 2.36 <= over {
                     continue;
                 }
                 for taps in &self.points {
@@ -708,7 +790,7 @@ impl Meter {
     }
 
     fn add(&mut self, block: &[f32]) {
-        // (What is 12 dB under the top does not need its exact peak: `find` leaves out only what is at most half of this.)
+        // (What is 6 dB under the top does not need its exact peak.)
         let peaks = self.finder.as_mut().map_or(&[][..], |finder| finder.find(block, self.top / 2.0));
         let count = self.weights.len();
         let mut from = 0;
@@ -800,16 +882,43 @@ fn true_peak_of(ticks: &[Tick]) -> f64 {
 }
 
 /// How a limiter turns a sound down around its peaks: it is down before a peak comes, in a smooth curve, and comes
-/// back slowly after it. `step` by `step` (a sample, or a tick when only the loudness it leaves is asked).
+/// back steadily after it. `step` by `step` (a sample, or a tick when only the loudness it leaves is asked).
 struct Ducker {
-    window: usize, // steps it looks ahead
-    count: usize,
-    needs: VecDeque<(usize, f32)>, // the lowest gains that are coming up
+    late: usize,          // how many steps later a step's gain comes out
+    later: VecDeque<f32>, // the needs that are too far off to act on
+    soon: Lowest,         // the lowest gain that is needed soon
+    now: Lowest,          // the lowest gain that is needed now
     gain: f32,
-    back: f32, // the part of the way back that it goes in a step
+    steps: f32,   // how many it takes to come back
+    back: f32,    // how much it comes back in a step
     first: Smooth,
     second: Smooth,
     still: usize, // for how many steps it has had nothing to do
+}
+
+// The lowest of the last `window` values.
+struct Lowest {
+    window: usize,
+    count: usize,
+    values: VecDeque<(usize, f32)>, // only the values that can still become the lowest
+}
+
+impl Lowest {
+    fn new(window: usize) -> Lowest {
+        Lowest { window, count: 0, values: VecDeque::new() }
+    }
+
+    fn next(&mut self, value: f32) -> f32 {
+        while self.values.back().is_some_and(|(_, last)| *last >= value) {
+            self.values.pop_back();
+        }
+        self.values.push_back((self.count, value));
+        if self.values.front().is_some_and(|(at, _)| at + self.window <= self.count) {
+            self.values.pop_front();
+        }
+        self.count += 1;
+        self.values.front().map_or(value, |(_, lowest)| *lowest)
+    }
 }
 
 // The average of the last values.
@@ -831,54 +940,53 @@ impl Smooth {
     }
 }
 
-/// How far the limiter looks ahead, and how long it takes to come back (seconds).
+/// How far the limiter looks ahead to go down, and to come back, and how long it takes to come back (seconds). It stays
+/// down when a peak as high follows within half a wave of 42 Hz: going up and down between them would distort a bass note.
 const LOOK_AHEAD: f64 = 0.004;
+const LOOK_FAR: f64 = 0.012;
 const COME_BACK: f64 = 0.05;
 
 impl Ducker {
     fn new(steps_a_second: f64) -> Ducker {
         let half = (LOOK_AHEAD / 2.0 * steps_a_second).round() as usize;
+        let (near, far) = (2 * half - 1, (LOOK_FAR * steps_a_second).round() as usize);
         Ducker {
-            window: 2 * half - 1,
-            count: 0,
-            needs: VecDeque::new(),
+            late: far - 1,
+            later: vec![1.0; far - near].into(),
+            soon: Lowest::new(far),
+            now: Lowest::new(near),
             gain: 1.0,
-            back: (1.0 - (-1.0 / (COME_BACK * steps_a_second)).exp()) as f32,
+            steps: (COME_BACK * steps_a_second) as f32,
+            back: 0.0,
             first: Smooth::new(half),
             second: Smooth::new(half),
-            still: 2 * half,
+            still: far + 1,
         }
     }
 
     // It has nothing to do, and had nothing to do for so long that nothing of it is left.
     fn rests(&self) -> bool {
-        self.gain == 1.0 && self.still > self.window
+        self.gain == 1.0 && self.still > self.late + 1
     }
 
-    /// `need`: the gain (at most 1) that brings this step's peak under the ceiling. Answers the gain of the step
-    /// `window - 1` before it.
+    /// `need`: the gain (at most 1) that brings this step's peak under the ceiling. Answers the gain of the step `late`
+    /// before it.
     fn next(&mut self, need: f32) -> f32 {
-        if need >= 1.0 && self.gain == 1.0 {
-            self.still += 1;
-            if self.still > self.window {
-                self.needs.clear();
-                return 1.0;
-            }
-        } else {
+        if need < 1.0 || self.gain < 1.0 {
             self.still = 0;
+        } else if self.rests() {
+            return 1.0;
+        } else {
+            self.still += 1;
         }
-        while self.needs.back().is_some_and(|(_, last)| *last >= need) {
-            self.needs.pop_back();
-        }
-        self.needs.push_back((self.count, need));
-        if self.needs.front().is_some_and(|(at, _)| at + self.window <= self.count) {
-            self.needs.pop_front();
-        }
-        self.count += 1;
-        let lowest = self.needs.front().map_or(1.0, |(_, need)| *need);
-        self.gain = lowest.min(self.gain + (lowest - self.gain) * self.back);
-        if self.gain > 0.99999 {
-            self.gain = 1.0;
+        self.later.push_back(need);
+        let soon = self.soon.next(need);
+        let now = self.now.next(self.later.pop_front().unwrap_or(1.0));
+        if now < self.gain {
+            self.gain = now;
+            self.back = (1.0 - now) / self.steps;
+        } else {
+            self.gain = self.gain.max(soon.min(self.gain + self.back));
         }
         let halfway = self.first.next(self.gain);
         self.second.next(halfway)
@@ -900,7 +1008,7 @@ impl Limiter {
     fn new(shape: &Shape, gain: f64, ceiling: f64) -> Limiter {
         let channels = shape.channels;
         let ducker = Ducker::new(f64::from(shape.rate));
-        let late = AHEAD + ducker.window - 1;
+        let late = AHEAD + ducker.late;
         Limiter {
             gain: 10f64.powf(gain / 20.0) as f32,
             ceiling: 10f64.powf(ceiling / 20.0) as f32,
@@ -951,7 +1059,7 @@ fn gain_for(ticks: &[Tick], lufs: f64, ceiling: f64) -> f64 {
         let mut ducker = Ducker::new(1000.0);
         let need = |tick: &Tick| (ceiling / (tick.peak * amount).max(1e-9)).min(1.0);
         // The gain of a tick comes out of the ducker a little later.
-        let late = ducker.window - 1;
+        let late = ducker.late;
         let mut gains = ticks.iter().map(need).chain(std::iter::repeat_n(1.0, late)).map(|need| ducker.next(need)).skip(late).collect::<Vec<f32>>().into_iter();
         loudness(ticks.iter().map(|tick| f64::from(tick.power) * f64::from(gains.next().unwrap_or(1.0) * amount).powi(2)))
     };
@@ -1017,11 +1125,11 @@ fn master(ticks: &[Tick], open: &dyn Fn() -> Result<SoundReader>, output: &str, 
             Mastered { lufs: level_of(&made), peak: true_peak_of(&made) }
         };
         let off = lufs - made.lufs;
-        if tries == 4 || (made.peak <= peak && off.abs() <= 0.3) {
+        if tries == 4 || (made.peak <= peak && off.abs() <= 0.2) {
             return Ok(made);
         }
         ceiling -= (made.peak - peak + 0.1).max(0.0);
-        if off.abs() > 0.3 {
+        if off.abs() > 0.2 {
             correction += off;
         }
     }
@@ -1172,11 +1280,13 @@ fn join_spectra(left: &[Complex<f32>], right: &[Complex<f32>]) -> Vec<Complex<f3
 
 // The spectra of two real sounds that were transformed as one complex sound (left + i right), up to half the rate.
 fn split_spectrum(both: &[Complex<f32>]) -> [Vec<Complex<f32>>; 2] {
-    let half = both.len() / 2;
-    let mirrored: Vec<Complex<f32>> = both[..1].iter().chain(both[half..].iter().rev()).map(|v| v.conj()).collect();
-    let left = both[..=half].iter().zip(&mirrored).map(|(a, b)| (a + b) * 0.5).collect();
-    let right = both[..=half].iter().zip(&mirrored).map(|(a, b)| Complex::new(a.im - b.im, b.re - a.re) * 0.5).collect();
-    [left, right]
+    [0, 1].map(|side| (0..=both.len() / 2).map(|bin| part_of(both, side, bin)).collect())
+}
+
+// One bin of one of those two: of the left (side 0) or the right (1).
+fn part_of(both: &[Complex<f32>], side: usize, bin: usize) -> Complex<f32> {
+    let (a, b) = (both[bin], both[if bin == 0 { 0 } else { both.len() - bin }].conj());
+    if side == 0 { (a + b) * 0.5 } else { Complex::new(a.im - b.im, b.re - a.re) * 0.5 }
 }
 
 // ---------- Longer or shorter without another pitch ----------
@@ -1191,6 +1301,7 @@ struct Stretcher {
     size: usize, // a moment, in frames
     hop: usize,  // how far apart they are put down: a quarter of it
     speed: f64,
+    copied: f64, // how long an attack is copied, in ms
     window: Vec<f32>,
     forward: Arc<dyn rustfft::Fft<f32>>,
     back: Arc<dyn rustfft::Fft<f32>>,
@@ -1215,8 +1326,8 @@ struct Moment {
     from: isize, // its middle in the sound
     plain: bool, // put down as it is, not turned
     cut: isize,  // the next attack starts this many frames after its middle: from there on it is left out
-    now: Vec<Vec<Complex<f32>>>,    // each channel's spectrum
-    before: Vec<Vec<Complex<f32>>>, // and one hop earlier in the sound
+    now: Vec<Vec<Complex<f32>>>,   // each channel's spectrum
+    heard: Vec<Vec<Complex<f32>>>, // the same, then each channel one hop earlier in the sound: two in every spectrum
     notes: Vec<Note>,
 }
 
@@ -1237,6 +1348,8 @@ impl Stretcher {
             size,
             hop: size / 4,
             speed,
+            // (Of speech, whose attacks come thick and fast, only their first moment: copying more moves the words.)
+            copied: if speech { 0.0 } else { 50.0 },
             window: (0..size).map(|i| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / size as f64).cos()) as f32).collect(),
             forward: planner.plan_fft_forward(size),
             back: planner.plan_fft_inverse(size),
@@ -1272,6 +1385,7 @@ impl Stretcher {
     // The sound has ended.
     fn finish(mut self, ready: &mut Vec<f32>) {
         self.ended = Some(self.known());
+        self.find_attacks();
         self.input.iter_mut().for_each(|channel| channel.extend(vec![0.0; 2 * self.size]));
         self.run(ready);
         self.give(self.size, ready);
@@ -1284,13 +1398,18 @@ impl Stretcher {
 
     // An attack: 5 ms with far more energy (mostly in the high sounds) than any 5 ms of the 50 before them.
     fn find_attacks(&mut self) {
-        let step = self.rate / 200;
-        while self.searched + step as isize <= self.known() {
+        let whole = self.rate / 200;
+        loop {
+            // (The sound's end can be a shorter step.)
+            let step = whole.min((self.known() - self.searched) as usize);
+            if step == 0 || (step < whole && self.ended.is_none()) {
+                break;
+            }
             let from = (self.searched - self.start) as usize;
             let energy = |i: usize| self.input.iter().map(|channel| (channel[i] - channel[i - 1]).powi(2)).sum::<f32>();
             let sum: f32 = self.input.iter().map(|channel| energy_of(&channel[from - 1..from + step])).sum();
             let before = self.steps.iter().fold(0.0f32, |most, e| most.max(*e));
-            if sum > 1e-7 * step as f32 && sum > 5.0 * before {
+            if sum > 1e-7 * whole as f32 && sum > 5.0 * before {
                 // Exactly where it starts. (Of attacks closer together than moments are, the first counts.)
                 let first = (from..from + step).find(|i| energy(*i) > sum / step as f32 / 2.0).unwrap_or(from);
                 let attack = first as isize + self.start;
@@ -1316,7 +1435,7 @@ impl Stretcher {
     fn plan(&mut self) -> Vec<Moment> {
         let (hop, half) = (self.hop as f64, self.size as f64 / 2.0);
         let ms = |ms: f64| ms / 1000.0 * self.rate as f64;
-        let (early, copied, near) = (ms(12.5), ms(50.0), ms(300.0).max(2.0 * hop * self.speed));
+        let (early, copied, near) = (ms(12.5), ms(self.copied), ms(300.0).max(2.0 * hop * self.speed));
         let mut moments = Vec::new();
         while moments.len() < 2 * self.rate / self.hop {
             let to = self.moments as f64 * hop;
@@ -1373,17 +1492,25 @@ impl Stretcher {
             std::thread::scope(|scope| {
                 for moments in moments.chunks_mut(share) {
                     let stretcher = &*self;
-                    scope.spawn(move || moments.iter_mut().for_each(|moment| stretcher.hear(moment)));
+                    scope.spawn(move || {
+                        let mut scratch = vec![Complex::default(); stretcher.forward.get_inplace_scratch_len()];
+                        moments.iter_mut().for_each(|moment| stretcher.hear(moment, &mut scratch));
+                    });
                 }
             });
             // Every note goes on from the last moment: turned by as much as that one was from the sound one hop before this.
             for n in 0..moments.len() {
                 let (done, rest) = moments.split_at_mut(n);
                 let (Some(last), moment) = (done.last().or(self.last.as_ref()), &mut rest[0]) else { continue };
+                let mut turns = last.notes.iter().peekable();
                 for note in &mut moment.notes {
-                    let sum: Complex<f32> = last.now.iter().zip(&moment.before).map(|(last, before)| last[note.peak] * before[note.peak].conj()).sum();
-                    let sum = sum * last.turn_of(note.peak);
-                    note.turn = if sum.norm() > 0.0 { sum / sum.norm() } else { Complex::new(1.0, 0.0) };
+                    let before = |c: usize| part_of(&moment.heard[(last.now.len() + c) / 2], (last.now.len() + c) % 2, note.peak);
+                    let sum: Complex<f32> = last.now.iter().enumerate().map(|(c, last)| last[note.peak] * before(c).conj()).sum();
+                    // (The last moment's own turns are in `now` already when it has no notes any more.)
+                    while turns.next_if(|turned| turned.end <= note.peak).is_some() {}
+                    let sum = turns.peek().map_or(sum, |turned| sum * turned.turn);
+                    let length = sum.norm_sqr().sqrt();
+                    note.turn = if length > 0.0 { sum / length } else { Complex::new(1.0, 0.0) };
                 }
             }
             let sounds: Vec<Vec<f32>> = std::thread::scope(|scope| {
@@ -1403,8 +1530,8 @@ impl Stretcher {
         }
     }
 
-    // The spectra of a moment, and its notes.
-    fn hear(&self, moment: &mut Moment) {
+    // The spectra of a moment, and its notes. scratch: room for the transforms.
+    fn hear(&self, moment: &mut Moment, scratch: &mut [Complex<f32>]) {
         // Every sound to transform: where it starts, and its channel.
         let from = (moment.from - self.start) as usize - self.size / 2;
         let count = self.input.len();
@@ -1413,14 +1540,15 @@ impl Stretcher {
             parts.extend(self.input.iter().map(|channel| &channel[from - self.hop..]));
         }
         // Two at a time, as one complex sound.
-        let mut spectra = Vec::new();
         for pair in parts.chunks(2) {
             let mut both: Vec<Complex<f32>> = self.window.iter().zip(pair[0].iter().zip(pair[pair.len() - 1])).map(|(w, (one, two))| Complex::new(one * w, two * w)).collect();
-            self.forward.process(&mut both);
-            spectra.extend(split_spectrum(&both));
+            self.forward.process_with_scratch(&mut both, scratch);
+            if moment.now.len() < count {
+                moment.now.extend(split_spectrum(&both));
+            }
+            moment.heard.push(both);
         }
-        moment.before = spectra.split_off(count);
-        moment.now = spectra;
+        moment.now.truncate(count);
         if moment.plain {
             return;
         }
@@ -1455,9 +1583,10 @@ impl Stretcher {
         }
         let spectra: Vec<&Vec<Complex<f32>>> = moments.iter().flat_map(|moment| &moment.now).collect();
         let mut sounds = Vec::new();
+        let mut scratch = vec![Complex::default(); self.back.get_inplace_scratch_len()];
         for pair in spectra.chunks(2) {
             let mut both = join_spectra(pair[0], pair[pair.len() - 1]);
-            self.back.process(&mut both);
+            self.back.process_with_scratch(&mut both, &mut scratch);
             // (rustfft does not scale back)
             let scaled = |part: fn(&Complex<f32>) -> f32| both.iter().zip(&self.window).map(|(v, w)| part(v) * w / self.size as f32).collect();
             sounds.push(scaled(|v| v.re));
@@ -1505,13 +1634,6 @@ fn energy_of(sound: &[f32]) -> f32 {
     sums.iter().sum()
 }
 
-impl Moment {
-    // How far a bin was turned, while the turns are not in `now` yet (after that they are, and there are no notes).
-    fn turn_of(&self, bin: usize) -> Complex<f32> {
-        self.notes.get(self.notes.partition_point(|note| note.end <= bin)).map_or(Complex::new(1.0, 0.0), |note| note.turn)
-    }
-}
-
 // Is this speech, by its first two minutes?
 fn is_speech(input: &str) -> Result<bool> {
     let mut reader = SoundReader::open(input, 0.0, Some(120.0))?;
@@ -1531,6 +1653,7 @@ fn stretch(input: &str, output: &str, speed: f64, pitch: f64) -> Result<()> {
     // Played faster, a sound is higher too: the stretcher takes the rest of the speed.
     let filter = if pitch == 1.0 { "anull".to_string() } else { format!("aformat=sample_fmts=fltp,asetrate={},aresample={rate}", js_round(f64::from(rate) * pitch)) };
     let mut reader = SoundReader::track(input, &shape, &filter)?;
+    reader.pace = pitch;
     let mut writer = SoundWriter::create(output, &shape, Beside { from: Some((input, &probed)), ..Beside::default() })?;
     let mut stretcher = Stretcher::new(&shape, speed / pitch, is_speech(input).unwrap_or(false));
     // (Notes that are turned can add up to higher peaks than they had.)
@@ -1551,7 +1674,10 @@ fn stretch(input: &str, output: &str, speed: f64, pitch: f64) -> Result<()> {
     }
     stretcher.finish(&mut ready);
     ready.drain(..skip.min(ready.len()));
-    ready.resize((js_round(frames as f64 * pitch / speed) as usize * channels).saturating_sub(made), 0.0);
+    // (Played faster, a sound can lose or win a sample: the file says exactly how many it has.)
+    let heard = frames as f64 * pitch;
+    let whole = probed.audio().and_then(|audio| audio.duration).map(|seconds| js_round(seconds * f64::from(rate))).filter(|whole| (whole - heard).abs() <= 2.0).unwrap_or(heard);
+    ready.resize((js_round(whole / speed) as usize * channels).saturating_sub(made), 0.0);
     limiter.run(&mut ready);
     writer.write(&ready)?;
     writer.write(&limiter.finish())?;
@@ -1800,7 +1926,7 @@ pub fn fx(input: &str, output: &str, options: &FxOptions) -> Result<Answer> {
         None => None,
     };
     let probed = probe(input)?;
-    let has_picture = probed.streams.iter().any(|s| s.codec_type == "video" && s.disposition.attached_pic == 0) && !has_extension(output, SOUND_FILES);
+    let picture = probed.streams.iter().find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0).filter(|_| !has_extension(output, SOUND_FILES));
     // A voice style works on every recording at the same level, quiet or loud: its compressor and drive expect it.
     let open = || SoundReader::track(input, &Shape::stereo(), STEREO);
     let level = style.map(|_| Ok::<_, anyhow::Error>(level_of(&listen_to(open()?, false)?))).transpose()?;
@@ -1810,11 +1936,13 @@ pub fn fx(input: &str, output: &str, options: &FxOptions) -> Result<Answer> {
     };
     let mut style = style.map(Styled::new).transpose()?;
     let mut echo = reverb.as_deref().map(Echo::new).transpose()?;
-    // A sound file gets room for the echo to ring out; a video keeps its length.
-    let mut tail = match &reverb {
-        Some(name) if !has_picture => room(name).map_or(0, |r| ((r.seconds + r.predelay) * f64::from(RATE)) as usize),
-        _ => 0,
-    };
+    // The echo rings out after the sound; a video keeps its length, so there it stops where the picture does.
+    let mut tail = reverb.as_deref().and_then(room).map_or(0, |r| ((r.seconds + r.predelay) * f64::from(RATE)) as usize);
+    let mut cut = false;
+    let mut until = picture.map(|picture| {
+        let end = picture.duration.map_or(probed.duration(), |seconds| picture.start + seconds);
+        ((end - probed.audio().map_or(0.0, |audio| audio.start)) * f64::from(RATE)).max(0.0) as usize
+    });
     let place = StereoPlace::new(pan);
     with_temp_dir(|folder| {
         let raw = file_in(folder, "sound.raw");
@@ -1830,6 +1958,13 @@ pub fn fx(input: &str, output: &str, options: &FxOptions) -> Result<Answer> {
             as_it_was.clone_from(&block);
             // Whole blocks for the room; past the sound's end there is only its echo.
             let heard = block.len() / 2;
+            if heard < BLOCK
+                && let Some(until) = until.take()
+            {
+                let room = until.saturating_sub(done + heard);
+                cut = tail > room;
+                tail = tail.min(room);
+            }
             let kept = heard + tail.min(BLOCK - heard);
             tail -= kept - heard;
             block.resize(2 * BLOCK, 0.0);
@@ -1858,16 +1993,14 @@ pub fn fx(input: &str, output: &str, options: &FxOptions) -> Result<Answer> {
                 write_samples(&mut file, &out)
             })?;
         }
-        // A video keeps its length, so the echo is cut at its end: a short fade there, not a hard stop.
-        if has_picture && echo.is_some() {
-            let picture = probed.streams.iter().find(|s| s.codec_type == "video").and_then(|s| Some(s.start + s.duration?));
-            let end = picture.map_or(done, |end| done.min(((end - probed.audio().map_or(0.0, |audio| audio.start)) * f64::from(RATE)).max(0.0) as usize));
-            let from = end.saturating_sub(3 * RATE as usize / 10);
+        // An echo that is cut fades quickly, not to stop hard.
+        if cut {
+            let from = done.saturating_sub(3 * RATE as usize / 10);
             let mut last = vec![0.0f32; 2 * (done - from)];
             file.seek(SeekFrom::Start(8 * from as u64))?;
             file.read_exact(bytemuck::cast_slice_mut(&mut last))?;
             for (k, frame) in last.chunks_exact_mut(2).enumerate() {
-                let left = (end - from).saturating_sub(k) as f32 / (0.3 * RATE as f32);
+                let left = (done - from - k) as f32 / (0.3 * RATE as f32);
                 frame.iter_mut().for_each(|v| *v *= left);
             }
             file.seek(SeekFrom::Start(8 * from as u64))?;
@@ -1876,7 +2009,7 @@ pub fn fx(input: &str, output: &str, options: &FxOptions) -> Result<Answer> {
         drop(file);
         // As loud as it was, without clipping.
         let before = level.unwrap_or_else(|| level_of(&before.finish()));
-        master(&meter.finish(), &|| SoundReader::samples(&raw), output, Beside { from: Some((input, &probed)), shortest: has_picture, ..Beside::default() }, (before, -0.5))
+        master(&meter.finish(), &|| SoundReader::samples(&raw), output, Beside { from: Some((input, &probed)), ..Beside::default() }, (before, -0.5))
     })?;
     let mut result = Answer::new();
     if let Some(reverb) = reverb {
@@ -3226,6 +3359,8 @@ fn hear(part: &Part, want: Want, raw: String, room: &[AtomicUsize; 2]) -> Result
         if fits(&room[0], kept.len()) {
             kept.shrink_to_fit();
             heard.sound = Kept::Memory(Arc::new(kept));
+        } else if !fits(&room[1], kept.len()) {
+            heard.sound = Kept::Source(part.file.clone(), part.from, part.to);
         } else {
             heard.sound = Kept::File(Arc::new(Raw(raw.clone())));
             write_samples(&mut fs::File::create(&raw)?, &kept)?;
@@ -3513,7 +3648,7 @@ impl Mixer {
             check_clip(clip)?;
             // A clip that plays once needs no more than the mix's length after it starts.
             if let Some(length) = options.length.filter(|_| !clip.repeat.unwrap_or(false)) {
-                let heard = clip.from.unwrap_or(0.0) + (length - clip.at.unwrap_or(0.0)).max(0.01);
+                let heard = clip.from.unwrap_or(0.0) + (length - clip.at.unwrap_or(0.0)).max(1.0 / f64::from(RATE));
                 clip.to = Some(clip.to.map_or(heard, |to| to.min(heard)));
             }
         }
@@ -3553,9 +3688,12 @@ impl Mixer {
         let heard: Vec<Arc<Heard>> = part_of.iter().map(|n| listened[*n].clone()).collect();
 
         let rate = f64::from(RATE);
-        // Every sound has ended by `dry`, also the ones that repeat; after that there are only echoes.
+        // By `dry` every sound has ended: the last one that plays once, and with it the ones that repeat (but one that only
+        // starts then plays its whole length). After that there are only echoes.
         let ends: Vec<f64> = clips.iter().zip(&heard).map(|(clip, heard)| clip.at.unwrap_or(0.0) + heard.frames as f64 / rate).collect();
-        let dry = options.length.unwrap_or(ends.iter().copied().fold(0.0, f64::max));
+        let last = |counts: &dyn Fn(&Clip) -> bool| clips.iter().zip(&ends).filter(|(clip, _)| counts(clip)).map(|(_, end)| *end).fold(0.0, f64::max);
+        let once = last(&|clip| !clip.repeat.unwrap_or(false));
+        let dry = options.length.unwrap_or_else(|| last(&|clip| !clip.repeat.unwrap_or(false) || clip.at.unwrap_or(0.0) >= once));
         let length = options.length.unwrap_or_else(|| {
             let echo = |clip: &Clip| clip.reverb.as_deref().and_then(self::room).map_or(0.0, |room| room.seconds + room.predelay);
             clips.iter().zip(&ends).map(|(clip, end)| if clip.repeat.unwrap_or(false) { dry } else { *end } + echo(clip)).fold(0.0, f64::max)
@@ -3621,7 +3759,7 @@ impl Mixer {
             .collect();
         let ambience_dips: Vec<(f64, f64, f64)> = spoken.iter().map(|&[start, end]| (start, end, down(needs("ambience", start, end)))).collect();
 
-        let (frames, until) = (((length * rate).ceil() as usize).max(1), ((dry * rate).ceil() as usize).max(1));
+        let (frames, until) = ((js_round(length * rate) as usize).max(1), (js_round(dry * rate) as usize).max(1));
         let mut players: Vec<Player> = Vec::new();
         let mut tops: Vec<f32> = Vec::new(); // as high as each can go
         for (clip, heard) in clips.iter().zip(&heard) {
@@ -3774,7 +3912,8 @@ pub const SOUND_FILES: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "o
 // Run a sound edit: `filter` on the first sound track. A video keeps its picture: copied as it is (no slow
 // re-encode, no quality loss) when the output's container takes it, encoded when it does not (.webm needs VP9),
 // left out for a sound output. copy: false when the edit changes the timing (trim), so the picture is cut exactly too.
-fn edit_sound(input: &str, output: &str, before_input: &[String], filter: &str, copy: bool, extra: &[String]) -> Result<()> {
+// length: how long the result is, when that is not as long as the input.
+fn edit_sound(input: &str, output: &str, before_input: &[String], filter: &str, copy: bool, extra: &[String], length: Option<f64>) -> Result<()> {
     let data = probe(&require_file(input)?)?;
     let Some(audio) = data.audio() else { bail!("No audio in {input}.") };
     let mut args: Vec<String> = before_input.to_vec();
@@ -3785,9 +3924,31 @@ fn edit_sound(input: &str, output: &str, before_input: &[String], filter: &str, 
     if !filter.is_empty() {
         args.extend(strings!["-filter:a", filter]);
     }
-    args.extend(sound_codec(output, audio.sample_rate.as_deref().map_or(RATE, |rate| js_number(rate) as u32), is_deep(&data)));
+    args.extend(sound_codec(output, &Shape::of(&data, input)?, is_deep(&data)));
     args.push(output.to_string());
-    ffmpeg(&args)
+    make(&args, input, length.unwrap_or(audio.duration.unwrap_or(data.duration())))
+}
+
+// Run FFmpeg to make a sound of `length` seconds (args end with the output) out of an input. When that was damaged, what
+// could not be read is missing, which the answer says.
+fn make(args: &[String], input: &str, length: f64) -> Result<()> {
+    let mut all = strings!["-hide_banner", "-loglevel", "level+error", "-y"];
+    all.extend(bt709(args));
+    let mut command = std::process::Command::new(FFMPEG.as_str());
+    let made = output_safely(command.args(reading_alpha(&all)).stdin(std::process::Stdio::null()))?;
+    let log = String::from_utf8_lossy(&made.stderr).into_owned();
+    let errors = errors_in(&log);
+    if !made.status.success() {
+        bail!("ffmpeg failed: {}", why(&log));
+    }
+    if let (Some(error), Some(output)) = (errors.first(), args.last()) {
+        let made = probe(output)?;
+        let got = made.audio().and_then(|audio| audio.duration).unwrap_or(made.duration());
+        if length - got > 0.1 {
+            warn_damaged(input, got, length, error);
+        }
+    }
+    Ok(())
 }
 
 // The picture of a file (ffmpeg's input number `input`) beside its new sound: a video's picture (see picture_args), the
@@ -3836,11 +3997,12 @@ fn is_deep(probed: &Probe) -> bool {
     probed.audio().and_then(|audio| audio.bits).is_some_and(|bits| bits > 16)
 }
 
-/// joEdit's AAC settings, at 192 kbit/s. FFmpeg's "fast" search measured closer to the original than its default
-/// ("twoloop") on music and speech, in half the time; Apple's own encoder is better still, and as quick. rate: samples a
-/// second (Apple's takes 192 kbit/s from 44100 up).
-pub fn aac(rate: u32) -> Vec<String> {
-    if cfg!(target_os = "macos") && rate >= 44100 {
+// joEdit's AAC settings, at 192 kbit/s. Apple's own encoder is the best and as quick, but it is only right for these
+// speakers and rates: of others it drops channels (the back ones of "quad") or samples (over 48000 a second). For the
+// rest FFmpeg's, whose "fast" search measured closer to the original than its default ("twoloop") on music and speech, in
+// half the time.
+fn aac(shape: &Shape) -> Vec<String> {
+    if cfg!(target_os = "macos") && [44100, 48000].contains(&shape.rate) && ["mono", "stereo", "5.1", "5.1(side)", "7.1"].contains(&shape.layout.as_str()) {
         strings!["-c:a", "aac_at", "-aac_at_mode", "cvbr", "-aac_at_quality", "1", "-b:a", "192k"]
     } else {
         strings!["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"]
@@ -3851,11 +4013,11 @@ pub fn aac(rate: u32) -> Vec<String> {
 // variable rate (about 250 kbit/s): ffmpeg's default, a constant 128, is clearly worse and takes longer. Level 5 measured
 // as good as LAME's own choice, in three quarters of its time (7 is clearly worse).
 // deep: a .wav or .aiff keeps 24 bits.
-fn sound_codec(output: &str, rate: u32, deep: bool) -> Vec<String> {
+fn sound_codec(output: &str, shape: &Shape, deep: bool) -> Vec<String> {
     match extension(output).as_str() {
         "webm" => strings!["-c:a", "libopus", "-b:a", "160k"],
         "opus" => strings!["-b:a", "160k"],
-        "mp4" | "m4v" | "mov" | "m4a" | "aac" => aac(rate),
+        "mp4" | "m4v" | "mov" | "m4a" | "aac" => aac(shape),
         "mp3" => strings!["-c:a", "libmp3lame", "-q:a", "0", "-compression_level", "5"],
         "ogg" => strings!["-c:a", "libvorbis", "-q:a", "6"],
         "wma" => strings!["-b:a", "192k"],
@@ -3877,7 +4039,8 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
     if start >= length {
         bail!("--start {start} is after the end of the sound ({}s).", round(length));
     }
-    edit_sound(input, output, &strings!["-ss", start], "", false, &strings!["-t", end.min(length) - start])
+    let kept = end.min(length) - start;
+    edit_sound(input, output, &strings!["-ss", start], "", false, &strings!["-t", kept], Some(kept))
 }
 
 /// Change the loudness: 2 = twice as loud, 0.5 = half as loud. Louder sound never clips: a limiter holds the
@@ -3893,7 +4056,7 @@ pub fn volume(input: &str, output: &str, factor: f64) -> Result<f64> {
             return Ok(round_to(db(f64::from(top)), 1));
         }
     } else {
-        edit_sound(input, output, &[], &format!("volume={factor}"), true, &[])?;
+        edit_sound(input, output, &[], &format!("volume={factor}"), true, &[], None)?;
     }
     peak_db(output)
 }
@@ -3947,7 +4110,7 @@ pub fn fade(input: &str, output: &str, fade_in: f64, fade_out: f64) -> Result<()
         let start = (info(input)?.duration - fade_out).max(0.0);
         filters.push(format!("afade=t=out:st={start}:d={fade_out}"));
     }
-    edit_sound(input, output, &[], &filters.join(","), true, &[])
+    edit_sound(input, output, &[], &filters.join(","), true, &[], None)
 }
 
 /// Faster or slower, keeping the pitch. 2 = twice as fast, 0.5 = half speed.
@@ -3956,7 +4119,7 @@ pub fn speed(input: &str, output: &str, factor: f64) -> Result<()> {
         bail!("--factor must be between 0.5 and 100.");
     }
     if factor == 1.0 {
-        return edit_sound(input, output, &[], "", true, &[]);
+        return edit_sound(input, output, &[], "", true, &[], None);
     }
     stretch(input, output, factor, 1.0)
 }
@@ -3967,14 +4130,14 @@ pub fn pitch(input: &str, output: &str, semitones: f64) -> Result<()> {
         bail!("--semitones must be between -12 and 12.");
     }
     if semitones == 0.0 {
-        return edit_sound(input, output, &[], "", true, &[]);
+        return edit_sound(input, output, &[], "", true, &[], None);
     }
     stretch(input, output, 1.0, 2f64.powf(semitones / 12.0))
 }
 
 /// Play backwards.
 pub fn reverse(input: &str, output: &str) -> Result<()> {
-    edit_sound(input, output, &[], "areverse", true, &[])
+    edit_sound(input, output, &[], "areverse", true, &[], None)
 }
 
 /// Make the loudness even and standard for online video: -14 LUFS, peaks below -1.5 dB (see `normalize_to`).
@@ -3998,9 +4161,11 @@ pub fn normalize_to(input: &str, output: &str, lufs: f64, peak: f64) -> Result<A
     let shape = Shape { rate: RATE, ..Shape::of(&probed, input)? };
     let open = || SoundReader::track(input, &shape, "anull");
     let ticks = listen_to(open()?, true)?;
-    let before = round_to(loudness_of(&ticks).unwrap_or(-70.0), 1);
+    // (By its own length: made 48000 a second, a sound just under 0.4 s can come out as one of 0.4.)
+    let too_short = probed.audio().and_then(|audio| audio.duration).is_some_and(|seconds| seconds < 0.4);
+    let before = round_to(loudness_of(&ticks).filter(|_| !too_short).unwrap_or(-70.0), 1);
     if before <= -60.0 {
-        edit_sound(input, output, &[], "aresample=48000", true, &[])?;
+        edit_sound(input, output, &[], "aresample=48000", true, &[], None)?;
         return answer(json!({ "lufs": before, "before": before, "after": before, "peak": round_to(true_peak_of(&ticks), 1), "reached": false, "warning": "The sound is silent (or too short to measure), so it was left as it is." }));
     }
     let made = master(&ticks, &open, output, Beside { from: Some((input, &probed)), ..Beside::default() }, (lufs, peak))?;
@@ -4020,9 +4185,9 @@ pub fn repeat(input: &str, output: &str, times: f64) -> Result<()> {
     }
     let probed = probe(&require_file(input)?)?;
     let mut args = strings!["-stream_loop", times - 1.0, "-i", input];
-    args.extend(sound_codec(output, Shape::of(&probed, input)?.rate, is_deep(&probed)));
+    args.extend(sound_codec(output, &Shape::of(&probed, input)?, is_deep(&probed)));
     args.push(output.to_string());
-    ffmpeg(&args)
+    make(&args, input, times * probed.duration())
 }
 
 /// Make a steady sound (waves, wind, a room) last `seconds` by repeating it. Each repeat melts into the next, so no seam is heard.
@@ -4039,7 +4204,7 @@ pub fn lengthen(input: &str, output: &str, seconds: f64) -> Result<()> {
     }
     graph += &format!(";[{last}]atrim=0:{seconds},afade=t=out:st={}:d=0.05[out]", (seconds - 0.05).max(0.0)); // (a cut would click)
     let mut args = strings!["-i", input, "-filter_complex", graph, "-map", "[out]", "-ar", RATE];
-    args.extend(sound_codec(output, RATE, false));
+    args.extend(sound_codec(output, &Shape::stereo(), false));
     args.push(output.to_string());
     ffmpeg(&args)
 }
@@ -4049,10 +4214,11 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
     if inputs.len() < 2 {
         bail!("Give at least 2 inputs.");
     }
-    let mut deep = false;
+    let (mut deep, mut length) = (false, 0.0);
     for input in inputs {
         let probed = probe(&require_file(input)?)?;
-        Shape::of(&probed, input)?; // a clear message when there is no sound
+        let Some(audio) = probed.audio() else { bail!("No audio in {input}.") };
+        length += audio.duration.unwrap_or(probed.duration());
         deep |= is_deep(&probed);
     }
     // Give every input the same sample rate (48000, like the rest of joEdit) and channels so they can be joined.
@@ -4061,9 +4227,9 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
     parts.push(format!("{labels}concat=n={}:v=0:a=1[out]", inputs.len()));
     let mut args: Vec<String> = inputs.iter().flat_map(|file| strings!["-i", file]).collect();
     args.extend(strings!["-filter_complex", parts.join(";"), "-map", "[out]"]);
-    args.extend(sound_codec(output, RATE, deep));
+    args.extend(sound_codec(output, &Shape::stereo(), deep));
     args.push(output.to_string());
-    ffmpeg(&args)
+    make(&args, &format!("One of {}", inputs.join(", ")), length)
 }
 
 /// Play sounds at the same time (e.g. voice over music). Lasts as long as the longest input.
@@ -4085,7 +4251,7 @@ pub fn tone(output: &str, frequency: f64, duration: f64) -> Result<()> {
         bail!("--frequency is 1 to {} Hz (people hear about 20 to 20000).", RATE / 2);
     }
     let mut args = strings!["-f", "lavfi", "-i", format!("sine=frequency={frequency}:sample_rate={RATE}:duration={duration}")];
-    args.extend(sound_codec(output, RATE, false));
+    args.extend(sound_codec(output, &Shape::stereo(), false));
     args.push(output.to_string());
     ffmpeg(&args)
 }
@@ -4151,7 +4317,7 @@ pub fn sfx(output: &str, kind: &str, duration: Option<f64>) -> Result<Answer> {
         ffmpeg(&strings!["-filter_complex", graph(length), "-map", "[out]", "-ar", "44100", "-ac", "2", "-t", length, raw])?;
         // Make every effect equally loud: its loudest moment lands at -3 dB.
         let mut args = strings!["-i", raw, "-filter:a", format!("volume={}dB", round(-3.0 - peak_db(&raw)?))];
-        args.extend(sound_codec(output, RATE, false));
+        args.extend(sound_codec(output, &Shape::stereo(), false));
         args.push(output.to_string());
         ffmpeg(&args)
     })?;
@@ -4236,7 +4402,7 @@ pub fn generate(output: &str, options: &GenerateSound) -> Result<Answer> {
             bail!("The model made silence. Try another --seed, or describe what makes the sound, on what, and how close.");
         }
         let mut args = strings!["-i", cut, "-af", format!("volume={gain}dB")];
-        args.extend(sound_codec(output, RATE, false));
+        args.extend(sound_codec(output, &Shape::stereo(), false));
         args.push(output.to_string());
         ffmpeg(&args)?;
         let seconds = started.elapsed().as_secs_f64();
@@ -4310,7 +4476,7 @@ pub fn denoise(input: &str, output: &str, amount: f64) -> Result<Answer> {
     let begins = probed.audio().map_or(0.0, |audio| audio.start);
     let late = rate / 80 * 2;
     let filter = format!("apad=pad_len={late},afftdn=nr={amount}:nf={floor}:tn=0{notches},atrim=start_sample={late},asetpts=PTS-{late}/{rate}/TB");
-    edit_sound(input, output, &[], &filter, true, &[])?;
+    edit_sound(input, output, &[], &filter, true, &[], None)?;
     answer(json!({ "noiseFloor": noise_floor, "measuredAt": [round(begins + start), round(begins + end)], "hum": hum }))
 }
 
@@ -4528,7 +4694,7 @@ pub fn eq(input: &str, output: &str, bass: f64, treble: f64) -> Result<()> {
 
 /// Change format based on the output file extension (e.g. .wav → .mp3).
 pub fn convert(input: &str, output: &str) -> Result<()> {
-    edit_sound(input, output, &[], "", true, &[])
+    edit_sound(input, output, &[], "", true, &[], None)
 }
 
 // ---------- Commands ----------
