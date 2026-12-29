@@ -2796,6 +2796,22 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
     forget_model("sounds", "sounds"); // the memory is for the next models
     let (level, (mut heard, quiet)) = (level?, stretches?);
     let mut out = json!({ "file": input, "folder": folder, "duration": round(duration), "wave": wave_file, "loudness": level, "silences": quiet });
+    // The words. A close or breathy voice is easily "music" or "water" to the sounds model, and speech-to-text stays
+    // quiet on music and noise, so what it hears decides what is speech. Only a long sound without speech is spared.
+    // They are written while the beat is looked for.
+    let words_file = file_in(&folder, "words.json");
+    let mut transcript = Value::Null;
+    let mut writing = None;
+    if !is_model_installed("whisper") {
+        // The speech model needs it too: it finds the language.
+    } else if level.lufs < -40.0 {
+        transcript = json!({ "skipped": format!("too quiet for speech ({} LUFS)", level.lufs) });
+    } else if clap && duration > 600.0 && !heard.iter().any(|p| p.kind == "speech" || p.label == "singing") {
+        transcript = json!({ "skipped": format!("no speech or singing heard (sounds model). If there is some: {CLI} listen transcribe") });
+    } else {
+        let (input, words_file) = (input.to_string(), words_file.clone());
+        writing = Some(std::thread::spawn(move || transcribe(&input, &words_file, "", "")));
+    }
     // The beat: every beat time only while the list stays short. The beat tracker carries the pulse on through
     // silence: beats there are left out.
     // The beat model takes a while on a long sound, so it is asked when a fifth or more is music; else a pulse in the
@@ -2829,21 +2845,11 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
     if !is_model_installed("beats") {
         missing.push("beats");
     }
-    // The words. A close or breathy voice is easily "music" or "water" to the sounds model, and speech-to-text stays
-    // quiet on music and noise, so what it hears decides what is speech. Only a long sound without speech is spared.
-    let mut transcript = Value::Null;
     if !is_model_installed("speech") {
-        missing.push("speech");
+        missing.push("speech"); // brings whisper along
     }
-    if !is_model_installed("whisper") {
-        // "speech" brings it along
-    } else if level.lufs < -40.0 {
-        transcript = json!({ "skipped": format!("too quiet for speech ({} LUFS)", level.lufs) });
-    } else if clap && duration > 600.0 && !heard.iter().any(|p| p.kind == "speech" || p.label == "singing") {
-        transcript = json!({ "skipped": format!("no speech or singing heard (sounds model). If there is some: {CLI} listen transcribe") });
-    } else {
-        let words_file = file_in(&folder, "words.json");
-        let said = transcribe(input, &words_file, "", "")?;
+    if let Some(writing) = writing {
+        let said = writing.join().map_err(|_| anyhow!("Speech to text stopped."))??;
         let file = read_json(&words_file)?;
         let words: Vec<(f64, f64)> = file["words"].as_array().into_iter().flatten().filter_map(|w| Some((w["start"].as_f64()?, w["end"].as_f64()?))).collect();
         // A word that lasts longer than a second was stretched over the noise or silence before it.

@@ -274,7 +274,7 @@ pub fn check(file: &str, moments: Option<PictureMoments>) -> Result<Report> {
     let mut notes = Vec::new();
     let span = |start: f64, end: f64| Some(format!("{}-{}", format_time(start), format_time(end)));
 
-    // The picture and the sound are read at the same time (each is a full pass over the file).
+    // The picture, the sound's loudness and its silences are read at the same time (each is a full pass over the file).
     let (moments, sound) = std::thread::scope(|scope| {
         let picture = scope.spawn(|| match moments {
             Some(moments) => Ok(moments),
@@ -282,10 +282,11 @@ pub fn check(file: &str, moments: Option<PictureMoments>) -> Result<Report> {
             None => Ok(PictureMoments::default()),
         });
         let sound = has_audio.then(|| -> Result<_> {
+            let gaps = scope.spawn(|| listen::silences(file, -50.0, 2.0));
             let level = listen::loudness(file)?;
+            let gaps = gaps.join().unwrap_or_else(|_| Err(anyhow!("the silence check crashed")))?.silences;
             // Long silences, unless the whole sound is silent (already reported by loudness).
-            let gaps = if level.lufs > -60.0 { listen::silences(file, -50.0, 2.0)?.silences } else { Vec::new() };
-            Ok((level, gaps))
+            Ok(if level.lufs > -60.0 { (level, gaps) } else { (level, Vec::new()) })
         });
         (picture.join().unwrap_or_else(|_| Err(anyhow!("the picture check crashed"))), sound)
     });
