@@ -21,6 +21,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -407,26 +408,41 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 /// `ffmpeg` run in a folder (see `run_with`).
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
     let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
-    all.extend(bt709(args));
-    if let Some(encoded) = on_media_engine(&all) {
-        // A picture the media engine does not take (wider than 4096), or an engine that is not there: the processor does it.
-        match run_with("ffmpeg", &reading_alpha(&decode_on_media_engine(&encoded)), &[], cwd) {
-            Err(error) if error.to_string().contains("videotoolbox") => {}
-            done => return done.map(|_| ()),
-        }
+    all.extend(reading_alpha(&bt709(args)));
+    let output = args.last().map(|last| Path::new(cwd.unwrap_or("")).join(last.as_ref()));
+    let hardware = hardware_encoder(&all).is_some_and(|encoder| ffmpeg_on_hardware(&encoder, cwd).is_ok());
+    let done = if hardware { Ok(()) } else { run_with("ffmpeg", &all, &[], cwd).map(|_| ()) };
+    if let Some(output) = output {
+        forget_probe(&output);
     }
-    run_with("ffmpeg", &reading_alpha(&all), &[], cwd).map(|_| ())
+    done
 }
 
-// ---------- The media engine ----------
-// Apple's chips have a part of their own for video: it reads and writes H.264 and HEVC without the processor. Finished
-// H.264 is written by it at a quality that measured as good as x264's (FINAL_PRESET at FINAL_CRF) in every test film.
+// ---------- The video hardware ----------
+// Finished H.264 is written by the computer's video hardware where there is some that is good enough: Apple's media engine,
+// at a quality that measured as good as x264's (FINAL_PRESET at FINAL_CRF) in every test film. All of joEdit's choices of
+// hardware are in this section. Its rules:
+//   - It may fail, but only loudly, and then the processor does the same work from the start: `ffmpeg` runs its command
+//     again, and a command that hands over its frames one by one (`write_video`) runs again as a whole (see run_cli).
+//     Which way it failed does not matter, so no error text is read.
+//   - An output counts only when it holds every frame that went in (see Report).
+//   - It never reads videos. Frames came back different without any error: interlaced H.264 on Apple's media engine (also
+//     when a file only turns interlaced later on, which its header does not say), and videos that change size on NVIDIA's.
 
-/// True on a Mac with Apple Silicon. Not in a virtual machine (it has no media engine), nor with JOEDIT_VIDEO_CPU=1.
-static MEDIA_ENGINE: LazyLock<bool> = LazyLock::new(|| {
-    let asked_off = std::env::var("JOEDIT_VIDEO_CPU").is_ok_and(|v| !v.is_empty());
-    cfg!(all(target_os = "macos", target_arch = "aarch64")) && !asked_off && !is_virtual_mac()
-});
+// Set when the hardware failed in this run: from then on the processor does everything.
+static HARDWARE_FAILED: AtomicBool = AtomicBool::new(false);
+// Set when it failed in the middle of a command's frames: the command has to run again.
+static FRAMES_LOST: AtomicBool = AtomicBool::new(false);
+
+/// True where finished H.264 may be written by Apple's media engine: a Mac with Apple Silicon, but not a virtual machine
+/// (it has none). JOEDIT_VIDEO_CPU=1 leaves all video to the processor.
+fn has_media_engine() -> bool {
+    static THERE: LazyLock<bool> = LazyLock::new(|| {
+        let processor_only = std::env::var("JOEDIT_VIDEO_CPU").is_ok_and(|v| !v.is_empty());
+        cfg!(all(target_os = "macos", target_arch = "aarch64")) && !processor_only && !is_virtual_mac()
+    });
+    *THERE && !HARDWARE_FAILED.load(Ordering::SeqCst)
+}
 
 #[cfg(target_os = "macos")]
 fn is_virtual_mac() -> bool {
@@ -441,17 +457,23 @@ fn is_virtual_mac() -> bool {
     false
 }
 
-/// The same ffmpeg command with its finished H.264 (FINAL_PRESET, FINAL_CRF, yuv420p) written by the media engine, or None
-/// where there is none or the command writes something else.
-fn on_media_engine(args: &[String]) -> Option<Vec<String>> {
-    let after_inputs = args.iter().rposition(|a| a == "-i").map_or(0, |at| at + 2);
-    let has = |flag: &str, value: &str| args[after_inputs.min(args.len())..].windows(2).any(|pair| pair[0] == flag && pair[1] == value);
+// The media engine's quality (0..100) for finished videos. 84 and up keeps the fine dither of soft gradients, which 83
+// turns into bands; there it scored at least as well as x264 "faster" at CRF 17 on films, footage and drawings (PSNR,
+// SSIM, XPSNR, mean and worst frame).
+const MEDIA_ENGINE_QUALITY: &str = "84";
+
+/// The same ffmpeg command with its finished H.264 (FINAL_PRESET, FINAL_CRF, yuv420p) written by the video hardware, or
+/// None where there is none or the command writes something else.
+fn hardware_encoder(args: &[String]) -> Option<Vec<String>> {
+    let after_inputs = args.iter().rposition(|a| a == "-i").map_or(0, |at| at + 2).min(args.len());
+    let (inputs, output) = args.split_at(after_inputs);
+    let has = |flag: &str, value: &str| output.windows(2).any(|pair| pair[0] == flag && pair[1] == value);
     let finished = has("-c:v", "libx264") && has("-preset", FINAL_PRESET) && has("-crf", FINAL_CRF) && has("-pix_fmt", "yuv420p");
-    if !finished || !*MEDIA_ENGINE {
+    if !finished || !has_media_engine() {
         return None;
     }
-    let mut changed = args[..after_inputs].to_vec();
-    let mut rest = args[after_inputs..].iter();
+    let mut changed = inputs.to_vec();
+    let mut rest = output.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "-c:v" => {
@@ -472,29 +494,52 @@ fn on_media_engine(args: &[String]) -> Option<Vec<String>> {
     Some(changed)
 }
 
-// The media engine's quality (0..100) for finished videos. 84 and up keeps the fine dither of soft gradients, which 83
-// turns into bands; there it scored at least as well as x264 "faster" at CRF 17 on films, footage and drawings (PSNR,
-// SSIM, XPSNR, mean and worst frame).
-const MEDIA_ENGINE_QUALITY: &str = "84";
-
-// True if the media engine is here and reads this kind of video, to the same bits as the processor. Only videos that say
-// they are BT.709 (cameras, phones, joEdit's own): it gives the picture in another layout (nv12), and on the way back from
-// it ffmpeg would change the colors of a video that says nothing or something else.
-fn media_engine_reads(video: &Stream) -> bool {
-    *MEDIA_ENGINE && matches!(video.codec_name.as_str(), "h264" | "hevc") && video.color_space.as_deref() == Some("bt709")
+// Run an ffmpeg command that writes with the video hardware. It fails unless every frame the encoder was given is in the file.
+fn ffmpeg_on_hardware(args: &[String], cwd: Option<&str>) -> Result<()> {
+    let (report, given) = (Report::new()?, Report::new()?);
+    let mut all = report.args();
+    all.extend_from_slice(&args[..args.len() - 1]);
+    // One line for every frame that goes into the encoder.
+    all.extend(strings!["-stats_enc_pre:v", given.path(), "-stats_enc_pre_fmt:v", "{n}", args[args.len() - 1]]);
+    let done = run_with("ffmpeg", &all, &[], cwd).and_then(|_| report.check(given.text().lines().count() as u64));
+    if done.is_err() {
+        HARDWARE_FAILED.store(true, Ordering::SeqCst);
+    }
+    done
 }
 
-// The H.264 and HEVC inputs of an ffmpeg command read by the media engine too (ffmpeg reads what it cannot on the processor).
-fn decode_on_media_engine(args: &[String]) -> Vec<String> {
-    let mut all = Vec::new();
-    for (at, arg) in args.iter().enumerate() {
-        let own_format = at >= 2 && args[at - 2] == "-f";
-        if arg == "-i" && !own_format && args.get(at + 1).is_some_and(|input| video_facts(input).media_engine) {
-            all.extend(strings!["-hwaccel", "videotoolbox"]);
-        }
-        all.push(arg.clone());
+/// What ffmpeg says about its own work (-progress), read when it has ended: how many frames are in the file. ffmpeg can
+/// end well with fewer than it was given.
+struct Report {
+    file: Messages,
+}
+
+impl Report {
+    fn new() -> Result<Report> {
+        Ok(Report { file: Messages::new()?.0 })
     }
-    all
+
+    fn path(&self) -> String {
+        path_string(&self.file.path)
+    }
+
+    fn text(&self) -> String {
+        self.file.read()
+    }
+
+    // What to put in front of ffmpeg's arguments.
+    fn args(&self) -> Vec<String> {
+        strings!["-progress", self.path()]
+    }
+
+    // Fails unless the file holds `frames` frames.
+    fn check(&self, frames: u64) -> Result<()> {
+        let written = self.text().lines().rev().find_map(|line| line.strip_prefix("frame=")?.trim().parse::<u64>().ok()).unwrap_or(0);
+        if written != frames {
+            bail!("the video encoder stopped early: {written} of {frames} frames are in the file.");
+        }
+        Ok(())
+    }
 }
 
 const VIDEO_FILES: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
@@ -522,7 +567,7 @@ pub fn bt709<S: AsRef<str>>(args: &[S]) -> Vec<String> {
         return args;
     }
     if has_extension(&output, VIDEO_FILES) || has_extension(&output, &["gif", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "avif"]) {
-        tone_map_hdr(&mut args);
+        read_colors_right(&mut args);
     }
     if !has_extension(&output, VIDEO_FILES) {
         return args;
@@ -579,11 +624,11 @@ pub fn reading_alpha<S: AsRef<str>>(args: &[S]) -> Vec<String> {
 }
 
 // What ffmpeg has to be told about an input, found by probing it (probe remembers every file it read).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct VideoFacts {
     hdr: bool,
     alpha_decoder: Option<&'static str>,
-    media_engine: bool, // Apple's media engine can read it
+    front: Option<String>, // see front_filter
 }
 
 /// True if a file's (first) video is HDR (see `Stream::is_hdr`). Pictures, sounds and unreadable files are not.
@@ -596,90 +641,101 @@ fn video_facts(path: &str) -> VideoFacts {
     if !meta.is_file() || has_extension(path, &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg", "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "txt", "json", "srt", "vtt", "ass", "cube"]) {
         return VideoFacts::default();
     }
-    probe(path).ok().and_then(|p| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder(), media_engine: media_engine_reads(v) })).unwrap_or_default()
+    probe(path).ok().and_then(|p| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder(), front: front_filter(v) })).unwrap_or_default()
 }
 
-// Put HDR_TO_SDR in front of the picture of every HDR input of an ffmpeg command (see bt709). Inputs read with a
-// format of their own (-f lavfi, concat lists, raw pipes) are joEdit's own and never HDR. An input whose picture the
-// command converts itself (its filters start with zscale or tonemap) is left alone, each input on its own: an
-// overlay of two HDR clips that converts only the first still gets the second converted.
-fn tone_map_hdr(args: &mut Vec<String>) {
-    let mut inputs: Vec<(usize, bool)> = Vec::new(); // (input number, HDR?) for each -i
+// The filter a video's picture goes through before any other, so its colors are read right: HDR becomes SDR, and ffmpeg is
+// told the colors of a video that does not say them (it would take BT.601 for every one).
+fn front_filter(video: &Stream) -> Option<String> {
+    if video.is_hdr() {
+        return Some(HDR_TO_SDR.to_string());
+    }
+    let yuv = video.pix_fmt.as_deref().is_some_and(|format| ["yuv", "nv", "p0"].iter().any(|start| format.starts_with(start)));
+    (yuv && video.color_space.is_none()).then(|| format!("setparams=colorspace={}", video.matrix()))
+}
+
+// Put front_filter in front of the picture of every input of an ffmpeg command that needs it (see bt709). Inputs read with
+// a format of their own (-f lavfi, concat lists, raw pipes) are joEdit's own. An HDR input whose picture the command
+// converts itself (its filters start with zscale or tonemap) is left alone, each input on its own: an overlay of two HDR
+// clips that converts only the first still gets the second converted.
+fn read_colors_right(args: &mut Vec<String>) {
+    let mut inputs: Vec<(usize, VideoFacts)> = Vec::new(); // (input number, facts) of each -i that needs a filter
     let mut number = 0;
     for at in 0..args.len() {
         if args[at] == "-i" && at + 1 < args.len() {
             let own_format = at >= 2 && args[at - 2] == "-f";
-            inputs.push((number, !own_format && is_hdr_file(&args[at + 1])));
+            let facts = if own_format { VideoFacts::default() } else { video_facts(&args[at + 1]) };
+            if facts.front.is_some() {
+                inputs.push((number, facts));
+            }
             number += 1;
         }
     }
-    let hdr: Vec<usize> = inputs.iter().filter(|(_, hdr)| *hdr).map(|(n, _)| *n).collect();
-    if hdr.is_empty() {
+    if inputs.is_empty() {
         return;
     }
     let graph_at = args.iter().position(|a| a == "-filter_complex" || a == "-lavfi").map(|at| at + 1);
     if let Some(at) = graph_at.filter(|at| *at < args.len()) {
-        let unconverted: Vec<usize> = hdr.into_iter().filter(|n| !converts_input(&args[at], *n)).collect();
-        args[at] = tone_map_graph(&args[at], &unconverted);
+        for (n, facts) in inputs {
+            if !(facts.hdr && converts_input(&args[at], n)) {
+                args[at] = graph_after(&args[at], n, facts.front.as_deref().unwrap_or("null"));
+            }
+        }
         return;
     }
-    let converts = |a: &String| a.contains("tonemap") || a.contains("zscale");
-    if args.windows(2).any(|pair| (pair[0] == "-vf" || pair[0] == "-filter:v") && converts(&pair[1])) {
-        return;
-    }
-    // A plain picture: tone-map it if the picture comes from an HDR input (-map N:v, or else the first input).
+    // A plain picture: filter it if it comes from such an input (-map N:v, or else the first input).
     let source = args
         .windows(2)
         .find(|pair| pair[0] == "-map" && !pair[1].contains(":a") && !pair[1].starts_with('['))
         .and_then(|pair| pair[1].split(':').next().and_then(|n| n.parse::<usize>().ok()))
         .unwrap_or(0);
-    if !hdr.contains(&source) {
-        return;
-    }
+    let Some(facts) = inputs.into_iter().find(|(n, _)| *n == source).map(|(_, facts)| facts) else { return };
+    let front = facts.front.unwrap_or_default();
     match args.iter().position(|a| a == "-vf" || a == "-filter:v").map(|at| at + 1) {
-        Some(at) if at < args.len() => args[at] = format!("{HDR_TO_SDR},{}", args[at]),
+        Some(at) if at < args.len() => {
+            if !(facts.hdr && (args[at].contains("tonemap") || args[at].contains("zscale"))) {
+                args[at] = format!("{front},{}", args[at]);
+            }
+        }
         _ => {
             let output = args.len() - 1;
-            args.splice(output..output, strings!["-vf", HDR_TO_SDR]);
+            args.splice(output..output, strings!["-vf", front]);
         }
     }
 }
 
-/// A filter graph with HDR_TO_SDR in front of the pictures of these inputs: [N:v], [N:v:0] and a bare [N] feeding a
-/// video filter read the tone-mapped picture instead (split when it is used more than once).
+/// A filter graph with HDR_TO_SDR in front of the pictures of these inputs (see graph_after).
 pub fn tone_map_graph(graph: &str, hdr_inputs: &[usize]) -> String {
-    let mut graph = graph.to_string();
-    let mut front = Vec::new();
-    for n in hdr_inputs {
-        let mut uses = 0;
-        let mut rewritten = String::new();
-        let mut rest = graph.as_str();
-        while let Some(open) = rest.find('[') {
-            let Some(close) = rest[open..].find(']').map(|c| open + c) else { break };
-            let label = &rest[open + 1..close];
-            let after = &rest[close + 1..];
-            let video = label == format!("{n}:v") || label == format!("{n}:v:0") || (label == n.to_string() && !feeds_audio(after));
-            rewritten.push_str(&rest[..open]);
-            if video {
-                rewritten.push_str(&format!("[hdr{n}_{uses}]"));
-                uses += 1;
-            } else {
-                rewritten.push_str(&rest[open..=close]);
-            }
-            rest = after;
+    hdr_inputs.iter().fold(graph.to_string(), |graph, n| graph_after(&graph, *n, HDR_TO_SDR))
+}
+
+// A filter graph with a filter in front of input n's picture: [n:v], [n:v:0] and a bare [n] feeding a video filter read
+// the filtered picture instead (split when it is used more than once).
+fn graph_after(graph: &str, n: usize, filter: &str) -> String {
+    let mut uses = 0;
+    let mut rewritten = String::new();
+    let mut rest = graph;
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find(']').map(|c| open + c) else { break };
+        let label = &rest[open + 1..close];
+        let after = &rest[close + 1..];
+        let video = label == format!("{n}:v") || label == format!("{n}:v:0") || (label == n.to_string() && !feeds_audio(after));
+        rewritten.push_str(&rest[..open]);
+        if video {
+            rewritten.push_str(&format!("[hdr{n}_{uses}]"));
+            uses += 1;
+        } else {
+            rewritten.push_str(&rest[open..=close]);
         }
-        rewritten.push_str(rest);
-        if uses == 0 {
-            continue;
-        }
-        graph = rewritten;
-        let outs: String = (0..uses).map(|u| format!("[hdr{n}_{u}]")).collect();
-        front.push(if uses == 1 { format!("[{n}:v]{HDR_TO_SDR}{outs}") } else { format!("[{n}:v]{HDR_TO_SDR},split={uses}{outs}") });
+        rest = after;
     }
-    if front.is_empty() {
-        return graph;
+    rewritten.push_str(rest);
+    let outs: String = (0..uses).map(|u| format!("[hdr{n}_{u}]")).collect();
+    match uses {
+        0 => rewritten,
+        1 => format!("[{n}:v]{filter}{outs};{rewritten}"),
+        _ => format!("[{n}:v]{filter},split={uses}{outs};{rewritten}"),
     }
-    format!("{};{graph}", front.join(";"))
 }
 
 // True if a filter graph converts input n's colors itself: the filters right after its picture ([n:v], [n:v:0] or [n])
@@ -1045,6 +1101,18 @@ impl Stream {
         }
     }
 
+    /// The matrix the video's colors were stored with, as ffprobe names it: what the file says, or else what players take:
+    /// BT.2020 for HDR, BT.709 for HD, BT.601 for smaller video.
+    pub fn matrix(&self) -> &str {
+        let hd = self.width.max(self.height) >= 1280 || self.width.min(self.height) > 576;
+        match &self.color_space {
+            Some(told) => told,
+            None if self.is_hdr() => "bt2020nc",
+            None if hd => "bt709",
+            None => "smpte170m",
+        }
+    }
+
     /// True for HDR video (PQ or HLG light): it needs `HDR_TO_SDR` before anything shows it as SDR.
     pub fn is_hdr(&self) -> bool {
         matches!(self.color_transfer.as_deref(), Some("smpte2084" | "arib-std-b67"))
@@ -1058,26 +1126,52 @@ fn fraction(text: &str) -> f64 {
     if den != 0.0 && num.is_finite() && den.is_finite() { num / den } else { 0.0 }
 }
 
-/// Read a media file's streams and format. Every file is read once per run (again when its size or time changed):
+// Every file read by `probe` in this run, by its absolute path, with what the file was then.
+static PROBED: LazyLock<Mutex<HashMap<PathBuf, (FileState, Probe)>>> = LazyLock::new(Default::default);
+
+// Tells a file from another one at the same path, also when both have the same length and time: which file it is on the
+// disk, and (macOS, Linux) when it last changed in any way, which no program can set.
+#[derive(PartialEq)]
+struct FileState {
+    length: u64,
+    written: Option<SystemTime>,
+    identity: Option<(u64, u64)>,
+    changed: Option<(i64, i64)>,
+}
+
+fn file_state(path: &Path) -> Option<FileState> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let changed = Some((std::os::unix::fs::MetadataExt::ctime(&meta), std::os::unix::fs::MetadataExt::ctime_nsec(&meta)));
+    #[cfg(not(unix))]
+    let changed = None;
+    Some(FileState { length: meta.len(), written: meta.modified().ok(), identity: file_identity(path), changed })
+}
+
+/// Read a media file's streams and format. Every file is read once per run, and again when it changed or was replaced:
 /// one command asks about the same file up to 60 times, and each time a program had to be started for it.
 pub fn probe(input: &str) -> Result<Probe> {
-    static KNOWN: LazyLock<Mutex<HashMap<String, Probe>>> = LazyLock::new(Default::default);
     require_file(input)?;
-    let stamp = || -> Option<String> {
-        let meta = fs::metadata(input).ok()?;
-        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
-        Some(format!("{input}|{}|{modified}", meta.len()))
-    };
-    let before = stamp();
-    if let Some(known) = before.as_ref().and_then(|key| KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()) {
-        return Ok(known);
+    let path = std::path::absolute(input)?;
+    let before = file_state(&path);
+    if let Some((state, known)) = PROBED.lock().unwrap_or_else(|e| e.into_inner()).get(&path)
+        && Some(state) == before.as_ref()
+    {
+        return Ok(known.clone());
     }
     let found = probe_now(input)?;
     // A file that changed while it was read (it is still being written) is read again the next time.
-    if let Some(key) = before.filter(|key| stamp().as_ref() == Some(key)) {
-        KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found.clone());
+    if let Some(state) = before.filter(|state| file_state(&path).as_ref() == Some(state)) {
+        PROBED.lock().unwrap_or_else(|e| e.into_inner()).insert(path, (state, found.clone()));
     }
     Ok(found)
+}
+
+// joEdit has just written this file: whatever was known about its path is old.
+fn forget_probe(path: &Path) {
+    if let Ok(path) = std::path::absolute(path) {
+        PROBED.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+    }
 }
 
 fn probe_now(input: &str) -> Result<Probe> {
@@ -1222,10 +1316,11 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(f) = on_screen {
         filters.push(fps_on_screen(f));
     }
-    // HDR video is tone-mapped to SDR first, like every joEdit output (see bt709).
-    let hdr = video.is_hdr() && options.graph.is_none();
-    if hdr {
-        filters.push(HDR_TO_SDR.to_string());
+    // HDR video is tone-mapped to SDR first, like every joEdit output (see bt709), and colors a video does not explain are
+    // read like players do.
+    let front = front_filter(video);
+    if options.graph.is_none() {
+        filters.extend(front.clone());
     }
     if let Some(f) = options.fps.filter(|_| on_screen.is_none()) {
         filters.push(format!("fps={f}"));
@@ -1239,13 +1334,6 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(start) = options.start.filter(|s| *s != 0.0) {
         args.extend(strings!["-ss", start]);
     }
-    // The media engine reads as fast and leaves the processor to the edit. Not for small frames of small or H.264 videos,
-    // which the processor reads up to three times as fast, nor for a few frames: it takes a tenth of a second to start.
-    let whole = (width, height) == (video.width, video.height);
-    let big_hevc = video.codec_name == "hevc" && video.width.max(video.height) > 1920;
-    if (whole || big_hevc) && options.count.is_none() && media_engine_reads(video) {
-        args.extend(strings!["-hwaccel", "videotoolbox"]);
-    }
     args.extend(strings!["-i", input]);
     for file in &options.inputs {
         args.extend(strings!["-i", file]);
@@ -1258,7 +1346,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     }
     match &options.graph {
         Some(graph) => {
-            let graph = if video.is_hdr() { tone_map_graph(graph, &[0]) } else { graph.clone() };
+            let graph = front.map_or_else(|| graph.clone(), |front| graph_after(graph, 0, &front));
             args.extend(strings!["-filter_complex", format!("{graph};[pre]{}[out]", filters.join(",")), "-map", "[out]"]);
         }
         // The same video stream probe described (a file can hold several; ffmpeg alone might pick another).
@@ -1395,9 +1483,8 @@ pub fn grab_frame(input: &str, time: f64, width: Option<u32>) -> Result<Option<F
 
 /// How `write_video` writes. audio: a sound file to mux in. Every frame is kept, however short the sound is.
 /// audio_end: where the sound stops, in seconds (None: it plays to its end). drawn: the frames are drawings (titles,
-/// charts), which x264 writes in a third of the media engine's size and just as fast. (Heavy moving grain is the other
-/// case for x264: the media engine keeps more of it, but takes a third longer.) The encoder settings come from
-/// the output's extension (see `video_encoder`).
+/// charts) or full of moving grain, which x264 writes smaller and at least as fast as the video hardware. The encoder
+/// settings come from the output's extension (see `video_encoder`).
 #[derive(Debug, Clone, Default)]
 pub struct VideoOptions {
     pub width: u32,
@@ -1415,14 +1502,18 @@ pub struct VideoWriter {
     child: Child,
     stdin: Option<ChildStdin>,
     messages: Messages,
+    report: Report,
+    output: String,
+    frames: u64,    // given to `write` so far
+    hardware: bool, // the video hardware encodes
 }
 
 /// Start writing a video.
 pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> {
-    let mut args = strings![
-        "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "rawvideo", "-pix_fmt", "rgba", "-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"
-    ];
+    let report = Report::new()?;
+    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y"];
+    args.extend(report.args());
+    args.extend(strings!["-f", "rawvideo", "-pix_fmt", "rgba", "-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"]);
     let mut rest = Vec::new();
     if let Some(audio) = options.audio.as_ref().filter(|_| takes_audio(output)) {
         if let Some(end) = options.audio_end {
@@ -1435,23 +1526,21 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     rest.extend(video_encoder(output, options.transparent, options.draft));
     rest.push(output.to_string());
     args.extend(bt709(&rest));
-    if !options.drawn
-        && options.width.max(options.height) <= 4096
-        && let Some(encoded) = on_media_engine(&args)
-    {
-        args = encoded;
-    }
+    let encoder = if options.drawn { None } else { hardware_encoder(&args) };
+    let hardware = encoder.is_some();
+    let args = encoder.unwrap_or(args);
     let (messages, stderr) = Messages::new()?;
     let mut command = Process::new(FFMPEG.as_str());
     command.args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(stderr);
     let mut child = spawn_safely(&mut command).map_err(|error| not_installed("ffmpeg", error))?;
     let stdin = child.stdin.take();
-    Ok(VideoWriter { child, stdin, messages })
+    Ok(VideoWriter { child, stdin, messages, report, output: output.to_string(), frames: 0, hardware })
 }
 
 impl VideoWriter {
     /// Add one frame (width * height * 4 bytes of RGBA).
     pub fn write(&mut self, pixels: &[u8]) -> Result<()> {
+        self.frames += 1;
         let written = match self.stdin.as_mut() {
             Some(stdin) => stdin.write_all(pixels),
             None => Ok(()),
@@ -1464,7 +1553,7 @@ impl VideoWriter {
         Ok(())
     }
 
-    /// Close the video and wait for the encoder to finish.
+    /// Close the video and wait for the encoder to finish. Fails unless every frame is in the file.
     pub fn finish(mut self) -> Result<()> {
         self.stdin = None;
         self.wait()
@@ -1472,10 +1561,20 @@ impl VideoWriter {
 
     fn wait(&mut self) -> Result<()> {
         let status = self.child.wait()?;
-        if !status.success() {
-            bail!("ffmpeg failed: {}", self.messages.read().trim());
+        forget_probe(Path::new(&self.output));
+        // A still picture keeps one frame of all it is given.
+        let done = if !status.success() {
+            Err(anyhow!("ffmpeg failed: {}", self.messages.read().trim()))
+        } else if has_extension(&self.output, STILL_FILES) {
+            Ok(())
+        } else {
+            self.report.check(self.frames)
+        };
+        if done.is_err() && self.hardware {
+            HARDWARE_FAILED.store(true, Ordering::SeqCst);
+            FRAMES_LOST.store(true, Ordering::SeqCst);
         }
-        Ok(())
+        done
     }
 
     /// Encode on another thread: `write` hands a frame over and returns at once while up to `frames` frames wait,
@@ -2472,6 +2571,12 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
             };
             bail!("Unknown flag --{flag}.{guess}{all}");
         }
+        // The output is always the last file: with one too few, an input would be taken for it.
+        let files = files_of(&command.usage);
+        if produces_file && !args.positional.is_empty() && args.positional.len() < files.len() {
+            let what = if args.positional.len() + 1 == files.len() { "Missing output path" } else { "Missing files" };
+            bail!("{what}: this command takes {}, and got only \"{}\".", files.join(" "), args.positional.join("\" \""));
+        }
         // An output format joEdit cannot write: say so now, not after the work is done.
         if let Some(output) = &output {
             check_output_format(output, &command.usage)?;
@@ -2511,10 +2616,18 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
                 temporary = Some(path);
             }
         }
-        let mut result = run_command(command, &args)?;
+        let mut result = run_command(command, &args);
+        // The video hardware failed after it had taken frames that are gone now: the whole command once more, on the
+        // processor. Nothing is in place yet, and the commands that stream frames to the hardware write this one file.
+        if result.is_err() && FRAMES_LOST.swap(false, Ordering::SeqCst) {
+            eprintln!("The computer's video hardware failed: starting again on the processor.");
+            result = run_command(command, &args);
+        }
+        let mut result = result?;
         if let (Some(temporary), Some(output), Some(target)) = (&temporary, &output, &target) {
             if Path::new(temporary).exists() {
                 fs::rename(temporary, target).with_context(|| format!("Could not write {output}"))?;
+                forget_probe(Path::new(target));
             }
             // Files named after the output get the real name too: "voice.wav.consent.txt", "voice.words.json".
             let (folder, name) = (Path::new(temporary).parent().unwrap_or(Path::new("")), Path::new(temporary).file_name().unwrap_or_default().to_string_lossy());
@@ -2575,6 +2688,21 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
             1
         }
     }
+}
+
+// The files a command takes, from its usage up to its output: ["<input>", "<output.png>"].
+fn files_of(usage: &str) -> Vec<&str> {
+    let mut files = Vec::new();
+    let mut rest = usage;
+    while let Some(start) = rest.find('<') {
+        let Some(end) = rest[start..].find('>').map(|at| start + at + 1) else { break };
+        files.push(&rest[start..end]);
+        if rest[start..].starts_with("<output") {
+            break;
+        }
+        rest = &rest[end..];
+    }
+    files
 }
 
 // Take the job flag out of a command line: (run as a background job?, the command's own arguments).

@@ -7,6 +7,7 @@ use common::*;
 use joedit::areas::{graphics, video};
 use joedit::core::shared::*;
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 
 #[test]
@@ -74,45 +75,362 @@ fn a_file_that_is_not_media_says_so() {
 }
 
 #[test]
-fn a_changed_file_is_probed_again() {
+fn a_changed_or_replaced_file_is_probed_again() {
     let path = file("changing.mp4");
-    let color = |size: &str| run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=red:s={size}:d=0.2"), &path]);
-    color("64x32");
-    assert_eq!(probe(&path).unwrap().video().unwrap().width, 64);
-    assert_eq!(probe(&path).unwrap().video().unwrap().width, 64);
-    color("128x64");
-    assert_eq!(probe(&path).unwrap().video().unwrap().width, 128);
+    let make = |size: &str, path: &str| run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=red:s={size}:d=0.2"), path]);
+    let width = || probe(&path).unwrap().video().unwrap().width;
+    make("64x32", &path);
+    assert_eq!((width(), width()), (64, 64));
+    // Another file takes its place, of the same length and with the same time.
+    let other = file("changing-other.mp4");
+    make("128x64", &other);
+    let (mut old, mut new) = (fs::read(&path).unwrap(), fs::read(&other).unwrap());
+    let length = old.len().max(new.len()) + 16;
+    // Room at the end, in a box players skip.
+    for bytes in [&mut old, &mut new] {
+        let room = length - bytes.len();
+        bytes.extend((room as u32).to_be_bytes());
+        bytes.extend(b"free");
+        bytes.resize(length, 0);
+    }
+    let time = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
+    let put = |path: &str, bytes: &[u8]| {
+        fs::write(path, bytes).unwrap();
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    };
+    put(&path, &old);
+    assert_eq!(width(), 64);
+    put(&other, &new);
+    fs::rename(&other, &path).unwrap();
+    assert_eq!(width(), 128, "replaced by another file");
+    // Written again in place by joEdit itself.
+    ffmpeg(&["-f", "lavfi", "-i", "color=red:s=96x48:d=0.2", &path]).unwrap();
+    assert_eq!(width(), 96, "written by joEdit");
+    #[cfg(unix)]
+    {
+        put(&path, &old);
+        assert_eq!(width(), 64, "written in place, with its old time");
+    }
 }
 
-// Which program wrote a video's H.264: x264 signs its streams, Apple's media engine does not.
+// ---------- Video hardware: it may fail, but never give fewer or other frames ----------
+
+// Which program wrote a video's H.264: x264 signs its streams, video hardware does not.
 fn written_by_x264(path: &str) -> bool {
-    let bytes = fs::read(path).unwrap();
-    bytes.windows(4).any(|part| part == b"x264")
+    fs::read(path).unwrap().windows(4).any(|part| part == b"x264")
+}
+
+// True on machines where finished H.264 has to come from Apple's media engine, asked without joEdit.
+fn has_media_engine() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && Command::new("sysctl").args(["-n", "kern.hv_vmm_present"]).output().is_ok_and(|o| o.stdout.starts_with(b"0"))
+}
+
+const TAGGED: &[&str] = &["-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"];
+
+// A video whose picture changes size inside the stream: 25 frames each of these colors and sizes.
+fn changing_size(name: &str, codec: &str, parts: &[(&str, &str)]) -> String {
+    let raw = if codec == "libx265" { "hevc" } else { "h264" };
+    let mut stream = Vec::new();
+    for (color, size) in parts {
+        let part = file(&format!("{name}-part.{raw}"));
+        let source = format!("color={color}:s={size}:r=25:d=1");
+        let mut args = vec!["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source, "-c:v", codec, "-bf", "0"];
+        if codec == "libx265" {
+            args.extend(["-x265-params", "log-level=none:bframes=0"]);
+        }
+        args.extend(TAGGED);
+        args.push(&part);
+        run_ffmpeg(&args);
+        stream.extend(fs::read(&part).unwrap());
+    }
+    let (whole, video) = (file(&format!("{name}.{raw}")), file(&format!("{name}.mp4")));
+    fs::write(&whole, stream).unwrap();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-r", "25", "-i", &whole, "-c", "copy", &video]);
+    video
+}
+
+// The color in the middle of every frame, as red, green or blue.
+fn colors_of(video: &str) -> Vec<char> {
+    let frames = read_frames(video, &FrameOptions::default()).unwrap().map(|frame| {
+        let frame = frame.unwrap();
+        let at = (frame.height / 2 * frame.width + frame.width / 2) as usize * 4;
+        let rgb = &frame.pixels[at..at + 3];
+        ['r', 'g', 'b'][(0..3).max_by_key(|c| rgb[*c]).unwrap()]
+    });
+    frames.collect()
 }
 
 #[test]
-fn finished_videos_are_whole_whichever_encoder_writes_them() {
+fn a_video_that_changes_size_keeps_every_frame() {
+    let expected: Vec<char> = "rgb".chars().flat_map(|c| [c; 25]).collect();
+    // x265 makes nothing under 64 pixels.
+    for (codec, sizes) in [("libx264", &["8x8", "160x120", "640x480"][..]), ("libx265", &["64x64", "160x120", "640x480"][..])] {
+        for size in sizes {
+            let name = format!("change-{codec}-{size}");
+            let video = changing_size(&name, codec, &[("red", "320x240"), ("lime", size), ("blue", "320x240")]);
+            assert_eq!(colors_of(&video), expected, "{name} read");
+            let edited = file(&format!("{name}-edited.mp4"));
+            ok(&["video", "resize", &video, &edited, "--width", "320", "--height", "240"]);
+            assert_eq!(colors_of(&edited), expected, "{name} edited");
+            // Over the file itself too: a loss there could not be undone.
+            ok(&["video", "resize", &video, &video, "--width", "320", "--height", "240"]);
+            assert_eq!(colors_of(&video), expected, "{name} edited in place");
+        }
+    }
+}
+
+#[test]
+fn frames_are_the_same_as_the_processor_decodes() {
+    let make = |name: &str, more: &[&str]| {
+        let path = file(name);
+        let mut args = vec!["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=1"];
+        args.extend(TAGGED);
+        args.extend(more);
+        args.push(&path);
+        run_ffmpeg(&args);
+        path
+    };
+    let interlaced = ["-vf", "setfield=tff", "-flags", "+ilme+ildct", "-c:v", "libx264"];
+    // A stream that starts progressive and turns interlaced: nothing at its start says so.
+    let mut stream = fs::read(make("late.h264", &["-c:v", "libx264"])).unwrap();
+    stream.extend(fs::read(make("late-2.h264", &interlaced)).unwrap());
+    fs::write(file("late.h264"), stream).unwrap();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-r", "25", "-i", &file("late.h264"), "-c", "copy", &file("late.mp4")]);
+    let videos = [
+        file("late.mp4"),
+        make("interlaced.mp4", &interlaced),
+        make("deep12.mp4", &["-c:v", "libx265", "-x265-params", "log-level=none", "-pix_fmt", "yuv420p12le"]),
+        make("deep10.mp4", &["-c:v", "libx265", "-x265-params", "log-level=none", "-pix_fmt", "yuv420p10le"]),
+    ];
+    for video in videos {
+        let raw = Command::new(FFMPEG.as_str())
+            .args(["-loglevel", "error", "-i", &video, "-vf", "scale=320:240:flags=bicubic+accurate_rnd+full_chroma_int,format=rgba", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap()
+            .stdout;
+        let read: Vec<u8> = read_frames(&video, &FrameOptions::default()).unwrap().flat_map(|frame| frame.unwrap().pixels).collect();
+        assert!(!raw.is_empty() && raw == read, "{video}: other frames ({} and {} bytes)", raw.len(), read.len());
+    }
+}
+
+#[test]
+fn tiny_and_huge_videos_are_edited() {
+    for size in ["2x2", "8x8", "512x2", "4400x64"] {
+        let (video, flipped) = (file(&format!("size-{size}.mp4")), file(&format!("size-{size}-flipped.mp4")));
+        let source = format!("color=red:s={size}:r=10:d=1");
+        let mut args = vec!["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source, "-c:v", "libx264"];
+        args.extend(TAGGED);
+        args.push(&video);
+        run_ffmpeg(&args);
+        ok(&["video", "flip", &video, &flipped, "--direction", "horizontal"]);
+        assert_eq!(colors_of(&flipped), vec!['r'; 10], "{size}");
+    }
+    // Frames handed over one by one, wider than the media engine takes (it refuses at the start).
+    paint(&file("wide.png"), 4400, 64, |_, _| [255, 0, 0, 255]);
+    ok(&["picture", "animate", &file("wide.png"), &file("wide.mp4"), "--duration", "0.5", "--fps", "10", "--width", "4400", "--height", "64"]);
+    assert_eq!(colors_of(&file("wide.mp4")), vec!['r'; 5]);
+}
+
+// A joEdit home whose ffmpeg is the real one, but writes down every command in asked.txt, and breaks when a command uses
+// the video hardware: "works" (it does not), "start" (fails at once), "middle" (fails after some frames), "short" (ends
+// early and says all is well).
+#[cfg(unix)]
+fn breaking_ffmpeg(name: &str, how: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let home = fake_home(name);
+    fs::write(home.join("Cargo.toml"), "").unwrap(); // a source checkout: its add-ons are taken as they are
+    let folder = home.join("libs").join("ffmpeg");
+    fs::create_dir_all(&folder).unwrap();
+    let real = FFMPEG.as_str();
+    let breaks = match how {
+        "works" => "".to_string(),
+        "start" => "exit 1".to_string(),
+        // Some of its frames are read (or the whole input, when it is a file), and then it is gone.
+        "middle" => "case \"$*\" in *'-i - '*) head -c 200000 > /dev/null;; esac; exit 1".to_string(),
+        // Frames piped in: only the first ones reach the encoder. A file: all is read, but the report tells of 3 frames.
+        "short" => format!(
+            "case \"$*\" in *'-i - '*) head -c 230400 | '{real}' \"$@\"; exit 0;; esac\n'{real}' \"$@\" || exit 1\nfor a in \"$@\"; do [ \"$before\" = -progress ] && echo frame=3 >> \"$a\"; before=$a; done; exit 0"
+        ),
+        other => panic!("{other}"),
+    };
+    let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *_videotoolbox*|*_nvenc*) {breaks}\n;; esac\nexec '{real}' \"$@\"\n", home.join("asked.txt").display());
+    for (program, text) in [("ffmpeg", script), ("ffprobe", format!("#!/bin/sh\nexec '{}' \"$@\"\n", FFPROBE.as_str()))] {
+        fs::write(folder.join(program), text).unwrap();
+        fs::set_permissions(folder.join(program), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    home
+}
+
+#[test]
+#[cfg(unix)]
+fn when_the_video_hardware_fails_the_processor_does_the_work() {
     setup();
-    // The same edit with Apple's media engine (where there is one) and with the processor.
-    ok(&["video", "resize", &file("in.mp4"), &file("engine.mp4"), "--width", "160"]);
-    let run = cli_in(&lib(), &DIR, &["video", "resize", &file("in.mp4"), &file("processor.mp4"), "--width", "160"], &[("JOEDIT_VIDEO_CPU", "1")]);
+    paint(&file("red.png"), 320, 240, |_, _| [255, 0, 0, 255]);
+    let animate = |output: &str, more: &[&str]| -> Vec<String> {
+        ["picture", "animate", &file("red.png"), output, "--duration", "3", "--fps", "10", "--width", "320", "--height", "240"].iter().chain(more).map(|a| a.to_string()).collect()
+    };
+    for how in ["works", "start", "middle", "short"] {
+        let home = breaking_ffmpeg(&format!("home-{how}"), how);
+        let check = |what: &str, args: &[String], output: &str, frames: usize| {
+            let _ = fs::remove_file(home.join("asked.txt"));
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let run = cli_in(&home, &DIR, &args, &[]);
+            assert_eq!(run.code, 0, "{what}, {how}: {}", run.stderr);
+            assert_eq!(colors_of(output).len(), frames, "{what}, {how}");
+            // Where there is a media engine it was asked first, and its file kept only when it worked.
+            let asked = fs::read_to_string(home.join("asked.txt")).unwrap();
+            assert_eq!(asked.contains("h264_videotoolbox"), has_media_engine(), "{what}, {how}: {asked}");
+            assert_eq!(written_by_x264(output), !has_media_engine() || how != "works", "{what}, {how}");
+        };
+        // One ffmpeg command, also over the file itself; and frames handed over one by one.
+        let (edited, animated) = (file(&format!("edited-{how}.mp4")), file(&format!("animated-{how}.mp4")));
+        let flip = |input: &str| strings!["video", "flip", input, edited, "--direction", "horizontal"];
+        check("flip", &flip(&file("in.mp4")), &edited, 90);
+        check("flip in place", &flip(&edited), &edited, 90);
+        check("animate", &animate(&animated, &[]), &animated, 30);
+        if has_gpu() {
+            let blurred = file(&format!("blurred-{how}.mp4"));
+            check("fx apply", &strings!["fx", "apply", file("in.mp4"), blurred, "--effect", "blur"], &blurred, 90);
+        }
+        // In the background too.
+        let later = file(&format!("background-{how}.mp4"));
+        let jobs = path_string(home.join("jobs"));
+        let args = animate(&later, &["--background"]);
+        let started = cli_in(&home, &DIR, &args.iter().map(String::as_str).collect::<Vec<_>>(), &[("JOEDIT_JOBS", &jobs)]);
+        let id = serde_json::from_str::<serde_json::Value>(&started.stdout).unwrap()["job"].as_str().unwrap().to_string();
+        let done = cli_in(&home, &DIR, &["jobs", "wait", &id], &[("JOEDIT_JOBS", &jobs)]);
+        assert_eq!(done.code, 0, "background, {how}: {}", done.stderr);
+        assert_eq!(colors_of(&later).len(), 30, "background, {how}");
+    }
+    // Left to the processor, the hardware is never asked.
+    let home = breaking_ffmpeg("home-processor", "works");
+    let output = file("processor.mp4");
+    let run = cli_in(&home, &DIR, &["video", "flip", &file("in.mp4"), &output, "--direction", "horizontal"], &[("JOEDIT_VIDEO_CPU", "1")]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    assert!(written_by_x264(&file("processor.mp4")));
+    assert!(written_by_x264(&output) && !fs::read_to_string(home.join("asked.txt")).unwrap().contains("videotoolbox"));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_file_with_fewer_frames_than_were_written_is_an_error() {
+    // An encoder on the processor that ends early and says all is well: nothing takes the old file's place.
+    let home = breaking_ffmpeg("home-short-x264", "works");
+    let script = format!("#!/bin/sh\ncase \"$*\" in *'-i - '*) head -c 230400 | '{0}' \"$@\"; exit 0;; esac\nexec '{0}' \"$@\"\n", FFMPEG.as_str());
+    fs::write(home.join("libs").join("ffmpeg").join("ffmpeg"), script).unwrap();
+    paint(&file("still.png"), 320, 240, |_, _| [255, 0, 0, 255]);
+    for ending in ["mp4", "webm", "gif"] {
+        let output = file(&format!("kept.{ending}"));
+        fs::write(&output, "the old file").unwrap();
+        let run = cli_in(&home, &DIR, &["picture", "animate", &file("still.png"), &output, "--duration", "2", "--fps", "10", "--width", "320", "--height", "240"], &[("JOEDIT_VIDEO_CPU", "1")]);
+        assert_eq!(run.code, 1, "{ending}: {}", run.stdout);
+        assert_eq!(fs::read(&output).unwrap(), b"the old file", "{ending}");
+    }
+}
+
+#[test]
+fn many_edits_at_once_all_come_out_whole() {
+    setup();
+    let whole = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..16)
+            .map(|n| {
+                scope.spawn(move || {
+                    let output = file(&format!("at-once-{n}.mp4"));
+                    ok(&["video", "flip", &file("in.mp4"), &output, "--direction", "horizontal"]);
+                    colors_of(&output).len()
+                })
+            })
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect::<Vec<_>>()
+    });
+    assert_eq!(whole, vec![90; 16]);
+}
+
+#[test]
+fn finished_videos_look_the_same_whichever_encoder_writes_them() {
+    setup();
+    ok(&["video", "resize", &file("in.mp4"), &file("engine.mp4"), "--width", "160"]);
+    let run = cli_in(&lib(), &DIR, &["video", "resize", &file("in.mp4"), &file("processor-160.mp4"), "--width", "160"], &[("JOEDIT_VIDEO_CPU", "1")]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(written_by_x264(&file("engine.mp4")), !has_media_engine());
     let frames = |path: &str| read_frames(path, &FrameOptions::default()).unwrap().map(|frame| frame.unwrap().pixels).collect::<Vec<_>>();
-    let (engine, processor) = (frames(&file("engine.mp4")), frames(&file("processor.mp4")));
-    assert_eq!(engine.len(), processor.len());
+    let (engine, processor) = (frames(&file("engine.mp4")), frames(&file("processor-160.mp4")));
+    assert_eq!((engine.len(), processor.len()), (90, 90));
     for (a, b) in engine.iter().zip(&processor) {
         let off: u64 = a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
         assert!(off / (a.len() as u64) < 4, "the pictures differ by {} on average", off / a.len() as u64);
     }
-    assert_eq!(stream_facts(&file("engine.mp4")), stream_facts(&file("processor.mp4")));
-    // Drawings stay with x264 (smaller), and so does a picture wider than the media engine takes.
+    assert_eq!(stream_facts(&file("engine.mp4")), stream_facts(&file("processor-160.mp4")));
+}
+
+#[test]
+fn drawings_and_moving_grain_are_written_by_x264() {
     let mut out = write_video(&file("drawn.mp4"), &VideoOptions { width: 64, height: 32, fps: 10.0, drawn: true, ..Default::default() }).unwrap();
     out.write(&vec![128; 64 * 32 * 4]).unwrap();
     out.finish().unwrap();
     assert!(written_by_x264(&file("drawn.mp4")));
-    ok(&["video", "resize", &file("in.mp4"), &file("wide.mp4"), "--width", "4400"]);
-    assert_eq!(probe(&file("wide.mp4")).unwrap().video().unwrap().width, 4400);
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    setup();
+    for (args, x264) in [
+        (vec!["fx", "apply", "--effect", "bloom,grain"], true),
+        (vec!["fx", "apply", "--effect", "bloom"], !has_media_engine()),
+        (vec!["video", "effects", "--grain", "0.3"], true),
+        (vec!["video", "effects", "--vignette", "0.3"], !has_media_engine()),
+    ] {
+        let (input, output) = (file("in.mp4"), file("grainy.mp4"));
+        let mut all = vec![args[0], args[1], &input, &output];
+        all.extend(&args[2..]);
+        ok(&all);
+        assert_eq!(written_by_x264(&output), x264, "{args:?}");
+    }
+}
+
+#[test]
+fn colors_a_video_does_not_explain_are_read_like_players_read_them() {
+    // The same color, stored as players take it (HD: BT.709, smaller: BT.601), in files that do not say so.
+    let color = [32, 192, 64];
+    for (size, matrix) in [("1280x720", "bt709"), ("720x1280", "bt709"), ("640x360", "bt601"), ("720x576", "bt601")] {
+        let video = file(&format!("untagged-{size}.mp4"));
+        let source = format!("color=0x20C040:s={size}:r=10:d=1");
+        let filters = format!("scale=out_color_matrix={matrix}:out_range=tv,format=yuv420p,setparams=colorspace=unknown:color_primaries=unknown:color_trc=unknown");
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source, "-vf", &filters, "-c:v", "libx264", "-crf", "5", &video]);
+        assert_eq!(probe(&video).unwrap().video().unwrap().color_space, None, "{size}");
+        let near_color = |what: &str, got: &[u8]| {
+            assert!(got.iter().zip(color).all(|(got, c)| (i32::from(*got) - c).abs() <= 4), "{size} {what}: {got:?}, not {color:?}");
+        };
+        let frame = |path: &str| grab_frame(path, 0.5, None).unwrap().unwrap().pixels[..3].to_vec();
+        near_color("read_frames", &frame(&video));
+        let made = |name: &str| file(&format!("untagged-{size}-{name}"));
+        ok(&["video", "frame", &video, &made("still.png"), "--time", "0.5"]);
+        near_color("video frame", &rgba(&made("still.png"), Some("1x1+20+20"))[..3]);
+        ok(&["video", "flip", &video, &made("flip.mp4"), "--direction", "horizontal"]);
+        near_color("video flip", &frame(&made("flip.mp4")));
+        // Through a filter graph.
+        ok(&["video", "pip", &video, &video, &made("pip.mp4")]);
+        near_color("video pip", &frame(&made("pip.mp4")));
+        if has_gpu() {
+            ok(&["fx", "apply", &video, &made("fx.mp4"), "--effect", "sharpen"]);
+            near_color("fx apply", &frame(&made("fx.mp4")));
+            fs::write(made("film.json"), json!({ "size": size, "fps": 10, "scenes": [{ "video": video, "duration": 1 }] }).to_string()).unwrap();
+            ok(&["movie", "render", &made("film.json"), &made("film.mp4")]);
+            near_color("movie render", &frame(&made("film.mp4")));
+        }
+    }
+}
+
+#[test]
+fn a_missing_output_path_is_said_to_be_missing() {
+    setup();
+    for args in [vec!["video", "flip", "--direction", "horizontal"], vec!["look", "sheet"], vec!["video", "convert"]] {
+        let input = file("in.mp4");
+        let mut all = vec![args[0], args[1], &input];
+        all.extend(&args[2..]);
+        let run = cli(&all);
+        assert!(run.code == 1 && run.stderr.contains("Missing output path") && !run.stderr.contains("not found"), "{args:?}: {}", run.stderr);
+    }
+    let run = cli(&["video", "overlay", &file("in.mp4")]);
+    assert!(run.stderr.contains("Missing files: this command takes <input> <picture|video> <output>"), "{}", run.stderr);
 }
 
 #[test]

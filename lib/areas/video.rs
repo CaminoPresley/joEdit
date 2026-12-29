@@ -1183,7 +1183,7 @@ pub fn effects(input: &str, output: &str, chosen: &Effects) -> Result<()> {
 // Every frame of a video (or one picture) through a look.
 fn run_look(input: &str, output: &str, look: &Look, letterbox: Option<f64>) -> Result<()> {
     let painter = look.prepare(1.0)?;
-    fx::on_every_frame(input, output, None, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
+    fx::on_every_frame(input, output, None, look.grain > 0.0, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
     Ok(())
 }
 

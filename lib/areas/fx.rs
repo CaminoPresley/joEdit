@@ -2058,17 +2058,21 @@ pub struct ApplyOptions {
 pub fn apply(input: &str, output: &str, options: &ApplyOptions) -> Result<Answer> {
     require_file(input)?;
     let steps = prepare_effects(&options.effects, &parse_set(options.set.as_deref().unwrap_or(""))?, options.lut.as_deref())?;
-    let frames = on_every_frame(input, output, options.duration, |picture, _, moment| run_effects(&picture, &steps, Moment { amount: options.amount, ..moment }))?;
+    let grain = options.effects.iter().any(|name| GRAINY.contains(&name.as_str()));
+    let frames = on_every_frame(input, output, options.duration, grain, |picture, _, moment| run_effects(&picture, &steps, Moment { amount: options.amount, ..moment }))?;
     match frames {
         None => answer(json!({ "effects": options.effects })),
         Some(frames) => answer(json!({ "effects": options.effects, "frames": frames })),
     }
 }
 
+// The effects with moving grain.
+const GRAINY: &[&str] = &["grain", "film", "vhs", "night-vision"];
+
 /// Draw on every frame of a video (or on a picture) on the graphics chip: draw(picture, frame number, moment). A picture
 /// with a video output becomes a clip of `duration` seconds (default 5). The sound is kept. Answers how many frames a
-/// video got.
-pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: impl Fn(Picture, u64, Moment) -> Result<Picture>) -> Result<Option<u64>> {
+/// video got. grain: the drawing adds moving grain (see VideoOptions.drawn).
+pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, grain: bool, draw: impl Fn(Picture, u64, Moment) -> Result<Picture>) -> Result<Option<u64>> {
     if is_picture(input) && is_picture(output) {
         let Frame { pixels, width, height, .. } = picture_frame(input, None)?;
         let result = draw(Picture::from_frame(&pixels, width, height, &Format::RGBA)?, 0, Moment::default())?.to_frame(&Format::RGBA)?;
@@ -2091,7 +2095,7 @@ pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: im
     }
     // A see-through picture or video stays see-through in a .mov (ProRes 4444) or .webm (VP9 with alpha).
     let transparent = see_through && has_extension(output, &["mov", "webm"]);
-    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, transparent, ..Default::default() })?.behind(3);
+    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, transparent, drawn: grain, ..Default::default() })?.behind(3);
     let moment = |time: f64| Moment { time, progress: (time / duration).min(1.0), amount: None };
     let mut readback = Reader::new(width, height, &Format::RGBA, 3)?;
     let mut frames = 0;
