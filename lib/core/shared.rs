@@ -2320,6 +2320,8 @@ pub struct VideoOptions {
     /// The frames come as yuv420p in BT.709 (width * height * 3 / 2 bytes, both even), which the graphics chip makes
     /// (gpu's Format::video): ffmpeg then has no colours to convert, and gets less than half the bytes.
     pub yuv: bool,
+    /// The frames come as JPEG pictures.
+    pub jpeg: bool,
 }
 
 /// Writes RGBA frames into a video: `write(pixels)` for every frame, then `finish()`.
@@ -2336,9 +2338,13 @@ pub struct VideoWriter {
 /// Start writing a video.
 pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> {
     let mut args = counted_ffmpeg();
-    args.extend(strings!["-f", "rawvideo"]);
-    args.extend(if options.yuv { strings!["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"] } else { strings!["-pix_fmt", "rgba"] });
-    args.extend(strings!["-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"]);
+    if options.jpeg {
+        args.extend(strings!["-f", "image2pipe", "-c:v", "mjpeg", "-framerate", options.fps, "-i", "-"]);
+    } else {
+        args.extend(strings!["-f", "rawvideo"]);
+        args.extend(if options.yuv { strings!["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"] } else { strings!["-pix_fmt", "rgba"] });
+        args.extend(strings!["-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"]);
+    }
     if let Some(audio) = options.audio.as_ref().filter(|_| takes_audio(output)) {
         if let Some(end) = options.audio_end {
             args.extend(strings!["-t", end]);
@@ -2347,7 +2353,13 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
         args.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
         args.extend(if options.audio_copy { strings!["-c:a", "copy"] } else { audio_encoder(output, channels_of(audio)) });
     }
-    args.extend(video_encoder(output, options.transparent, options.draft));
+    let mut encoder = video_encoder(output, options.transparent, options.draft);
+    if encoder.iter().any(|arg| arg == "prores_ks") && options.width.is_multiple_of(2) {
+        // The same picture in the same size for a quarter of the work; it takes only even widths. A thread holds about
+        // 60 MB in full HD, and more than 6 are hardly faster.
+        encoder = strings!["-c:v", "prores_aw", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-threads", "6"];
+    }
+    args.extend(encoder);
     if !options.yuv {
         args.extend(strings!["-sws_flags", "area+accurate_rnd"]); // a 2x2 block's color is its average (see read_frames)
     }
