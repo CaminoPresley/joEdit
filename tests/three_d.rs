@@ -136,6 +136,72 @@ fn render_checks_its_settings_and_scripts_use_font_names() {
 }
 
 #[test]
+fn a_file_kind_3d_cannot_write_is_refused_before_blender_starts() {
+    for name in ["kinds.py", "kinds.stl"] {
+        fs::write(file(name), "").unwrap();
+    }
+    // A Blender that is only a file: the refusal must come before it is started.
+    let refused = |args: &[&str]| {
+        let run = cli_with(args, &[("JOEDIT_BLENDER", &file("kinds.py"))]);
+        assert!(run.code == 1 && !run.stderr.contains("Blender could not start"), "{args:?}: {}", run.stderr);
+        run.stderr
+    };
+    for kind in ["txt", "mp3", "json", "avif", "tif"] {
+        let output = file(&format!("kinds-out.{kind}"));
+        for args in [vec!["3d", "render", &file("kinds.py"), &output], vec!["3d", "turntable", &file("kinds.stl"), &output], vec!["3d", "title", &output, "--text", "A"]] {
+            let said = refused(&args);
+            assert!(said.contains(&format!("3D cannot be written as .{kind}")) && said.contains(".mp4") && said.contains(".png"), "{args:?}: {said}");
+        }
+        assert!(refused(&["3d", "check", &file("kinds.py"), &output]).contains("The check sheet is a picture"));
+        assert!(!Path::new(&output).exists());
+    }
+}
+
+#[test]
+fn blender_ends_with_a_joedit_that_is_stopped_by_force() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    // One long frame, and a temporary folder of its own, to see what is left in it.
+    let scene = "import os\nshape(\"cube\")\nscene = bpy.context.scene.cycles\nscene.samples, scene.use_adaptive_sampling = 1000000, False\nopen(\"PID\", \"w\").write(str(os.getpid()))\n";
+    fs::write(file("endless.py"), scene.replace("PID", &file("endless.pid").replace('\\', "/"))).unwrap();
+    fs::write(file("quick.py"), "shape(\"cube\")\n").unwrap();
+    let temporary = file("temporary");
+    fs::create_dir_all(&temporary).unwrap();
+    let places = ["TEMP", "TMP", "TMPDIR"].map(|name| (name, temporary.as_str()));
+    let left = |start: &str| fs::read_dir(&temporary).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(start)).count();
+    let wait = |what: &str, seconds: u64, done: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed().as_secs() < seconds, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+
+    let mut joedit = std::process::Command::new(env!("CARGO_BIN_EXE_joedit"))
+        .args(["3d", "render", &file("endless.py"), &file("endless.png"), "--width", "1920", "--height", "1080"])
+        .env("JOEDIT_HOME", lib())
+        .envs(places)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // (Other tests of this file may be rendering: it waits for its turn.)
+    wait("Blender did not start", 600, &|| fs::read_to_string(file("endless.pid")).is_ok_and(|pid| !pid.is_empty()));
+    std::thread::sleep(std::time::Duration::from_secs(4)); // now it renders
+    let blender: serde_json::Value = fs::read_to_string(file("endless.pid")).unwrap().parse::<u64>().unwrap().into();
+    let is_running = joedit::core::shared::is_running;
+    assert!(is_running(&blender) && left("joedit-3d-") == 1);
+    joedit.kill().unwrap();
+    joedit.wait().unwrap();
+    wait("Blender still runs", 10, &|| !is_running(&blender));
+
+    // The next render gets its turn, and clears what the stopped one left.
+    let next = cli_with(&["3d", "render", &file("quick.py"), &file("quick.png"), "--width", "64", "--height", "36", "--samples", "1"], &places);
+    assert_eq!(next.code, 0, "{}", next.stderr);
+    assert_eq!((left("joedit"), left("blender")), (0, 0), "{:?}", fs::read_dir(&temporary).unwrap().flatten().collect::<Vec<_>>());
+}
+
+#[test]
 fn turntable_spins_a_model() {
     if !has_blender() {
         return skip("Blender not found");

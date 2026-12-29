@@ -8,7 +8,9 @@ import contextlib
 import json
 import math
 import os
+import signal
 import sys
+import threading
 import time
 import traceback
 
@@ -23,6 +25,27 @@ settings = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf8"))
 folder = settings["folder"]
 os.makedirs(folder, exist_ok=True)
 scene = bpy.context.scene
+
+
+def end_with_joedit():
+    """End Blender at once when joEdit is gone, also when it was stopped by force. joEdit holds the other end of stdin
+    and never writes to it: reading it returns when the system closes it. (Python's threads run while Blender renders.)"""
+    joedit = os.dup(0)
+    nothing = os.open(os.devnull, os.O_RDONLY)  # a scene script that reads stdin finds it empty, as ever
+    os.dup2(nothing, 0)
+    os.close(nothing)
+    own_folder = bpy.app.tempdir
+
+    def wait():
+        os.read(joedit, 1)
+        with contextlib.suppress(OSError):
+            os.rmdir(own_folder)  # Blender's temporary folder (only when it is empty)
+        os.kill(os.getpid(), getattr(signal, "SIGKILL", signal.SIGTERM))  # on Windows SIGTERM ends it at once too
+
+    threading.Thread(target=wait, daemon=True).start()
+
+
+end_with_joedit()
 
 
 # ---------- the scene script ----------

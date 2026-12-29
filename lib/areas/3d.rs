@@ -248,13 +248,16 @@ fn answer_letters(folder: &Path) {
     }
 }
 
-// Outputs that are one picture; anything else is a video.
+// Outputs that are one picture.
 const PICTURE: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
+// Outputs that are a video.
+const VIDEO: &[&str] = &["mp4", "mov", "webm", "gif", "mkv", "m4v", "avi"];
+
 /// Render a Python scene script (it uses packs/blender/kit.py) to a picture or video. Answers what was rendered.
-/// A .png/.jpg/.webp output is one picture (frame `frame`); anything else is a video.
+/// A .png/.jpg/.webp output is one picture (frame `frame`), .mp4 and the others in VIDEO a video.
 pub fn render(script: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
-    render_with_view(script, output, options, "AgX")
+    render_with_view(Scene::File(script), output, options, "AgX")
 }
 
 // What Blender is asked to do with a scene.
@@ -300,18 +303,55 @@ fn plan(options: &RenderOptions, still: bool) -> Result<Plan> {
     })
 }
 
-// Run a scene script in Blender, which writes its pictures into <folder>/frames. Answers what it found out (the
-// placement report, the device, seconds a frame ...) and what the script printed.
-fn run_blender(script: &str, folder: &Path, options: &RenderOptions, plan: &Plan, still: f64, view: &str, job: Job) -> Result<(Value, String)> {
+// A scene script: a file, or code joEdit wrote itself.
+#[derive(Clone, Copy)]
+enum Scene<'a> {
+    File(&'a str),
+    Code(&'a str),
+}
+
+// Wait for this program's turn with Blender, then work in a temporary folder of its own. `turn` is let go when Blender
+// has ended: others may render while this one writes its video.
+fn in_turn<T>(work: impl FnOnce(&Path, std::fs::File) -> Result<T>) -> Result<T> {
     // One Blender at a time, also when an agent asks for several shots at once: each fills the graphics memory, and
-    // together they would swap for minutes. The lock goes when this ends, however it ends. (Taken first: the forecast
-    // of `check` counts from here, without the wait.)
+    // together they would swap for minutes. The lock goes when this ends, however it ends.
     std::fs::create_dir_all(&*PACK_ENVIRONMENTS)?;
     let turn = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(PACK_ENVIRONMENTS.join("blender.lock"))?;
     if turn.try_lock().is_err() {
         job_progress("3d: waiting for another 3D render to finish");
         turn.lock()?;
     }
+    // Folders of a joEdit that was stopped by force: nobody holds their lock any more.
+    let old = std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten();
+    for folder in old.filter(|entry| entry.file_name().to_string_lossy().starts_with(FOLDER)).map(|entry| entry.path()) {
+        if std::fs::OpenOptions::new().write(true).open(folder.join(IN_USE)).is_ok_and(|mark| mark.try_lock().is_ok()) {
+            remove_folder(&folder);
+        }
+    }
+    let folder = make_temp_dir(FOLDER)?;
+    let mark = std::fs::File::create(folder.join(IN_USE))?;
+    let _ = mark.lock(); // (some disks have no locks: then nobody deletes it either)
+    let result = work(&folder, turn);
+    drop(mark);
+    remove_folder(&folder);
+    result
+}
+
+// What the temporary folder of a render is called, and the file in it that is locked while it is used.
+const FOLDER: &str = "joedit-3d-";
+const IN_USE: &str = "in-use";
+
+// Run a scene script in Blender, which writes its pictures into <folder>/frames. Answers what it found out (the
+// placement report, the device, seconds a frame ...) and what the script printed.
+#[allow(clippy::too_many_arguments)]
+fn run_blender(scene: Scene, folder: &Path, turn: std::fs::File, options: &RenderOptions, plan: &Plan, still: f64, view: &str, job: Job) -> Result<(Value, String)> {
+    let script = match scene {
+        Scene::File(file) => std::path::absolute(file)?,
+        Scene::Code(code) => {
+            std::fs::write(folder.join("scene.py"), code)?;
+            folder.join("scene.py")
+        }
+    };
     let settings = folder.join("settings.json");
     let frame_folder = folder.join("frames");
     let printed_file = folder.join("printed.txt");
@@ -321,7 +361,7 @@ fn run_blender(script: &str, folder: &Path, options: &RenderOptions, plan: &Plan
     write_json_file(
         &settings,
         &json!({
-            "script": path_string(std::path::absolute(script)?), "folder": path_string(&frame_folder), "width": plan.width, "height": plan.height,
+            "script": path_string(script), "folder": path_string(&frame_folder), "width": plan.width, "height": plan.height,
             "fps": plan.fps, "frames": plan.frames, "engine": plan.engine, "samples": plan.samples,
             "samplesGiven": options.samples.is_some(), "transparent": options.transparent,
             "letters": path_string(&letters), "assets": path_string(ASSETS.join("3d")), "still": still, "printed": path_string(&printed_file),
@@ -332,7 +372,10 @@ fn run_blender(script: &str, folder: &Path, options: &RenderOptions, plan: &Plan
     // The scene runner (built into the program, written to packs/blender/ the first time).
     let run_py = write_pack_files("blender")?.join("run.py");
     let mut command = std::process::Command::new(find_blender()?);
-    command.args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"]).arg(&run_py).arg("--").arg(&settings).stdin(std::process::Stdio::null());
+    command.args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"]).arg(&run_py).arg("--").arg(&settings);
+    // Blender ends when its stdin does (see end_with_joedit in run.py), which the system closes however joEdit ends.
+    let (said, errors) = (folder.join("said.txt"), folder.join("errors.txt"));
+    command.stdin(std::process::Stdio::piped()).stdout(std::fs::File::create(&said)?).stderr(std::fs::File::create(&errors)?);
     // An NVIDIA card follows twice as many light paths at once: the same picture in 4% less time, for 0.4 GB.
     // (Of several cards only the first one's memory is known.)
     if hardware().cards == 1 && hardware().vram_gb >= 7.5 && std::env::var_os("CYCLES_CONCURRENT_STATES_FACTOR").is_none() {
@@ -353,16 +396,20 @@ fn run_blender(script: &str, folder: &Path, options: &RenderOptions, plan: &Plan
                 }
             }
         });
-        let output = output_safely(&mut command);
+        let ended = spawn_safely(&mut command).and_then(|mut blender| {
+            let _open = blender.stdin.take(); // (wait() would close it)
+            blender.wait()
+        });
         done.store(true, std::sync::atomic::Ordering::Relaxed);
-        output
+        ended
     })
     .map_err(|error| anyhow!("Blender could not start: {error}"))?;
+    drop(turn);
     // What the scene script printed (its print() calls), so the agent can debug with it. Python on Windows ends lines with \r\n.
     let printed = std::fs::read_to_string(&printed_file).map(|text| text.replace("\r\n", "\n").trim().to_string()).unwrap_or_default();
-    if !blender.status.success() {
+    if !blender.success() {
         // Show the scene script's own error when there is one, otherwise the end of Blender's log.
-        let log = format!("{}\n{}", String::from_utf8_lossy(&blender.stdout), String::from_utf8_lossy(&blender.stderr));
+        let log = format!("{}\n{}", String::from_utf8_lossy(&std::fs::read(&said)?), String::from_utf8_lossy(&std::fs::read(&errors)?));
         let message = match log.find("Error in the scene script:") {
             Some(at) => log[at..].to_string(),
             None => {
@@ -414,15 +461,21 @@ fn tell(result: &mut Answer, found: &Value, printed: &str) {
 
 // Render with a color view: "AgX" (Blender's default, soft film-like highlights) or "Standard" (colors exactly as
 // given, so a "#FFFFFF" backdrop is white and brand colors match 2D titles).
-fn render_with_view(script: &str, output: &str, options: &RenderOptions, view: &str) -> Result<Answer> {
-    require_file(script)?;
+fn render_with_view(scene: Scene, output: &str, options: &RenderOptions, view: &str) -> Result<Answer> {
+    if let Scene::File(script) = scene {
+        require_file(script)?;
+    }
     check_options(output, options)?;
+    if !has_extension(output, VIDEO) && !has_extension(output, PICTURE) {
+        let kinds = |list: &[&str]| list.iter().map(|kind| format!(".{kind}")).collect::<Vec<_>>().join(", ");
+        bail!("3D cannot be written as .{}. A video: {}. A picture: {}.", extension(output), kinds(VIDEO), kinds(PICTURE));
+    }
     let still = has_extension(output, PICTURE);
     let plan = plan(options, still)?;
     let started = std::time::Instant::now();
-    with_temp_dir(|folder| {
+    in_turn(|folder, turn| {
         let still_frame = if still { options.frame.unwrap_or(1.0).max(1.0) } else { 0.0 };
-        let (found, printed) = run_blender(script, folder, options, &plan, still_frame, view, Job::Render)?;
+        let (found, printed) = run_blender(scene, folder, turn, options, &plan, still_frame, view, Job::Render)?;
         let frames = folder.join("frames");
         // One set of frames to its file: a picture, or a video.
         let deliver = |from: &Path, name: &str, to: &str, transparent: bool| -> Result<()> {
@@ -475,8 +528,8 @@ pub fn check(script: &str, sheet: &str, options: &RenderOptions) -> Result<Answe
         bail!("The check sheet is a picture: give a .png (or .jpg, .webp) file.");
     }
     let plan = plan(options, false)?;
-    with_temp_dir(|folder| {
-        let (found, printed) = run_blender(script, folder, options, &plan, 0.0, "AgX", Job::Check)?;
+    in_turn(|folder, turn| {
+        let (found, printed) = run_blender(Scene::File(script), folder, turn, options, &plan, 0.0, "AgX", Job::Check)?;
         let frames = folder.join("frames");
         let full = format!("{}-frame.png", path_string(Path::new(sheet).with_extension("")));
         std::fs::copy(frames.join("middle.png"), &full)?;
@@ -552,16 +605,6 @@ def studio(color):
     softbox((0, 4, 5), (0, 0, 1), 260 * power, 3, 1)
 "##;
 
-// A scene script written by joEdit (turntable, title) is rendered like any other, with exact colors (the
-// Standard view), so backdrops and brand colors match the 2D graphics they are cut with.
-fn render_generated(code: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
-    with_temp_dir(|folder| {
-        let script = file_in(folder, "scene.py");
-        std::fs::write(&script, code)?;
-        render_with_view(&script, output, options, "Standard")
-    })
-}
-
 // A text as a Python string (JSON strings are valid Python strings).
 fn python_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_default()
@@ -591,7 +634,8 @@ keyframe(model, "rotation_euler", {{1: (0, 0, 0), FRAMES + 1: (0, 0, {degrees})}
 "#
     );
     let options = RenderOptions { duration: options.duration.or(Some(6.0)), ..options.clone() };
-    render_generated(&code, output, &options)
+    // Exact colors (the Standard view), as in a title: backdrops and brand colors match the 2D graphics they are cut with.
+    render_with_view(Scene::Code(&code), output, &options, "Standard")
 }
 
 /// The 3D title's own options (colors and font default to the brand's).
@@ -680,7 +724,7 @@ keyframe(title, "rotation_euler", {{1: (90, 0, -40), landed: (90, 0, 0)}})
 "#
     );
     let options = RenderOptions { duration: options.duration.or(Some(4.0)), ..options.clone() };
-    let mut result = render_generated(&code, output, &options)?;
+    let mut result = render_with_view(Scene::Code(&code), output, &options, "Standard")?;
     if !warnings.is_empty() {
         result.insert("warnings".into(), json!(warnings));
     }
