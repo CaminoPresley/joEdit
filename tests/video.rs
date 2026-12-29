@@ -511,6 +511,24 @@ fn slow_filters_keep_every_frame_of_unusual_files() {
 }
 
 #[test]
+fn slow_filters_keep_the_time_of_every_frame_in_trimmed_files_with_gaps() {
+    // 14 s, red and then blue from 8 s on; the second one lacks 10 frames at 5 s. Both are trimmed by 1.5 s without
+    // encoding, so frames that are not shown lie before the start.
+    let source = "color=red:s=160x96:r=25:d=14,drawbox=c=blue:t=fill:enable='gte(t,8)'";
+    for (name, filter) in [("trimmed", "null"), ("gaps", "select='not(between(n,125,134))'")] {
+        let (whole, clip) = (file(&format!("{name}-whole.mp4")), file(&format!("{name}.mp4")));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", source, "-vf", filter, "-fps_mode", "passthrough", "-g", "50", "-pix_fmt", "yuv420p", &whole]);
+        run_ffmpeg(&["-loglevel", "error", "-y", "-ss", "1.5", "-i", &whole, "-c", "copy", &clip]);
+        for (command, flags, filter) in [("stabilize", vec!["--zoom", "0"], "deshake=rx=32:ry=32:edge=mirror,fps=25"), ("interpolate", vec!["--fps", "50", "--method", "motion"], "tpad=stop_mode=clone:stop=4,minterpolate=fps=50:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,trim=end_frame=625")] {
+            let (made, one_run) = (file(&format!("{name}-{command}.mp4")), file(&format!("{name}-{command}-one.mp4")));
+            ok(&[&["video", command, &clip, &made], flags.as_slice()].concat());
+            run_ffmpeg(&["-loglevel", "error", "-y", "-i", &clip, "-vf", filter, "-c:v", "libx264", &one_run]);
+            assert_eq!(colours(&made), colours(&one_run), "{command} {name}");
+        }
+    }
+}
+
+#[test]
 fn a_video_without_a_frame_is_an_error() {
     let output = file("nothing.mp4");
     let error = joedit::core::shared::ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=320x180:d=1", "-vf", "trim=start=5", &output]).unwrap_err();

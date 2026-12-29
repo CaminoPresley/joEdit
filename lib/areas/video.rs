@@ -239,7 +239,7 @@ fn edit_picture(input: &str, output: &str, filters: &str) -> Result<()> {
 // the part's own first frame, and the result is that of one run (nearly every frame bit for bit).
 // cut: what follows the filters when it is one run after all. That is so for short videos, and for all where the frames
 // of a part are not certain: a file that does not say how many it has, a changing frame rate, a picture that begins later
-// than the file or has gaps.
+// than the file or has gaps. (It may have more frames than it shows: a clip trimmed without encoding hides some.)
 fn edit_in_parts(input: &str, output: &str, filters: &str, cut: &str, rate: &str, frames: f64, before: f64) -> Result<()> {
     let source = require_picture(input)?;
     let probed = probe(input)?;
@@ -252,7 +252,7 @@ fn edit_in_parts(input: &str, output: &str, filters: &str, cut: &str, rate: &str
     let workers = cores.min((hardware().ram_gb / 4.0 / memory) as usize).min(8);
     // At most 8 seconds each (they wait on the disk without loss), and never shorter than the early start.
     let parts = (length / before.max(1.0)).min((length / 8.0).max(workers as f64)).floor() as usize;
-    let steady = !source.vfr && picture.start_time == Some(0.0) && picture.frames.is_some_and(|count| (count as f64 - length * own).abs() < 0.5);
+    let steady = !source.vfr && picture.start_time == Some(0.0) && picture.frames.is_some_and(|count| count as f64 > length * own - 0.5);
     if workers >= 2 && parts >= 2 && steady && !has_extension(output, PICTURE_TYPES) {
         match parts_together(input, output, filters, rate, frames, before, (parts, workers)) {
             // The parts did not give the frames they should have: one run does.
@@ -282,12 +282,13 @@ fn parts_together(input: &str, output: &str, filters: &str, rate: &str, frames: 
     let first_frame = |part: usize| (frames * part as f64 / parts as f64).round();
     with_temp_dir(|folder| {
         let make = |part: usize| -> Result<String> {
-            // Read from halfway before a frame, so it is certain which one is the first; its number gives every frame its
-            // exact time. (settb: minterpolate counts time in frames, too coarse for the half ones where a part ends.)
+            // Read from halfway before a frame, so it is certain which one is the first; every frame then gets its exact time
+            // in the file back (seeking moves it by part of a tick, and minterpolate minds). (settb: minterpolate counts time in frames, too coarse for the half ones where a part ends.)
             let read = ((first_frame(part) / fps - before) * own - 0.001).ceil().max(0.0);
             let start = (read - 0.5).max(0.0) / own;
             let (from, to) = ((first_frame(part) - 0.5).max(0.0) / fps, (first_frame(part + 1) - 0.5) / fps);
-            let chain = format!("setpts=round((N+{read})/({}*TB)),{}{filters},settb=AVTB,trim=start={from}:end={to},crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", source.rate, first_filters(&source));
+            let rate = &source.rate;
+            let chain = format!("setpts=round(round((T+{start})*{rate})/({rate}*TB)),{}{filters},settb=AVTB,trim=start={from}:end={to},crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", first_filters(&source));
             let file = file_in(folder, &format!("{part}.h264"));
             let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
             args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-ss", start, "-i", input, "-map", "0:v:0", "-vf", chain, "-fps_mode", "passthrough"]);
