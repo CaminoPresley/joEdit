@@ -136,6 +136,72 @@ fn render_checks_its_settings_and_scripts_use_font_names() {
 }
 
 #[test]
+fn a_file_kind_3d_cannot_write_is_refused_before_blender_starts() {
+    for name in ["kinds.py", "kinds.stl"] {
+        fs::write(file(name), "").unwrap();
+    }
+    // A Blender that is only a file: the refusal must come before it is started.
+    let refused = |args: &[&str]| {
+        let run = cli_with(args, &[("JOEDIT_BLENDER", &file("kinds.py"))]);
+        assert!(run.code == 1 && !run.stderr.contains("Blender could not start"), "{args:?}: {}", run.stderr);
+        run.stderr
+    };
+    for kind in ["txt", "mp3", "json", "avif", "tif"] {
+        let output = file(&format!("kinds-out.{kind}"));
+        for args in [vec!["3d", "render", &file("kinds.py"), &output], vec!["3d", "turntable", &file("kinds.stl"), &output], vec!["3d", "title", &output, "--text", "A"]] {
+            let said = refused(&args);
+            assert!(said.contains(&format!("3D cannot be written as .{kind}")) && said.contains(".mp4") && said.contains(".png"), "{args:?}: {said}");
+        }
+        assert!(refused(&["3d", "check", &file("kinds.py"), &output]).contains("The check sheet is a picture"));
+        assert!(!Path::new(&output).exists());
+    }
+}
+
+#[test]
+fn blender_ends_with_a_joedit_that_is_stopped_by_force() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    // One long frame, and a temporary folder of its own, to see what is left in it.
+    let scene = "import os\nshape(\"cube\")\nscene = bpy.context.scene.cycles\nscene.samples, scene.use_adaptive_sampling = 1000000, False\nopen(\"PID\", \"w\").write(str(os.getpid()))\n";
+    fs::write(file("endless.py"), scene.replace("PID", &file("endless.pid").replace('\\', "/"))).unwrap();
+    fs::write(file("quick.py"), "shape(\"cube\")\n").unwrap();
+    let temporary = file("temporary");
+    fs::create_dir_all(&temporary).unwrap();
+    let places = ["TEMP", "TMP", "TMPDIR"].map(|name| (name, temporary.as_str()));
+    let left = |start: &str| fs::read_dir(&temporary).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(start)).count();
+    let wait = |what: &str, seconds: u64, done: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed().as_secs() < seconds, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+
+    let mut joedit = std::process::Command::new(env!("CARGO_BIN_EXE_joedit"))
+        .args(["3d", "render", &file("endless.py"), &file("endless.png"), "--width", "1920", "--height", "1080"])
+        .env("JOEDIT_HOME", lib())
+        .envs(places)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // (Other tests of this file may be rendering: it waits for its turn.)
+    wait("Blender did not start", 600, &|| fs::read_to_string(file("endless.pid")).is_ok_and(|pid| !pid.is_empty()));
+    std::thread::sleep(std::time::Duration::from_secs(4)); // now it renders
+    let blender: serde_json::Value = fs::read_to_string(file("endless.pid")).unwrap().parse::<u64>().unwrap().into();
+    let is_running = joedit::core::shared::is_running;
+    assert!(is_running(&blender) && left("joedit-3d-") == 1);
+    joedit.kill().unwrap();
+    joedit.wait().unwrap();
+    wait("Blender still runs", 10, &|| !is_running(&blender));
+
+    // The next render gets its turn, and clears what the stopped one left.
+    let next = cli_with(&["3d", "render", &file("quick.py"), &file("quick.png"), "--width", "64", "--height", "36", "--samples", "1"], &places);
+    assert_eq!(next.code, 0, "{}", next.stderr);
+    assert_eq!((left("joedit"), left("blender")), (0, 0), "{:?}", fs::read_dir(&temporary).unwrap().flatten().collect::<Vec<_>>());
+}
+
+#[test]
 fn turntable_spins_a_model() {
     if !has_blender() {
         return skip("Blender not found");
@@ -197,6 +263,40 @@ fn a_white_backdrop_keeps_a_white_model_visible() {
     let middle = mean(&file("white-cube.png"), Some("100x100+110+50"));
     assert!(middle < 0.9, "the white cube disappears into the white backdrop (brightness {middle})");
     assert!(mean(&file("white-cube.png"), Some("20x170+0+5")) > 0.97, "the backdrop is not white at the sides");
+}
+
+#[test]
+fn the_forecast_leaves_out_the_wait_for_another_render() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    fs::write(file("wait.py"), "shape(\"cube\")\n").unwrap();
+    let folder = &*joedit::core::shared::PACK_ENVIRONMENTS;
+    fs::create_dir_all(folder).unwrap();
+    let other = fs::OpenOptions::new().create(true).truncate(false).write(true).open(folder.join("blender.lock")).unwrap();
+    other.lock().unwrap();
+    let started = std::time::Instant::now();
+    let checking = std::thread::spawn(|| ok_json(&["3d", "check", &file("wait.py"), &file("wait.png"), "--duration", "0.1", "--width", "64", "--height", "36"]));
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    drop(other);
+    let forecast = checking.join().unwrap()["secondsToRenderAll"].as_f64().unwrap();
+    let took = started.elapsed().as_secs_f64();
+    assert!(forecast < took - 6.0, "a forecast of {forecast} s, after a check that took {took:.1} s with 8 s of waiting");
+}
+
+#[test]
+fn the_answer_names_the_engine_and_device_that_a_script_chose() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    let run = |line: &str| {
+        fs::write(file("chosen.py"), format!("shape(\"cube\")\n{line}\n")).unwrap();
+        ok_json(&["3d", "render", &file("chosen.py"), &file("chosen.png"), "--width", "64", "--height", "36", "--samples", "4"])
+    };
+    let processor = run("bpy.context.scene.cycles.device = \"CPU\"");
+    assert_eq!((&processor["engine"], &processor["device"]), (&serde_json::json!("cycles"), &serde_json::json!("CPU")));
+    let eevee = run("bpy.context.scene.render.engine = kit._engine_name(\"eevee\")");
+    assert_eq!((&eevee["engine"], &eevee["device"]), (&serde_json::json!("eevee"), &serde_json::Value::Null));
 }
 
 // How wide and tall an outline is, and how much ink it holds (holes and all: the shoelace sum).
@@ -308,6 +408,16 @@ fn check_reports_what_looks_wrong_and_stays_quiet_when_nothing_is() {
     assert_eq!(codes, ["floating"]);
     let codes = check("away", "shape(\"cube\", location=(0, 0, 0.5))\nground()\ncamera((0, -5, 1), (0, -20, 1))\n");
     assert_eq!(codes, ["behind-camera"]);
+    // (Starting with the mark that Windows' editors put before UTF-8.)
+    let codes = check("unlit", "\u{feff}shape(\"cube\")\nshoot()\nsky(\"#000000\")\nfor light in [o for o in bpy.context.scene.objects if o.type == \"LIGHT\"]:\n    bpy.data.objects.remove(light)\nsoftbox((0, -5, 3), (0, 0, 0), 0)\n");
+    assert_eq!(codes, ["black"]);
+    // A black thing on nothing is there: with --transparent the alpha counts.
+    let black = "shape(\"cube\", material=material(\"#000000\", rough=1))\nshoot()\nsky(\"#000000\")\nsoftbox((0, -5, 3), (0, 0, 0), 0)\n";
+    for (more, faults) in [(&[][..], 1), (&["--transparent"], 0)] {
+        fs::write(file("black.py"), black).unwrap();
+        let result = ok_json(&[&["3d", "check", &file("black.py"), &file("black.png")][..], &small, more].concat());
+        assert_eq!(result["scene"]["faults"].as_array().unwrap().len(), faults, "{more:?}: {}", result["scene"]["faults"]);
+    }
 }
 
 #[test]
@@ -321,11 +431,151 @@ fn every_rig_and_every_surface_works_and_mistakes_name_the_choices() {
     let (scene, picture) = (file("all3d.py"), file("all3d.png"));
     let result = ok_json(&[&["3d", "render", &scene, &picture][..], &small].concat());
     assert_eq!(result["printed"], serde_json::json!(["True 13"]));
-    for (line, says) in [("rig(\"disco\")", "dark_product"), ("shape(\"cube\", material=surface(\"plush\"))", "velvet"), ("asset(\"chair_that_is_not\")", "3d assets"), ("shape(\"cube\")\nshoot(move=\"zoom\")", "push_in")] {
+    for (line, says) in [("rig(\"disco\")", "dark_product"), ("shape(\"cube\", material=surface(\"plush\"))", "velvet"), ("asset(\"chair_that_is_not\")", "3d assets"), ("load(\"nope.glb\")", "There is no model at"), ("shape(\"cube\")\nshoot(move=\"zoom\")", "push_in")] {
         fs::write(file("wrong3d.py"), format!("shape(\"sphere\")\n{line}\n")).unwrap();
         let wrong = cli(&["3d", "render", &file("wrong3d.py"), &file("x.png")]);
         assert!(wrong.code == 1 && wrong.stderr.contains(says), "{line}: {}", wrong.stderr);
     }
+}
+
+#[test]
+fn a_dark_studio_gets_its_own_samples_and_chosen_ones_are_kept() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    let samples = |name: &str, command: &str, script: &str, more: &[&str]| {
+        let (scene, picture) = (file(&format!("{name}.py")), file(&format!("{name}.png")));
+        fs::write(&scene, format!("shape(\"sphere\", size=0.1, location=(0, 0, 0.05))\nshoot()\n{script}\n")).unwrap();
+        let result = ok_json(&[&["3d", command, &scene, &picture, "--duration", "0.1", "--width", "64", "--height", "36"][..], more].concat());
+        result["samples"].as_f64().unwrap()
+    };
+    assert_eq!(samples("dark", "render", "rig(\"glass\")", &[]), 160.0);
+    assert_eq!(samples("darkfilm", "check", "rig(\"glass\")", &[]), 80.0);
+    assert_eq!(samples("asked", "render", "rig(\"glass\")", &["--samples", "70"]), 70.0);
+    assert_eq!(samples("lighter", "render", "rig(\"glass\")\nrig(\"overcast\")", &[]), 128.0);
+    assert_eq!(samples("own", "check", "bpy.context.scene.cycles.samples = 20\nrig(\"glass\")", &[]), 20.0);
+    assert_eq!(samples("quick", "check", "rig(\"glass\")", &["--engine", "eevee"]), 64.0);
+    // Chosen is chosen, also when it is what joEdit would take, and in whatever order.
+    let settings = "cycles = bpy.context.scene.cycles\nprint(cycles.samples, cycles.use_adaptive_sampling, cycles.adaptive_min_samples)";
+    assert_eq!(samples("same", "check", "bpy.context.scene.cycles.samples = 64\nrig(\"glass\")", &[]), 64.0);
+    assert_eq!(samples("after", "check", "rig(\"glass\")\nbpy.context.scene.cycles.samples = 64", &[]), 64.0);
+    assert_eq!(samples("uniform", "check", "bpy.context.scene.cycles.use_adaptive_sampling = False\nrig(\"glass\")", &[]), 64.0);
+    // And a script sees the usual values after rig(), as it always did.
+    let scene = file("seen.py");
+    fs::write(&scene, format!("shape(\"sphere\")\nshoot()\nrig(\"glass\")\n{settings}\n")).unwrap();
+    let seen = ok_json(&["3d", "check", &scene, &file("seen.png"), "--duration", "0.1", "--width", "64", "--height", "36"]);
+    assert_eq!((&seen["printed"], &seen["samples"]), (&serde_json::json!(["64 True 0"]), &serde_json::json!(80)));
+}
+
+// How alike two pictures are in what changes across them: 1 = the same, 0 = nothing in common.
+fn correlation(a: &[u8], b: &[u8]) -> f64 {
+    let flat = |values: &[u8]| {
+        // (Each colour around its own mean.)
+        let means: Vec<f64> = (0..3).map(|c| values.iter().skip(c).step_by(3).map(|v| f64::from(*v)).sum::<f64>() / (values.len() / 3) as f64).collect();
+        values.iter().enumerate().map(|(i, v)| f64::from(*v) - means[i % 3]).collect::<Vec<_>>()
+    };
+    let (a, b) = (flat(a), flat(b));
+    let sum = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f64>();
+    sum(&a, &b) / (sum(&a, &a) * sum(&b, &b)).sqrt()
+}
+
+#[test]
+fn every_thing_gets_its_own_piece_of_the_pattern() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    // Two tiles side by side, seen from straight above. The pattern is shown as light, so only it counts.
+    for (name, socket) in [("marble", "Base Color"), ("brushed_steel", "Roughness"), ("fabric", "Roughness")] {
+        let script = format!(
+            r##"
+mat = surface("{name}", scale=25 if "{name}" != "marble" else 1)
+links, shader = mat.node_tree.links, mat.node_tree.nodes["Principled BSDF"]
+glow = mat.node_tree.nodes.new("ShaderNodeEmission")
+links.new(shader.inputs["{socket}"].links[0].from_socket, glow.inputs["Color"])
+links.new(glow.outputs[0], mat.node_tree.nodes["Material Output"].inputs["Surface"])
+for x in (-0.55, 0.55):
+    shape("cube", size=(1, 1, 0.1), location=(x, 0, 0), material=mat)
+camera((0, -0.01, 50), (0, 0, 0), lens=500)
+"##
+        );
+        fs::write(file("tiles.py"), script).unwrap();
+        ok(&["3d", "render", &file("tiles.py"), &file("tiles.png"), "--width", "320", "--height", "180", "--samples", "16"]);
+        let tiles = image::open(file("tiles.png")).unwrap().to_rgb8();
+        let part = |x: u32| image::imageops::crop_imm(&tiles, x, 60, 60, 60).to_image();
+        // (The same place of both tiles: they are 98 pixels apart.)
+        let alike = correlation(part(81).as_raw(), part(179).as_raw());
+        assert!(alike < 0.5, "the {name} tiles have the same pattern (correlation {alike:.3})");
+    }
+}
+
+#[test]
+fn brushed_round_things_have_no_seams() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    // The pattern itself, drawn as light and so large that it is smooth: a sudden step can only be a seam.
+    // (Woven things have a line where two sides meet, along the edges of their stitches: see the next test.)
+    let script = r##"
+mat = surface("brushed_steel")
+nodes, links = mat.node_tree.nodes, mat.node_tree.links
+shader = nodes["Principled BSDF"]
+for node in nodes:
+    if "Scale" in node.inputs and node.type in ("TEX_NOISE", "TEX_WAVE"):
+        node.inputs["Scale"].default_value = 3 if node.type == "TEX_NOISE" else 0.3
+        node.inputs["Detail"].default_value = 0
+    if node.type == "VALTORGB":
+        for element, light in zip(node.color_ramp.elements, (0, 1)):
+            element.position, element.color = 0.2 + 0.6 * light, (light, light, light, 1)
+glow = nodes.new("ShaderNodeEmission")
+links.new(shader.inputs['Roughness'].links[0].from_socket, glow.inputs["Color"])
+links.new(glow.outputs[0], nodes["Material Output"].inputs["Surface"])
+shape("sphere", size=1, material=mat)
+camera((2, -4, 4), (0, 0, 0), lens=180)
+"##;
+    fs::write(file("round.py"), script).unwrap();
+    ok(&["3d", "render", &file("round.py"), &file("round.png"), "--width", "400", "--height", "400", "--samples", "64"]);
+    let ball = image::open(file("round.png")).unwrap().to_luma8();
+    let inside = |x: u32, y: u32| (f64::from(x) - 200.0).hypot(f64::from(y) - 200.0) < 125.0;
+    // How much more the light changes over a pixel than right before and right after it, across and down.
+    let step = |x: u32, y: u32, (right, down): (u32, u32)| {
+        let light = |i: u32| i32::from(ball.get_pixel(x + right * i - right * 3, y + down * i - down * 3).0[0]);
+        (light(4) - light(2)).abs() - (light(2) - light(0)).abs() - (light(6) - light(4)).abs()
+    };
+    let places = (70..330).flat_map(|y| (70..330).map(move |x| (x, y))).filter(|&(x, y)| inside(x, y));
+    let seam = places.map(|(x, y)| step(x, y, (1, 0)).max(step(x, y, (0, 1)))).max().unwrap();
+    assert!(seam <= 6, "a sudden step of {seam}");
+}
+
+#[test]
+fn woven_round_things_keep_their_stitches_where_two_sides_meet() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    // The height of the weave, drawn as light. The camera looks at the line where the side along x meets the one along y.
+    let script = r##"
+mat = surface("fabric")
+nodes, links = mat.node_tree.nodes, mat.node_tree.links
+shader = nodes["Principled BSDF"]
+for node in nodes:
+    if node.type == "TEX_WAVE":
+        node.inputs["Scale"].default_value = 6
+glow = nodes.new("ShaderNodeEmission")
+links.new(shader.inputs["Normal"].links[0].from_node.inputs["Height"].links[0].from_socket, glow.inputs["Color"])
+links.new(glow.outputs[0], nodes["Material Output"].inputs["Surface"])
+shape("sphere", size=1, material=mat)
+camera((4, -4, 0), (0, 0, 0), lens=180)
+"##;
+    fs::write(file("woven.py"), script).unwrap();
+    ok(&["3d", "render", &file("woven.py"), &file("woven.png"), "--width", "400", "--height", "400", "--samples", "32"]);
+    let ball = image::open(file("woven.png")).unwrap().to_luma8();
+    // How much the light changes from one pixel to the next across a strip 40 pixels wide.
+    let stitches = |left: u32| {
+        let light = |x: u32, y: u32| f64::from(ball.get_pixel(x, y).0[0]);
+        let places = (130..270).flat_map(|y| (left..left + 40).map(move |x| (x, y)));
+        places.map(|(x, y)| (light(x + 1, y) - light(x, y)).abs()).sum::<f64>() / (140.0 * 40.0)
+    };
+    let (middle, sides) = (stitches(180), (stitches(110) + stitches(250)) / 2.0);
+    assert!(middle > 0.6 * sides, "the stitches run together in the middle: {middle:.2} there, {sides:.2} beside it");
 }
 
 #[test]
