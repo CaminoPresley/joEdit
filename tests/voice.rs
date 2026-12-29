@@ -263,6 +263,24 @@ fn stems_separates_a_voice_from_drums() {
 }
 
 #[test]
+fn stems_run_on_the_processor_when_it_is_not_certain_which_card_has_the_memory() {
+    if !cfg!(windows) || !has_model("stems") {
+        return skip("needs Windows and the stems model");
+    }
+    // nvidia-smi names a big card first and a small one after it: which one the model would run on is not known.
+    let folder = DIR.join("two-cards");
+    std::fs::create_dir_all(&folder).unwrap();
+    // Windows looks for a program beside the one that starts it first.
+    std::fs::copy(env!("CARGO_BIN_EXE_fake-program"), folder.join("nvidia-smi.exe")).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_joedit"), folder.join("joedit.exe")).unwrap();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=1", "-ac", "2", &file("second.wav")]);
+    let cards = "NVIDIA Big, 24576, 24000\nNVIDIA Small, 4096, 4000";
+    let run = std::process::Command::new(folder.join("joedit.exe")).args(["voice", "stems", &file("second.wav"), &file("two-cards-stems")]).env("JOEDIT_HOME", lib()).env("NVIDIA_SMI", cards).output().unwrap();
+    let said = String::from_utf8_lossy(&run.stdout);
+    assert!(said.contains(r#""device":"cpu""#), "{said} {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
 fn stems_gives_four_stems_that_follow_the_music_across_pieces() {
     if !has_model("stems") {
         return skip("stems model not installed");

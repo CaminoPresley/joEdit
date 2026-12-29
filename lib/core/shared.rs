@@ -3446,6 +3446,9 @@ pub struct Hardware {
     #[serde(rename = "freeVramGB", skip_serializing_if = "Option::is_none")]
     pub free_vram_gb: Option<f64>,
     pub unified: bool,
+    /// How many NVIDIA cards there are; gpu and vram_gb are the first one's.
+    #[serde(skip)]
+    pub cards: usize,
     #[serde(rename = "ramGB")]
     pub ram_gb: f64,
     #[serde(rename = "freeRamGB", skip_serializing_if = "Option::is_none")]
@@ -3475,20 +3478,19 @@ fn find_hardware() -> Hardware {
     let disk = disks.list().iter().filter(|d| lib.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len());
     let disk_free_gb = gb(disk.map(|d| d.available_space()).unwrap_or(0) as f64);
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Hardware { gpu: "Apple Silicon".into(), vram_gb: ram_gb, free_vram_gb: None, unified: true, ram_gb, free_ram_gb, disk_free_gb };
+        return Hardware { gpu: "Apple Silicon".into(), vram_gb: ram_gb, free_vram_gb: None, unified: true, cards: 0, ram_gb, free_ram_gb, disk_free_gb };
     }
     // NVIDIA: "NVIDIA GeForce RTX 4060, 8188, 7421" (name, total MiB, free MiB) for the first GPU.
-    let line = run("nvidia-smi", &["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
-        .map(|text| text.trim().lines().next().unwrap_or("").to_string())
-        .unwrap_or_default(); // no NVIDIA GPU (or its driver)
-    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    let list = run("nvidia-smi", &["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]).unwrap_or_default(); // empty: no NVIDIA GPU (or its driver)
+    let cards = list.trim().lines().count();
+    let parts: Vec<&str> = list.trim().lines().next().unwrap_or("").split(',').map(str::trim).collect();
     let total = js_number(parts.get(1).copied().unwrap_or(""));
     if !parts[0].is_empty() && total > 0.0 {
         let free = js_number(parts.get(2).copied().unwrap_or(""));
         let mib = 1024f64.powi(2);
-        return Hardware { gpu: parts[0].into(), vram_gb: gb(total * mib), free_vram_gb: Some(gb(free * mib)), unified: false, ram_gb, free_ram_gb, disk_free_gb };
+        return Hardware { gpu: parts[0].into(), vram_gb: gb(total * mib), free_vram_gb: Some(gb(free * mib)), unified: false, cards, ram_gb, free_ram_gb, disk_free_gb };
     }
-    Hardware { gpu: "none found".into(), vram_gb: 0.0, free_vram_gb: None, unified: false, ram_gb, free_ram_gb, disk_free_gb }
+    Hardware { gpu: "none found".into(), vram_gb: 0.0, free_vram_gb: None, unified: false, cards: 0, ram_gb, free_ram_gb, disk_free_gb }
 }
 
 /// How to install uv on this system.
@@ -4145,7 +4147,9 @@ pub fn ai_device() -> &'static str {
 
 // True when a model file is to run on the GPU, if ONNX Runtime can use it (onnx_gpu).
 fn for_gpu(name: &str, file: &str) -> bool {
-    let nvidia = || cfg!(windows) && NVIDIA_GPU_MODELS.contains(&(name, file)) && (name != "stems" || hardware().vram_gb >= 6.0);
+    // With several cards it is not certain that the memory looked at is that of the card it would run on.
+    let fits = || hardware().cards == 1 && hardware().vram_gb >= 6.0;
+    let nvidia = || cfg!(windows) && NVIDIA_GPU_MODELS.contains(&(name, file)) && (name != "stems" || fits());
     !ONNX_GPU_OFF.load(std::sync::atomic::Ordering::Relaxed) && (GPU_MODELS.contains(&(name, file)) || nvidia())
 }
 
@@ -4158,7 +4162,7 @@ pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Sess
         let environment = onnx_environment()?;
         let builder = || ort::session::Session::builder(&environment).map_err(|e| anyhow!("{e}"));
         if for_gpu(name, file) && onnx_gpu(&environment) {
-            let gpu = environment.devices().filter(is_onnx_gpu).take(1);
+            let gpu = environment.devices().filter(is_gpu_plugin).take(1);
             // A GPU that cannot load it is no reason to stop: the CPU can.
             if let Ok(session) = builder()?.with_devices(gpu, None).map_err(|e| anyhow!("{e}")).and_then(|mut b| b.commit_from_file(&path).map_err(|e| anyhow!("{e}"))) {
                 ONNX_GPU_USED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4176,13 +4180,14 @@ pub fn onnx_model(name: &str, file: &str) -> Result<Arc<Mutex<ort::session::Sess
     })
 }
 
-// The graphics chips AI models run on: on Windows only NVIDIA's cards, the ones measured there.
-fn is_onnx_gpu(device: &ort::device::Device) -> bool {
-    device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider") && (!cfg!(windows) || device.hardware_device().vendor().is_ok_and(|vendor| vendor.to_uppercase().contains("NVIDIA")))
+// A graphics chip that ONNX Runtime's GPU plug-in can use.
+fn is_gpu_plugin(device: &ort::device::Device) -> bool {
+    device.ep().is_ok_and(|ep| ep == "WebGpuExecutionProvider")
 }
 
 // True when AI models can run on this computer's GPU: ONNX Runtime's GPU plug-in is there, loads (once per run) and
-// finds one.
+// finds one. On Windows it has to be an NVIDIA card, the kind measured there, and the only chip: with several, the plug-in
+// may work on another one than it was asked to.
 fn onnx_gpu(environment: &ort::environment::Environment) -> bool {
     static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *READY.get_or_init(|| {
@@ -4192,7 +4197,11 @@ fn onnx_gpu(environment: &ort::environment::Environment) -> bool {
             return false;
         }
         without_stderr(|| environment.register_ep_library("webgpu", dunce::simplified(&library)).is_ok())
-            && environment.devices().any(|device| is_onnx_gpu(&device))
+            && {
+                let chips: Vec<_> = environment.devices().filter(is_gpu_plugin).collect();
+                let nvidia = |device: &ort::device::Device| device.hardware_device().vendor().is_ok_and(|vendor| vendor.to_uppercase().contains("NVIDIA"));
+                if cfg!(windows) { chips.len() == 1 && nvidia(&chips[0]) } else { !chips.is_empty() }
+            }
     })
 }
 

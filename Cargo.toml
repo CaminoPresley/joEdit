@@ -18,10 +18,10 @@ path = "lib/joedit.rs"
 test = false
 doctest = false
 
-# An ffmpeg that goes wrong, for the tests.
+# A program that stands in for others in the tests (an ffmpeg that goes wrong, nvidia-smi).
 [[bin]]
-name = "bad-ffmpeg"
-path = "tests/common/bad_ffmpeg.rs"
+name = "fake-program"
+path = "tests/common/fake_program.rs"
 test = false
 doctest = false
 

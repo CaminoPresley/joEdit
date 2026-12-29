@@ -51,7 +51,7 @@ pub fn cli_with(args: &[&str], env: &[(&str, &str)]) -> Run {
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 
-/// A joEdit folder whose ffmpeg is tests/common/bad_ffmpeg.rs. models: folders in .models it needs, where they are there.
+/// A joEdit folder whose ffmpeg is tests/common/fake_program.rs. models: folders in .models it needs, where they are there.
 pub struct BadFfmpeg {
     home: PathBuf,
 }
@@ -62,7 +62,7 @@ impl BadFfmpeg {
         let programs = home.join("libs").join("ffmpeg");
         std::fs::create_dir_all(&programs).expect("folder");
         let exe = |name: &str| programs.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        link(Path::new(env!("CARGO_BIN_EXE_bad-ffmpeg")), &exe("ffmpeg"));
+        link(Path::new(env!("CARGO_BIN_EXE_fake-program")), &exe("ffmpeg"));
         link(Path::new(joedit::core::shared::FFPROBE.as_str()), &exe("ffprobe"));
         let links = [(LIB.join("libs"), home.join("libs"), &["onnxruntime"][..]), (LIB.join(".models"), home.join(".models"), models)];
         for (from, to, names) in links {
@@ -73,7 +73,7 @@ impl BadFfmpeg {
         BadFfmpeg { home }
     }
 
-    /// Run joEdit with it. what: BAD_FFMPEG (see bad_ffmpeg.rs).
+    /// Run joEdit with it. what: BAD_FFMPEG (see fake_program.rs).
     pub fn cli(&self, what: &str, args: &[&str]) -> Run {
         cli_with(args, &[("JOEDIT_HOME", &self.home.to_string_lossy()), ("GOOD_FFMPEG", FFMPEG.as_str()), ("BAD_FFMPEG", what)])
     }
