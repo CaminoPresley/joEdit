@@ -6913,8 +6913,25 @@ pub fn instruments() -> Result<Answer> {
 
 // ---------- Songs (song pack, ACE-Step 1.5) ----------
 
-/// The song pack's models.
-pub const SONG_MODELS: &[&str] = &["turbo", "sft", "base", "xl"];
+/// The song pack's models, each with its folder in the pack's checkpoints (as in packs/song/run.py).
+pub const SONG_MODELS: &[(&str, &str)] = &[("turbo", "acestep-v15-turbo"), ("sft", "acestep-v15-sft"), ("base", "acestep-v15-base"), ("xl", "acestep-v15-xl-sft")];
+
+/// The longest song in seconds: what ACE-Step makes.
+pub const LONGEST_SONG: f64 = 600.0;
+
+/// The song to ask for a film of `seconds`. One longer than the longest song repeats its music: that is made short enough
+/// to get an ending (song_length), so there is no silence before it comes again.
+pub fn film_song(seconds: f64) -> f64 {
+    if seconds > LONGEST_SONG { 580.0 } else { seconds }
+}
+
+/// How long a song is made for the seconds asked: 3 s and a fiftieth longer. ACE-Step takes the length
+/// it is told for the whole recording: its plan of a song closes with silence, usually 2 to 4 s of it (0 to 9 s in 48
+/// songs, longer in long ones). So about half of the songs end by themselves close to the length asked for; end_at
+/// fades the others out there.
+fn song_length(seconds: f64) -> f64 {
+    (seconds + 3.0 + seconds / 50.0).round()
+}
 
 /// Options for song, sing, repaint and produce (lyrics: the words themselves, not a file).
 #[derive(Debug, Clone, Default)]
@@ -6949,8 +6966,13 @@ fn genre_tempo(prompt: &str) -> Option<f64> {
 // The song pack's arguments that every task shares.
 fn song_args(folder: &Path, prompt: &str, options: &SongOptions) -> Result<Vec<String>> {
     let model = options.model.as_deref().unwrap_or("");
-    if !model.is_empty() && !SONG_MODELS.contains(&model) {
-        bail!("--model must be one of: {}", SONG_MODELS.join(", "));
+    let Some((name, weights)) = SONG_MODELS.iter().find(|(name, _)| *name == model || model.is_empty()) else {
+        bail!("--model must be one of: {}", SONG_MODELS.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", "));
+    };
+    // Said here, before the pack loads its models to find out.
+    if is_pack_installed("song") && !PACK_ENVIRONMENTS.join("song").join("checkpoints").join(weights).exists() {
+        let extra = if *name == "turbo" { String::new() } else { format!(" --extra {name}") };
+        bail!("The \"{name}\" song model is not installed. Run: {CLI} install song{extra}");
     }
     let most = if model.is_empty() || model == "turbo" { 20.0 } else { 100.0 };
     if options.steps.is_some_and(|s| !(s.fract() == 0.0 && s >= 1.0 && s <= most)) {
@@ -6961,7 +6983,7 @@ fn song_args(folder: &Path, prompt: &str, options: &SongOptions) -> Result<Vec<S
         args.extend(strings!["--lyrics", lyrics]);
     }
     if let Some(bpm) = options.bpm.filter(|b| *b != 0.0) {
-        args.extend(strings!["--bpm", js(bpm)]);
+        args.extend(strings!["--bpm", js(bpm.round())]); // (ACE-Step takes whole numbers)
     }
     if let Some(steps) = options.steps.filter(|s| *s != 0.0) {
         args.extend(strings!["--steps", js(steps)]);
@@ -7012,48 +7034,118 @@ fn take_file(output: &str, n: usize) -> String {
 
 // Make `takes` versions (seeds seed, seed+1, … or random ones). With more than one, every take is kept next to the
 // output (song-take1.wav …) with what review hears in it, for the agent to listen and choose; the output is the take
-// with the fewest problems review names (mix first, then music; the first take wins a tie): a named rule, not a score.
-// make(seed) runs one take and returns the pack's result with its file; finish(file, path) writes a take to a path.
+// with music to its end and the fewest problems review names (mix first, then music; the first take wins a tie): a named
+// rule, not a score.
+// make(seed) runs one take and returns the pack's result with its file, and with what to warn of if this take is the
+// output ("silence"); finish(file, path) writes a take to a path.
 fn best_take(takes: f64, seed: Option<f64>, output: &str, mut make: impl FnMut(Option<f64>) -> Result<Value>, finish: impl Fn(&str, &str) -> Result<()>) -> Result<Value> {
     if !(takes.fract() == 0.0 && (1.0..=8.0).contains(&takes)) {
         bail!("--takes is 1 to 8.");
     }
-    let mut heard: Vec<(Value, String, Value, Value)> = Vec::new(); // seed, kept file, review, result
+    let mut heard: Vec<(Value, String, Value, Value, Option<String>)> = Vec::new(); // seed, kept file, review, result, silence
     for n in 0..takes as usize {
         let mut result = make(seed.map(|s| s + n as f64))?;
         let file = match result.as_object_mut().and_then(|r| r.shift_remove("file")) {
             Some(Value::String(file)) => file,
             _ => bail!("The song pack did not say which file it made."),
         };
+        let silence = result.as_object_mut().and_then(|r| r.shift_remove("silence")).and_then(|text| text.as_str().map(String::from));
         if takes == 1.0 {
             finish(&file, output)?;
+            silence.iter().for_each(|text| warn(text));
             return Ok(result);
         }
         let kept = take_file(output, n + 1);
         finish(&file, &kept)?;
         let heard_in = Value::Object(review(&kept, None, None, None)?);
-        heard.push((result["seed"].clone(), kept, heard_in, result));
+        heard.push((result["seed"].clone(), kept, heard_in, result, silence));
     }
     let problems = |review: &Value, area: &str| -> Vec<Value> { review[area]["issues"].as_array().into_iter().flatten().map(|i| i["problem"].clone()).collect() };
-    let rank = |review: &Value| (problems(review, "mix").len(), problems(review, "music").len());
+    let rank = |take: &(Value, String, Value, Value, Option<String>)| (take.4.is_some(), problems(&take.2, "mix").len(), problems(&take.2, "music").len());
     let mut best = 0;
     for (k, take) in heard.iter().enumerate() {
-        if rank(&take.2) < rank(&heard[best].2) {
+        if rank(take) < rank(&heard[best]) {
             best = k;
         }
     }
     std::fs::copy(&heard[best].1, output)?;
+    heard[best].4.iter().for_each(|text| warn(text));
     let mut result = heard[best].3.clone();
-    result["takes"] = Value::Array(heard.iter().map(|(seed, file, review, _)| json!({ "seed": seed, "file": file, "mix": problems(review, "mix"), "music": problems(review, "music") })).collect());
+    result["takes"] = Value::Array(heard.iter().map(|(seed, file, review, _, silence)| {
+        let music: Vec<Value> = silence.iter().map(|text| json!(text)).chain(problems(review, "music")).collect();
+        json!({ "seed": seed, "file": file, "mix": problems(review, "mix"), "music": music })
+    }).collect());
     result["kept"] = heard[best].0.clone();
-    result["choose"] = json!("Every take is saved: listen to them and copy the one you like over the output. The output is the take with the fewest problems review names (mix, then music), not a judgement of which sounds best.");
+    result["choose"] = json!("Every take is saved: listen to them and copy the one you like over the output. The output is the take with music to its end and the fewest problems review names (mix, then music), not a judgement of which sounds best.");
     Ok(result)
+}
+
+/// Music that was made longer than asked, cut to exactly `seconds` with an ending. Where it has ended by itself, its last
+/// ring only gets a short fade. Where it still plays, it fades out: for as long as it would have gone on, at most a tenth
+/// of the song (1 to 4 s).
+/// Answers how it ends, and how many seconds of silence follow it.
+pub fn end_at(made: &str, output: &str, seconds: f64) -> Result<(String, f64)> {
+    let rate = f64::from(RATE);
+    let mut sound = sound::decode(made, 0.0, None)?;
+    let length = (seconds * rate).round() as usize;
+    let mut audible = sound.clone(); // (a low rumble after the end is not music)
+    eq(&mut audible, &[("highpass", 100.0, 0.7, 0.0)]);
+    let song = rms(&stretch(&audible, 0, length));
+    // The last moment (a twentieth of a second) that is less than `under` dB quieter than the song, before the sample `to`.
+    let block = (0.05 * rate) as usize;
+    let last_over = |under: f64, to: usize| {
+        let blocks = to.min(audible.first().map_or(0, Vec::len)).div_ceil(block);
+        let last = (0..blocks).rev().find(|n| rms(&stretch(&audible, n * block, ((n + 1) * block).min(to))) > song * 10f64.powf(-under / 20.0));
+        last.map_or(0.0, |n| (n + 1) as f64 * 0.05)
+    };
+    let silent = (seconds - last_over(30.0, length)).max(0.0);
+    // How long the music goes on. What comes after a silence that is kept is not its ending.
+    let playing = last_over(12.0, if silent > 1.0 { length } else { usize::MAX });
+    let fade = (playing - seconds).clamp(0.5, (seconds / 10.0).clamp(1.0, 4.0)).min(seconds);
+    let start = length - (fade * rate) as usize;
+    for channel in sound.iter_mut() {
+        channel.resize(length, 0.0);
+        for (n, v) in channel[start..].iter_mut().enumerate() {
+            *v *= (0.5 + 0.5 * (std::f64::consts::PI * n as f64 / (length - start) as f64).cos()) as f32;
+        }
+    }
+    sound::save_sound(&sound, output)?;
+    let ending = if playing <= seconds { "by itself".into() } else { format!("faded out over the last {} s", js(round_to(fade, 1))) };
+    Ok((ending, silent))
 }
 
 // The real length of what was made (the pack only knows what it was asked for).
 fn with_duration(mut result: Value, output: &str) -> Result<Value> {
     result["duration"] = json!(round(sound::info(output)?.duration));
     Ok(result)
+}
+
+// A take of the song pack with music for all of `seconds`: make(length, seed) makes it longer, end_at ends it. When the
+// music is over more than a second early all the same (1 song in 7), it is made once more, that much longer. `most` is
+// the longest it can make.
+fn ended_take(folder: &Path, seconds: f64, most: f64, seed: Option<f64>, make: impl Fn(f64, Option<f64>) -> Result<Value>) -> Result<Value> {
+    let ended = file_in(folder, &format!("ended-{}.wav", random_id(6)));
+    let end = |take: &mut Value| -> Result<f64> {
+        let (ending, silent) = end_at(take["file"].as_str().unwrap_or_default(), &ended, seconds)?;
+        take["ending"] = json!(ending);
+        take["file"] = json!(ended);
+        Ok(silent)
+    };
+    let length = song_length(seconds).min(most);
+    let mut take = make(length, seed)?;
+    let mut silent = end(&mut take)?;
+    let longer = (length + silent + 5.0).ceil().min(most);
+    if silent > 1.0 && longer > length {
+        eprintln!("The music was over {} s too early: making it once more, longer.", js(round(silent)));
+        let first = take["seconds"].as_f64().unwrap_or(0.0);
+        take = make(longer, take["seed"].as_f64())?;
+        take["seconds"] = json!(round_to(first + take["seconds"].as_f64().unwrap_or(0.0), 1));
+        silent = end(&mut take)?;
+    }
+    if silent > 1.0 {
+        take["silence"] = json!(format!("The music is over at {} s: the last {} s are silent. Take another --seed.", js(round(seconds - silent)), js(round(silent))));
+    }
+    Ok(take)
 }
 
 /// A whole song (with singing if there are lyrics) from a description (song pack). Answers the pack's result
@@ -7065,17 +7157,19 @@ pub fn song(output: &str, prompt: &str, options: &SongOptions) -> Result<Answer>
         bail!("Describe the music with --prompt, e.g. --prompt \"upbeat indie pop, female vocals, guitar\".");
     }
     let mut options = options.clone();
-    if options.bpm.is_none() {
-        options.bpm = genre_tempo(prompt);
+    options.bpm = options.bpm.or_else(|| genre_tempo(prompt)).map(f64::round);
+    let seconds = options.duration.unwrap_or(30.0);
+    if !(1.0..=LONGEST_SONG).contains(&seconds) {
+        bail!("--duration is 1 to 600 seconds.");
     }
     with_temp_dir(|folder| {
-        let mut args = song_args(folder, prompt, &options)?;
-        args.extend(strings!["--duration", js(options.duration.unwrap_or(30.0))]);
+        let args = song_args(folder, prompt, &options)?;
+        let make = |length: f64, seed| run_pack("song", &with_seed(&[args.as_slice(), &strings!["--duration", js(length)]].concat(), seed));
         let result = best_take(
             options.takes.unwrap_or(1.0),
             options.seed,
             output,
-            |seed| run_pack("song", &with_seed(&args, seed)),
+            |seed| ended_take(folder, seconds, LONGEST_SONG, seed, make),
             |file, to| sound::normalize(file, to).map(|_| ()),
         )?;
         let mut result = with_duration(result, output)?;
@@ -7145,16 +7239,19 @@ pub fn repaint(input: &str, output: &str, start: f64, end: f64, prompt: &str, op
         bail!("--start is after the end of the song ({} s).", js(round(length)));
     }
     let end = end.min(length);
+    // A new part that ends the song is made a little longer and ended there, as a whole song is.
+    let last = end > length - 0.25;
     with_temp_dir(|folder| {
         let source = file_in(folder, "source.wav");
         sound::normalize(input, &source)?;
         let mut args = song_args(folder, prompt, options)?;
-        args.extend(strings!["--task", "repaint", "--source", &source, "--start", js(start), "--end", js(end), "--duration", js(round(length))]);
+        args.extend(strings!["--task", "repaint", "--source", &source, "--start", js(start), "--duration", js(round(length))]);
+        let make = |end: f64, seed| run_pack("song", &with_seed(&[args.as_slice(), &strings!["--end", js(end)]].concat(), seed));
         let result = best_take(
             options.takes.unwrap_or(1.0),
             options.seed,
             output,
-            |seed| run_pack("song", &with_seed(&args, seed)),
+            |seed| if last { ended_take(folder, length, f64::INFINITY, seed, make) } else { make(end, seed) },
             |file, to| splice(input, &source, file, start, end, to),
         )?;
         answer(with_duration(result, output)?)
@@ -7229,6 +7326,9 @@ pub fn produce(input: &str, output: &str, prompt: &str, options: &SongOptions) -
         bail!("--strength is 0 to 1 (how closely it keeps the source).");
     }
     let length = sound::info(input)?.duration;
+    if length > LONGEST_SONG {
+        bail!("produce takes a track of at most {LONGEST_SONG} s, and this one has {} s. Trim it first (sound trim), or produce it in parts.", js(round(length)));
+    }
     with_temp_dir(|folder| {
         let source = file_in(folder, "source.wav");
         sound::normalize(input, &source)?;
@@ -7238,7 +7338,14 @@ pub fn produce(input: &str, output: &str, prompt: &str, options: &SongOptions) -
             options.takes.unwrap_or(1.0),
             options.seed,
             output,
-            |seed| run_pack("song", &with_seed(&args, seed)),
+            |seed| {
+                // The pack makes whole steps of 0.04 s: the length is the track's own again.
+                let mut take = run_pack("song", &with_seed(&args, seed))?;
+                let whole = file_in(folder, &format!("whole-{}.wav", js_value(&take["seed"])));
+                ffmpeg(&strings!["-i", take["file"].as_str().unwrap_or_default(), "-af", format!("apad,atrim=0:{length}"), "-c:a", "pcm_f32le", &whole])?;
+                take["file"] = json!(whole);
+                Ok(take)
+            },
             |file, to| sound::normalize(file, to).map(|_| ()),
         )?;
         answer(with_duration(result, output)?)

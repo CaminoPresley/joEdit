@@ -2046,15 +2046,16 @@ impl Project {
         Ok(Some(name))
     }
 
-    // The music's file, at least `seconds` long.
+    // The music's file, made for a film of `seconds`.
     fn music_file(&mut self, seconds: f64, engines: &Engines) -> Result<Option<String>> {
         let Some(music) = self.film.sound.music.clone() else { return Ok(None) };
         if let Some(file) = music.file {
             return Ok(Path::new(&self.path(&file)).is_file().then_some(file));
         }
+        let asked = music::film_song(seconds);
         let (recipe, engine) = match (&music.score, &music.prompt) {
             (Some(score), _) => (fingerprint(&read_json(&self.path(score))?), "score"),
-            (None, Some(prompt)) if installed(&(engines.can_music)()) => (fingerprint(&json!([prompt, (seconds / 10.0).ceil()])), "song model"),
+            (None, Some(prompt)) if installed(&(engines.can_music)()) => (fingerprint(&json!([prompt, (asked / 10.0).ceil()])), "song model"),
             _ => return Ok(None),
         };
         if let Some(made) = self.state.sounds.get(&recipe).filter(|made| Path::new(&self.path(&made.file)).is_file()) {
@@ -2072,7 +2073,7 @@ impl Project {
                 music::compose(&self.path(score), &file, None)?;
             }
             (None, Some(prompt)) => {
-                (engines.music)(&file, prompt, ((seconds / 10.0).ceil() * 10.0).max(20.0))?;
+                (engines.music)(&file, prompt, ((asked / 10.0).ceil() * 10.0).max(20.0))?;
             }
             _ => return Ok(None),
         }

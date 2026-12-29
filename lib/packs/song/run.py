@@ -60,7 +60,7 @@ CHECKPOINTS = os.environ["ACESTEP_CHECKPOINTS_DIR"]
 
 def load(downloading=False):
     import torch
-    from acestep.gpu_config import find_best_lm_model_on_disk, get_gpu_config, resolve_lm_backend
+    from acestep.gpu_config import find_best_lm_model_on_disk, get_global_gpu_config, get_gpu_config, resolve_lm_backend
     from acestep.handler import AceStepHandler
     from acestep.llm_inference import LLMHandler
 
@@ -81,6 +81,9 @@ def load(downloading=False):
               "offload": offload, "offload_dit": gpu.offload_dit_to_cpu_default, "tier": gpu.tier, "device": device,
               "turns": joedit_pack.Turns() if offload and device == "cuda" else None}
     load_quickly()
+    # On all but the biggest cards ACE-Step stops planning a song after 8 minutes, and the rest of a longer one is silent.
+    # (By its own notes the length hardly changes what a song takes of the card.)
+    get_global_gpu_config().max_duration_with_lm = 600
     # The music model first: loading it takes more memory than keeping it does.
     use_model(models, "turbo")
     if lm_model:
@@ -206,33 +209,34 @@ def light_handler():
     return LightHandler()
 
 
+def drop_model(models):
+    """Free the music model's memory."""
+    import gc
+    import torch
+
+    models["model"] = models["dit"].model = models["dit"].mlx_decoder = None
+    gc.collect()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
 def use_model(models, name):
     """Load this music model (one at a time: switching swaps it, the language model stays)."""
     if models["model"] == name:
         return
     if not os.path.isdir(os.path.join(CHECKPOINTS, MODELS[name])):
-        raise ValueError(f'The "{name}" song model is not installed. Run: joedit install song --extra {name}')
+        raise SystemExit(f'The "{name}" song model is not installed. Run: joedit install song --extra {name}')
     # Free the model in use first (ACE-Step only does this on NVIDIA), so two never share the memory.
     if models["model"]:
-        import gc
-        import torch
-        dit = models["dit"]
-        dit.model = None
-        dit.mlx_decoder = None
-        models["model"] = None
-        gc.collect()
-        if torch.backends.mps.is_available():
-            torch.mps.empty_cache()
+        drop_model(models)
     status, ok = models["dit"].initialize_service(
         project_root=home, config_path=MODELS[name], device="auto",
         offload_to_cpu=models["offload"], offload_dit_to_cpu=models["offload_dit"],
     )
+    if not ok:  # what did load must not stay; the next request loads its own model
+        drop_model(models)
     if not ok and "out of memory" in status:
-        # The worker stays usable: the next request loads its own model.
-        models["dit"].model = None
-        import gc
-        gc.collect()
-        raise ValueError(f'The "{name}" song model does not fit in this computer\'s free memory '
+        raise SystemExit(f'The "{name}" song model does not fit in this computer\'s free memory '
                          "(xl needs about 10 GB for itself). "
                          "Use --model turbo or sft, or close other programs.")
     if not ok:
@@ -283,10 +287,10 @@ def seed_everything(seed, device):
 
 
 def instrumental_form(duration):
-    """Section tags for an instrumental of this length: a form for the model to follow."""
-    if duration < 25:
+    """Section tags for an instrumental of this length (joEdit asks for about 4 s more than the song gets): a form for the model to follow."""
+    if duration < 28:
         return "[Instrumental]"
-    parts = ["Intro", "Verse", "Chorus", "Outro"] if duration < 50 else ["Intro", "Verse", "Chorus", "Verse", "Chorus", "Bridge", "Chorus", "Outro"]
+    parts = ["Intro", "Verse", "Chorus", "Outro"] if duration < 54 else ["Intro", "Verse", "Chorus", "Verse", "Chorus", "Bridge", "Chorus", "Outro"]
     return "\n\n".join(f"[{part}]\n[Instrumental]" for part in parts)
 
 
@@ -296,9 +300,9 @@ def make(models, args, progress):
 
     name = args.model or ("base" if args.task == "sing" else "turbo")
     if args.task == "sing" and name != "base":
-        raise ValueError("sing uses the base model (the only one that adds a track to existing music).")
+        raise SystemExit("sing uses the base model (the only one that adds a track to existing music).")
     if args.task != "song" and not args.source:
-        raise ValueError(f"{args.task} needs --source (the music to work on).")
+        raise SystemExit(f"{args.task} needs --source (the music to work on).")
     if models["model"] != name:
         progress(phase=f"loading the {name} model")
         use_model(models, name)

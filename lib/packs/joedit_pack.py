@@ -6,6 +6,8 @@
 #   load()                        loads the models; returns whatever make() needs
 #   make(models, args, progress)  does one job and returns its result (a dict). It may call
 #                                 progress(step, total) or progress(phase="...") now and then.
+#                                 A request it can't do (a model that is not installed, a wrong setting) is refused with
+#                                 raise SystemExit("why"): the worker stays. Any other error is a crash, and ends it.
 #
 # run.py then works three ways:
 #   python run.py --download        install the models
@@ -433,6 +435,7 @@ def _requester_gone(path):
 
 def _serve(pack, parser, load, make):
     os.makedirs(QUEUE, exist_ok=True)
+    parser.error = sys.exit  # what is wrong with a job's arguments is its answer
     me = os.path.join(PACKS, pack, "worker.json")
     # One worker per pack: the one that holds worker.lock. (While this one starts, joEdit's file names only the "starter".)
     worker_lock = _take_worker_lock(pack)
@@ -507,8 +510,8 @@ def _do(make, models, parser, request, base, load_seconds):
         outcome = {"ok": True, "result": result}
     except Cancelled:
         outcome = None  # whoever asked has stopped waiting: no answer to leave behind
-    except SystemExit as error:  # run.py stops with a message, or argparse rejects the arguments
-        outcome = {"ok": False, "error": str(error) if not isinstance(error.code, int) else "the pack refused its arguments (see .packs/worker.log)"}
+    except SystemExit as error:  # run.py or argparse refuses the request
+        outcome = {"ok": False, "error": str(error)}
     except BaseException as error:
         traceback.print_exc()
         outcome = {"ok": False, "error": f"{type(error).__name__}: {error}"}
