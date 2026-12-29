@@ -7,7 +7,7 @@ joedit look find rushes --query "hands tying a rope" --top 5 --sheet found.png
 joedit listen find rushes/harbour.mp4 --query "laughter"
 joedit look watch rushes/a.mp4                     one clip in detail (listen hear does the same for its sound)
 ```
-The index uses whatever AI models are installed: `whisper` for speech, `vision` to search by meaning, `objects`, `faces`, `read`,
+The index uses whatever AI models are installed: `speech` for what is said, `vision` to search by meaning, `objects`, `faces`, `read`,
 `sounds`. Search scores only compare results within one search, so open the picture before you trust it.
 
 **Pull selects before you plan.** For each: file, in, out, why. Look for:

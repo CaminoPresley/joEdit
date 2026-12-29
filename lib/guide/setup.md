@@ -5,20 +5,20 @@
 `joedit install <name>`. Tell the user how big a download is, and ask before a large one. `install`, `setup` and `update` are the only commands that go online: after an install, everything runs offline.
 | For | Add |
 |---|---|
-| **a film from an idea** | `film`: all of `image`, `videogen` with `14b`, `song`, `sfx`, `expressive`, `talk`, `kokoro`, `depth`, `read`, `whisper`, `vision` and `instruments`, in one go: about 60 GB on a Mac, 95 GB with an NVIDIA GPU. What can't run here is named, and the rest goes on |
+| **a film from an idea** | `film`: all of `image`, `videogen` with `14b`, `song`, `sfx`, `expressive`, `talk`, `kokoro`, `depth`, `read`, `speech`, `vision` and `instruments`, in one go: about 60 GB on a Mac, 95 GB with an NVIDIA GPU. What can't run here is named, and the rest goes on |
 | edited video, films from footage and drawings, sound, podcasts, pictures, titles; looks, effects, transitions, particles | nothing more |
 | pictures from words and references, edits by instruction | `image` (FLUX.2 klein: 5 GB on a Mac, about 25 GB with NVIDIA). `--extra z-image` adds a model for candid photos from words alone; `--extra upscale` adds SeedVR2, the better enlarger for photos (Apple Silicon) |
 | clips from a still or from words | `videogen` (Wan 2.2: 14 GB on a Mac, 24 GB or more with NVIDIA), best with `--extra 14b` (21 GB more), which stays true to a still and can end on a chosen picture |
 | sound effects and ambience from words | `sfx` (4 GB, about half a minute a sound), or `stable-audio` (1.7 GB, seconds a sound, up to 2 minutes long, stereo; its licence has conditions) |
 | songs from words | `song` (about 10 GB) |
 | composed music | `instruments` |
-| captions, transcripts, cutting by what is said, filler removal | `whisper` (`whisper-tiny`, `whisper-small`, `whisper-turbo` for other speeds) |
+| captions, transcripts, cutting by what is said, filler removal | `speech` (880 MB with the `whisper` it brings; 25 European languages). Other languages: `whisper` alone is enough, `whisper-turbo` is better |
 | voice-overs; a voice that takes direction, laughs and speaks 7 languages | `kokoro` (330 MB); `expressive` (1.7 GB) |
 | a photo that speaks a recording, with consent | `talk` (195 MB) |
 | cloned voices, with consent | `clone` (brings `watermark`) |
 | cut-outs; depth and depth moves on photos | `cutout`; `depth` |
 | searching footage, tracking, reframing, blurring faces, reading text in pictures | `vision`, `objects`, `faces`, `read` |
-| searching and naming sounds; who speaks when | `sounds`; `speakers` |
+| searching and naming sounds; who speaks when; beats and bars of any music | `sounds`; `speakers`; `beats` |
 | splitting music into vocals, drums, bass and other | `stems` |
 | a voice out of rain, traffic, a crowd or music | `denoise` (15 MB) |
 | bigger pictures and video; smoother or slower motion | `upscaler` (Real-ESRGAN); `interpolator` (RIFE) |
@@ -28,7 +28,7 @@
 
 `image`, `videogen` and `song` are Python packs: they need `uv` (`doctor` says how to add it) and Apple Silicon or an NVIDIA GPU with 8 GB or more. Nothing else needs `uv`.
 
-- `joedit packs` lists everything with its licence, whether it is `installed`, and whether it is `supported` on this system. `joedit doctor` shows the whole computer: tools, memory, GPU, free disk, and the command for anything missing.
+- `joedit packs` lists everything with its licence (and `credit`: whom to name, where a licence asks for it), whether it is `installed`, and whether it is `supported` on this system. `joedit doctor` shows the whole computer: tools, memory, GPU, free disk, and the command for anything missing.
 - Models whose licence has conditions print their terms and wait for `--accept-licence`. Show the terms to the user: it is their agreement.
 - Models bring the add-on that runs them: `onnxruntime`, or `audio` (audio.cpp, for `sfx`, `stable-audio`, `expressive` and `talk`; there is none for Linux on ARM). Add-ons live in `libs/` (`ffmpeg`, `onnxruntime`, `audio`, `raylib`, `three`), models in `.models/`, assets in `.assets/`, packs in `.packs/`.
 

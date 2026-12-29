@@ -690,6 +690,26 @@ fn a_cancelled_stem_separation_stops_and_writes_nothing() {
 }
 
 #[test]
+fn the_models_that_ask_to_be_named_are_named_and_every_pinned_file_is_known_by_its_checksum() {
+    let listed = ok_json(&["packs"]);
+    for (name, model) in joedit::core::shared::AI_MODELS.iter() {
+        assert!(model.sums.is_empty() || model.sums.len() == model.files.len(), "{name}: one checksum per file");
+        if !model.license.contains("CC-BY") && !model.license.contains("CC BY") {
+            continue;
+        }
+        // The maker, the source, the licence and what was changed, in the program and in the README.
+        assert_eq!(model.sums.len(), model.files.len(), "{name}: its files are checked");
+        let shown = listed["models"].as_array().unwrap().iter().find(|m| m["name"] == *name).unwrap();
+        let credit = shown["credit"].as_str().unwrap_or_else(|| panic!("{name} has no credit: {shown}"));
+        for part in [" by ", "https://", "https://creativecommons.org/licenses/by/4.0/", "Changed: "] {
+            assert!(credit.contains(part), "{name}: \"{part}\" is missing in {credit}");
+        }
+        assert!(include_str!("../README.md").contains(credit.split(" by ").next().unwrap()), "{name} is not in the README");
+    }
+    assert!(joedit::core::shared::AI_MODELS["speech"].credit.is_some() && joedit::core::shared::AI_MODELS["speakers"].credit.is_some());
+}
+
+#[test]
 fn install_song_downloads_the_main_models_before_loading_them() {
     let Some(py) = pack_python("song") else { return skip("song pack not installed") };
     fs::create_dir_all(&*DIR).unwrap();

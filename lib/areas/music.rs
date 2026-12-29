@@ -6664,7 +6664,7 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
 
     // Harmony: the same short progression all the way through (the loop that makes music sound generated).
     if length >= 30.0
-        && let Ok(beats) = listen::beats(input, 4)
+        && let Ok(beats) = listen::beats(input, 0)
         && beats.downbeats.len() >= 16
     {
         let profiles = chroma(&mono, &beats.downbeats);

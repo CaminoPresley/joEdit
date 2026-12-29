@@ -288,6 +288,15 @@ fn index_logs_a_folder_of_footage_and_only_looks_again_at_files_that_changed() {
     assert!((log["clip.mp4"]["duration"].as_f64().unwrap() - 2.0).abs() < 0.1 && log["clip.mp4"]["lufs"].as_f64().unwrap() < 0.0);
     let again = ok_json(&["look", "index", &folder]);
     assert_eq!([&again["looked"], &again["reused"]], [0, 2]);
+    // Words an older joEdit heard are heard again; a picture has none.
+    let index_file = format!("{folder}/index.json");
+    let mut old: serde_json::Value = serde_json::from_str(&fs::read_to_string(&index_file).unwrap()).unwrap();
+    for name in ["card.png", "clip.mp4"] {
+        old["files"][name].as_object_mut().unwrap().remove("hearing");
+    }
+    fs::write(&index_file, old.to_string()).unwrap();
+    let heard = ok_json(&["look", "index", &folder]);
+    assert_eq!([&heard["looked"], &heard["reused"]], [1, 1]);
     // --only picks parts; asking for other parts looks again. Progress goes to stderr, the result to stdout.
     let cuts_file = format!("{folder}/cuts.json");
     let only = cli(&["look", "index", &folder, "--only", "cuts", "--output", &cuts_file]);

@@ -3261,7 +3261,7 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
     }
     let tracks = speech_tracks(movie);
     let stamps = tracks.iter().map(|t| Ok(json!({ "track": t, "file": file_stamp(&ctx.base, &t.file)? }))).collect::<Result<Vec<Value>>>()?;
-    let recipe = json!({ "sound": fingerprint(fs::read(scene_sound)?), "tracks": stamps, "length": length, "model": options.model, "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
+    let recipe = json!({ "sound": fingerprint(fs::read(scene_sound)?), "tracks": stamps, "length": length, "model": listen::hearing_model(options.model.as_deref().unwrap_or("")), "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
     let transcript = ctx.cache_file(&format!("words-{}.json", fingerprint(json_text(&recipe))));
     if words_of(&transcript).is_err() {
         let speech = ctx.temp_file("speech.wav");
@@ -3273,7 +3273,7 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
         if options.speakers == Some(true) {
             listen::speakers(&speech, &partial, &listen::SpeakersOptions { model: options.model.clone(), ..Default::default() })?;
         } else {
-            listen::transcribe(&speech, &partial, options.model.as_deref().unwrap_or("base"), "")?;
+            listen::transcribe(&speech, &partial, options.model.as_deref().unwrap_or(""), "")?;
         }
         move_into_place(&partial, &transcript, || words_of(&transcript).is_ok())?;
         forget_models(); // the pictures need the memory more
@@ -3641,7 +3641,8 @@ struct Spoken {
 
 // Speak the voice-over (cached like scenes).
 fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
-    let key = fingerprint(json_text(&spec.recipe()?));
+    // (With the model that hears its words, so words kept by an older joEdit are made again.)
+    let key = fingerprint(json_text(&json!([spec.recipe()?, listen::hearing_model("")])));
     let file = ctx.cache_file(&format!("voice-{key}.wav"));
     let words_file = ctx.cache_file(&format!("voice-{key}.json"));
     if !Path::new(&file).exists() || read_json(&words_file).is_err() {
@@ -3787,9 +3788,9 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         let beats = match (&movie.beat_sync, &backing) {
             (Some(BeatSync::On(true)), Some(backing)) => match &backing.beats {
                 Some(beats) => beats.clone(),
-                None => listen::beats(&backing.file, 4)?.beats,
+                None => listen::beats(&backing.file, 0)?.beats,
             },
-            (Some(BeatSync::File(sync)), _) => listen::beats(&path_from(&base, sync), 4)?.beats,
+            (Some(BeatSync::File(sync)), _) => listen::beats(&path_from(&base, sync), 0)?.beats,
             _ => Vec::new(),
         };
         let lengths = plan_times(&movie, &base, fps, &beats)?;
@@ -4106,7 +4107,7 @@ pub fn templates() -> [(&'static str, &'static str, Value); 6] {
             "short",
             "Vertical social video (9:16): hook title, two clips with a name tag, call to action, ducked music, karaoke captions",
             json!({
-                "notes": "Replace clip1.mp4, clip2.mp4 and music.mp3 with your files. Captions transcribe the sound (needs: install whisper).",
+                "notes": "Replace clip1.mp4, clip2.mp4 and music.mp3 with your files. Captions transcribe the sound (needs: install speech).",
                 "size": "1080x1920",
                 "fps": 30,
                 "look": "vivid",

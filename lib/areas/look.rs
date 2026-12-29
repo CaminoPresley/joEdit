@@ -1880,7 +1880,7 @@ fn index_file(file: &str, kind: &str, every: f64, cache: &Path, parts: &[String]
                 json!({ "skipped": "no speech heard (sounds model)" })
             } else {
                 let words = path_string(cache.join(format!("{}.words.json", base_name(file))));
-                let said = listen::transcribe(file, &words, "base", "")?;
+                let said = listen::transcribe(file, &words, "", "")?;
                 // One word alone over music or a tone is usually the speech model hearing things ("You").
                 if said.words < 2 {
                     json!({ "skipped": format!("too few words to trust (heard {})", json_text(&said.text.trim())) })
@@ -1933,6 +1933,7 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
     let resolved = resolve(folder);
     let all_parts = INDEX_PARTS.join(",");
     let parts_key = parts.join(",");
+    let hearing = crate::areas::listen::hearing_model(""); // words made by another model are heard again
     let mut files = Map::new();
     let mut looked = 0;
     for (n, name) in names.iter().enumerate() {
@@ -1944,6 +1945,7 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
             && old["modified"].as_f64() == Some(modified)
             && old["every"].as_f64() == Some(every)
             && old["parts"].as_str().unwrap_or(&all_parts) == parts_key
+            && (old["hearing"] == json!(hearing) || is_picture(&path) || !parts.iter().any(|part| part == "speech"))
         {
             files.insert(name.clone(), old.clone());
             continue;
@@ -1956,6 +1958,7 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         record.insert("modified".into(), json!(modified));
         record.insert("every".into(), json!(every));
         record.insert("parts".into(), json!(parts_key));
+        record.insert("hearing".into(), json!(hearing));
         let kind = if is_picture(&path) { "picture" } else if is_video(&path) { "video" } else { "sound" };
         match index_file(&path, kind, every, &cache, &parts, true) {
             Ok(entry) => record.extend(entry),
@@ -2716,7 +2719,7 @@ fn hear_film(input: &str, folder: &str) -> Result<Heard> {
     let mut words = Vec::new();
     if is_model_installed("whisper") && level.iter().any(|l| *l > -50.0) {
         let file = file_in(folder, "words.json");
-        match listen::transcribe(input, &file, "base", "") {
+        match listen::transcribe(input, &file, "", "") {
             Ok(_) => words = listen::transcript_words(&read_json(&file)?, &file)?,
             Err(error) => warn(&format!("the words were not heard: {error}")),
         }
@@ -3251,7 +3254,7 @@ pub fn review_cut(video: &str, shots: &[ReviewShot], folder: &str) -> Result<Val
         unseen.push("words on screen and shots held on purpose: give the plan (--shots) to have them checked".into());
     }
     if details.has_audio && !is_model_installed("whisper") {
-        unseen.push(format!("whether the voice is covered or cut: {CLI} install whisper hears the words"));
+        unseen.push(format!("whether the voice is covered or cut: {CLI} install speech hears the words"));
     }
     unseen.push("whether a stranger understands each shot, whether the right thing moves, hands and faces, lip sync, whether each sound fits what is seen, and whether the story lands: look at the pictures".into());
     Ok(json!({ "pictures": pictures, "faults": faults, "unseen": unseen }))
