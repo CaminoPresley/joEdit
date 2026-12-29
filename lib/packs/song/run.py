@@ -14,6 +14,7 @@
 # The models (several GB) download into checkpoints/ next to this pack's environment when it is installed;
 # `install song --extra sft,base,xl` adds the bigger models (JOEDIT_EXTRA).
 import argparse
+import contextlib
 import os
 import sys
 import warnings
@@ -72,6 +73,8 @@ def load(downloading=False):
     # vLLM is the fast engine on Linux NVIDIA; Windows has no vLLM, so it uses plain PyTorch ("pt"); Macs use MLX.
     backend = "pt" if sys.platform == "win32" else resolve_lm_backend(None, gpu)
 
+    turns = joedit_pack.Turns() if offload and torch.cuda.is_available() else None
+    load_quickly()
     llm = LLMHandler()
     if lm_model:
         status, ok = llm.initialize(
@@ -81,9 +84,51 @@ def load(downloading=False):
             raise SystemExit(f"ACE-Step language model failed to load: {status}")
     device = "mps" if apple else "cuda" if torch.cuda.is_available() else "cpu"
     models = {"dit": AceStepHandler(), "model": None, "llm": llm, "lm": lm_model, "backend": backend if lm_model else None,
-              "offload": offload, "offload_dit": gpu.offload_dit_to_cpu_default, "tier": gpu.tier, "device": device}
+              "offload": offload, "offload_dit": gpu.offload_dit_to_cpu_default, "tier": gpu.tier, "device": device, "turns": turns}
+    if turns and models["backend"] == "pt":
+        turns.add("llm", llm.llm, os.path.join(CHECKPOINTS, lm_model))
+        llm._load_model_context = lambda: turn(turns, "llm")
     use_model(models, "turbo")
     return models
+
+
+def load_quickly():
+    """Three slow things in ACE-Step's language model, without what makes them slow."""
+    import torch
+    from acestep import llm_inference
+    from transformers.models.qwen3 import modeling_qwen3
+
+    tokenizer, model = llm_inference.AutoTokenizer, llm_inference.AutoModelForCausalLM
+
+    class Tokenizer:
+        # 65,000 of its words are special, and transformers compares each with all the others (13 s) when it gets them as a
+        # list. The tokenizer's own file has them too, marked as special.
+        from_pretrained = staticmethod(lambda path, **options: tokenizer.from_pretrained(path, additional_special_tokens=[], **options))
+
+    class Model:
+        # As the numbers in the file, not first as twice as big ones.
+        from_pretrained = staticmethod(lambda path, **options: model.from_pretrained(path, torch_dtype="auto", **options))
+
+    llm_inference.AutoTokenizer, llm_inference.AutoModelForCausalLM = Tokenizer, Model
+    if torch.cuda.is_available():
+        # Two steps for the card instead of six, 113 times a word: a quarter less time, as exact. (In one step it is less exact.)
+        modeling_qwen3.Qwen3RMSNorm.forward = lambda norm, x: norm.weight * torch.nn.functional.rms_norm(x, norm.weight.shape, None, norm.variance_epsilon)
+
+
+working = []  # the parts of the models at work now, the innermost last
+
+
+@contextlib.contextmanager
+def turn(turns, name):
+    """ACE-Step's own way to put a part on the card copies it there and back up to three times a song."""
+    turns.give(name, beside=1.2)
+    working.append(name)
+    try:
+        yield
+    finally:
+        working.pop()
+        if working:  # (the part it was called from may have made room)
+            turns.give(working[-1], beside=1.2)
 
 
 def use_model(models, name):
@@ -118,6 +163,12 @@ def use_model(models, name):
     if not ok:
         raise SystemExit(f"ACE-Step music model {name} failed to load: {status}")
     models["model"] = name
+    if models["turns"]:
+        turns, dit = models["turns"], models["dit"]
+        for part, folder, kind in (("model", MODELS[name], dit.dtype), ("vae", "vae", dit._get_vae_dtype()), ("text_encoder", "Qwen3-Embedding-0.6B", dit.dtype)):
+            turns.add(part, getattr(dit, part).to(kind), os.path.join(CHECKPOINTS, folder))
+        dit.silence_latent = dit.silence_latent.to("cuda", dit.dtype)
+        dit._load_model_context = lambda part: turn(turns, part)
 
 
 # `joedit install song` runs this once: it downloads the models, then loads them to check; after that every run is offline.
@@ -213,7 +264,11 @@ def make(models, args, progress):
     config = GenerationConfig(batch_size=1, audio_format="wav", use_random_seed=not fixed, seeds=[args.seed] if fixed else None)
     # ACE-Step reports progress as a fraction with a description.
     report = lambda fraction, desc=None, **_: progress(round(fraction * 100), 100, phase=desc)
-    result = generate_music(models["dit"], models["llm"], params=params, config=config, save_dir=args.folder, progress=report)
+    try:
+        result = generate_music(models["dit"], models["llm"], params=params, config=config, save_dir=args.folder, progress=report)
+    finally:
+        if models["turns"]:
+            models["turns"].clear()
     if not result.success:
         raise SystemExit(f"Song generation failed: {result.status_message}")
     audio = result.audios[0]

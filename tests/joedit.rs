@@ -1064,6 +1064,68 @@ fn the_image_pack_finds_its_model_in_a_folder_with_brackets() {
     assert!(said.contains("found 1"), "{said}");
 }
 
+#[test]
+fn the_parts_of_a_packs_models_take_turns_on_a_small_card() {
+    // Stand-ins for PyTorch's tensors and models: a weight knows where it is.
+    let script = r#"import types
+from unittest.mock import MagicMock
+GB = 1024**3
+
+class Tensor:
+    def __init__(self, dtype="bf16", place="cpu", source="memory"):
+        self.dtype, self.shape, self.nbytes, self.place, self.source = dtype, (1,), 2 * GB, place, source
+    def to(self, place):
+        return Tensor(self.dtype, place, self.source)
+    def cpu(self):
+        return self.to("cpu")
+
+class Model:
+    def __init__(self, dtype="bf16"):
+        self.weight = types.SimpleNamespace(data=Tensor(dtype), quant_state=None)
+    def named_parameters(self):
+        return [("weight", self.weight)]
+    def modules(self):
+        return []
+
+free = 8
+torch = sys.modules["torch"] = MagicMock()
+torch.cuda.mem_get_info = lambda: (free * GB, 8 * GB)
+sys.modules["safetensors"] = sys.modules["safetensors.torch"] = types.SimpleNamespace(load_file=lambda file: {"weight": Tensor(source="file")})
+os.makedirs(HOME, exist_ok=True)
+open(os.path.join(HOME, "model.safetensors"), "w").close()
+models = {"reader": Model(), "painter": Model(), "other": Model("float32")}
+turns = joedit_pack.Turns()
+for name, model in models.items():
+    turns.add(name, model, HOME)
+where = lambda: " ".join(f"{model.weight.data.source}:{model.weight.data.place}" for model in models.values())
+print("waiting", where())
+turns.give("reader")
+print("reader", where())
+turns.give("painter")
+print("painter", where())
+turns.give("reader", beside=1)
+print("both", where())
+free = 2.5
+turns.give("other", beside=1)
+print("no room", where())
+turns.clear()
+print("nobody", where())
+"#;
+    let script = format!("HOME = {}\n{script}", quoted(&file("turns")));
+    let Some(said) = pack_helpers("image", &script) else { return };
+    let said: Vec<&str> = said.lines().collect();
+    // Weights wait in their files, except those the program holds as other numbers than the file does.
+    let expected = [
+        "waiting file:cpu file:cpu memory:cpu",
+        "reader file:cuda file:cpu memory:cpu",
+        "painter file:cpu file:cuda memory:cpu",
+        "both file:cuda file:cuda memory:cpu",
+        "no room file:cpu file:cpu memory:cuda",
+        "nobody file:cpu file:cpu memory:cpu",
+    ];
+    assert_eq!(said, expected);
+}
+
 // Run a script with a pack's run.py loaded as `run`, without the pack's AI libraries (they load only when it works), so
 // any Python will do. Answers what it printed, or None (the test is skipped) when there is no Python.
 fn pack_helpers(pack: &str, script: &str) -> Option<String> {
