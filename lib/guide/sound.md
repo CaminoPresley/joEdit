@@ -91,7 +91,7 @@ eq <in> <out> [--bass DB] [--treble DB]     e.g. --bass 4 --treble -2
 match <in> <out> --reference ref.wav [--strength 1]   EQ toward the bass/middle/treble balance of a reference track
 ```
 - A video given to a sound command keeps its picture untouched (copied, not re-encoded) when the output's container takes it, and its sound stays in sync, also when it starts later or ends sooner than the picture; `.webm` outputs get VP9 and Opus.
-- A damaged file (a download that was cut off) is used as far as it can be read, and the answer's `warnings` say how much is missing.
+- A damaged file (a download that was cut off) is used as far as it can be read, and the answer's `warnings` say so. It is never replaced: give the result another name.
 - `normalize` turns the sound up or down to the target and holds true peaks a little under `--peak` with a limiter that looks ahead, so they stay under it after AAC/MP3 encoding (it measures the file it wrote and tightens once more if needed). A quiet voice with a few loud bangs is limited, never left quieter, and so are drums and other hits; `peak` is the true peak as `listen loudness` measures it; `after` is the result's real loudness and `reached` says whether it hit the target.
 - `duck` (and `timeline`, and movie ducking) judges each voice against its own level, so a quiet lavalier ducks the music as well as a loud one. Level very different voices first (`normalize` each), so the mix sounds balanced.
 - `match` measures both sounds per octave (`listen bands`), sets an equalizer (at most ±12 dB per band) that moves `<in>` toward the reference, and returns the balance before and after. `--strength 0.5` goes half way. A video keeps its picture.

@@ -212,6 +212,7 @@ impl SoundReader {
                 }
                 bail!("ffmpeg failed: {}", why(&log));
             }
+            note_damage(&["-i", &self.input], &errors_in(&log).join("\n"));
             self.check(&log)?;
         }
         Ok(!block.is_empty())
@@ -236,7 +237,7 @@ impl SoundReader {
             return Ok(());
         }
         if let Some(error) = errors_in(log).first() {
-            warn_damaged(&self.input, got - start, end - start, error);
+            note_damaged(&self.input, said_in(error));
             return Ok(());
         }
         // Some files only guess how long they are. What they hold tells.
@@ -249,19 +250,20 @@ impl SoundReader {
     }
 }
 
-// The errors in a log of FFmpeg's (written with "-loglevel level+...").
+// The lines with errors in a log of FFmpeg's (written with "-loglevel level+..."): "[flac @ 0x7f8] [error] invalid residual".
 fn errors_in(log: &str) -> Vec<&str> {
-    log.lines().filter_map(|line| line.split_once("[error] ").or_else(|| line.split_once("[fatal] "))).map(|(_, error)| error).collect()
+    log.lines().filter(|line| line.contains("[error] ") || line.contains("[fatal] ")).collect()
+}
+
+// What such a line says.
+fn said_in(line: &str) -> &str {
+    line.rsplit("] ").next().unwrap_or(line)
 }
 
 // Why FFmpeg failed: its errors, or the last thing it said.
 fn why(log: &str) -> String {
-    let errors = errors_in(log);
+    let errors: Vec<&str> = errors_in(log).into_iter().map(said_in).collect();
     if errors.is_empty() { log.lines().last().unwrap_or("it did not say why").to_string() } else { errors.join("\n") }
-}
-
-fn warn_damaged(input: &str, got: f64, whole: f64, error: &str) {
-    warn(&format!("{input} is damaged: only {} of its {} seconds of sound could be read, the rest is missing ({error}).", round(got), round(whole)));
 }
 
 impl Drop for SoundReader {
@@ -306,6 +308,8 @@ struct Beside<'a> {
 /// A sound file (or a video's new sound) written block by block, through FFmpeg. A thread hands it the blocks, so encoding
 /// goes on while the next ones are made.
 struct SoundWriter {
+    args: Vec<String>,
+    pictures: Option<Messages>, // a line for every frame that goes into the encoder (None: the picture is copied)
     child: std::process::Child,
     blocks: Option<SyncSender<Vec<f32>>>,
     handed: std::thread::JoinHandle<std::io::Result<()>>,
@@ -313,6 +317,7 @@ struct SoundWriter {
     seconds: f64, // handed over
     rate: u32,
     messages: Messages,
+    said: Messages, // its standard output: how many frames it wrote
 }
 
 impl SoundWriter {
@@ -331,16 +336,19 @@ impl SoundWriter {
         args.extend(sound_codec(output, shape, beside.deep || beside.from.is_some_and(|(_, probed)| is_deep(probed))));
         args.push(output.to_string());
         // (At "verbose", FFmpeg says how much it wrote: see `finish`.)
-        let mut all = strings!["-hide_banner", "-nostats", "-loglevel", "level+verbose", "-y"];
-        all.extend(bt709(&args));
-        let (messages, stderr) = Messages::new()?;
+        let mut all = counted_ffmpeg();
+        all.extend(strings!["-nostats", "-loglevel", "level+verbose"]);
+        all.extend(reading_alpha(&bt709(&args)));
+        let encodes = args.iter().any(|arg| arg == "-vf");
+        let (args, pictures) = if encodes { count_given(&best_encoder(all)).map(|(args, given)| (args, Some(given)))? } else { (all, None) };
+        let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
         let mut command = std::process::Command::new(FFMPEG.as_str());
-        command.args(reading_alpha(&all)).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(stderr);
+        command.args(&args).stdin(std::process::Stdio::piped()).stdout(stdout).stderr(stderr);
         let mut child = spawn_safely(&mut command)?;
         let mut stdin = child.stdin.take().context("ffmpeg has no input.")?;
         let (blocks, waiting) = sync_channel::<Vec<f32>>(WAITING);
         let handed = std::thread::spawn(move || waiting.iter().try_for_each(|block| write_samples(&mut stdin, &block)));
-        Ok(SoundWriter { child, blocks: Some(blocks), handed, channels: shape.channels, seconds: 0.0, rate: shape.rate, messages })
+        Ok(SoundWriter { args, pictures, child, blocks: Some(blocks), handed, channels: shape.channels, seconds: 0.0, rate: shape.rate, messages, said })
     }
 
     fn write(&mut self, block: &[f32]) -> Result<()> {
@@ -357,20 +365,28 @@ impl SoundWriter {
         let handed = self.handed.join().map_err(|_| anyhow!("Writing the sound stopped unexpectedly."))?;
         let worked = self.child.wait()?.success();
         let log = self.messages.read();
-        if !worked {
-            bail!("ffmpeg failed: {}", why(&log));
-        }
-        if let Err(error) = handed {
-            bail!("FFmpeg stopped before the sound was written ({error}). Nothing was changed; try again.");
-        }
+        let errors = errors_in(&log).join("\n");
         // It says "Audio: aac (LC), 48000 Hz, ..." of its output, and "94 frames encoded (96000 samples)" at the end: all that
         // was handed over, or the sound is not whole.
         let number = |pattern: &str| Some(js_number(&regex::Regex::new(pattern).ok()?.captures(&log)?[1]));
-        if let (Some(rate), Some(samples)) = (number(r"(?s)Output #0.*?Audio: [^\n]*? (\d+) Hz"), number(r"frames encoded \((\d+) samples\)"))
-            && self.seconds - samples / rate > 0.01
-        {
-            bail!("FFmpeg stopped early: it wrote {} of the {} seconds of sound. Nothing was changed; try again.", round(samples / rate), round(self.seconds));
+        let written = number(r"(?s)Output #0.*?Audio: [^\n]*? (\d+) Hz").zip(number(r"frames encoded \((\d+) samples\)")).map_or(self.seconds, |(rate, samples)| samples / rate);
+        let trouble = if !worked {
+            Some(why(&log))
+        } else if let Err(error) = handed {
+            Some(format!("it stopped before the sound was written ({error}). Nothing was changed; try again."))
+        } else if self.seconds - written > 0.01 {
+            Some(format!("it stopped early and wrote {} of the {} seconds of sound. Nothing was changed; try again.", round(written), round(self.seconds)))
+        } else {
+            None
+        };
+        // Is every frame of the picture there? (When the video hardware failed, the command runs again without it.)
+        if let Some(given) = &self.pictures {
+            check_encoded(&self.args, trouble.is_none(), &self.said.read(), trouble.as_ref().unwrap_or(&errors), given.read().lines().count() as u64)?;
         }
+        if let Some(trouble) = trouble {
+            bail!("ffmpeg failed: {trouble}");
+        }
+        note_damage(&self.args, &errors);
         Ok(())
     }
 }
@@ -3921,10 +3937,8 @@ pub const SOUND_FILES: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "o
 // Run a sound edit: `filter` on the first sound track. A video keeps its picture: copied as it is (no slow
 // re-encode, no quality loss) when the output's container takes it, encoded when it does not (.webm needs VP9),
 // left out for a sound output. copy: false when the edit changes the timing (trim), so the picture is cut exactly too.
-// length: how long the result is, when that is not as long as the input.
-fn edit_sound(input: &str, output: &str, before_input: &[String], filter: &str, copy: bool, extra: &[String], length: Option<f64>) -> Result<()> {
+fn edit_sound(input: &str, output: &str, before_input: &[String], filter: &str, copy: bool, extra: &[String]) -> Result<()> {
     let data = probe(&require_file(input)?)?;
-    let Some(audio) = data.audio() else { bail!("No audio in {input}.") };
     let mut args: Vec<String> = before_input.to_vec();
     args.extend(strings!["-i", input]);
     args.extend(extra.iter().cloned());
@@ -3935,29 +3949,7 @@ fn edit_sound(input: &str, output: &str, before_input: &[String], filter: &str, 
     }
     args.extend(sound_codec(output, &Shape::of(&data, input)?, is_deep(&data)));
     args.push(output.to_string());
-    make(&args, input, length.unwrap_or(audio.duration.unwrap_or(data.duration())))
-}
-
-// Run FFmpeg to make a sound of `length` seconds (args end with the output) out of an input. When that was damaged, what
-// could not be read is missing, which the answer says.
-fn make(args: &[String], input: &str, length: f64) -> Result<()> {
-    let mut all = strings!["-hide_banner", "-loglevel", "level+error", "-y"];
-    all.extend(bt709(args));
-    let mut command = std::process::Command::new(FFMPEG.as_str());
-    let made = output_safely(command.args(reading_alpha(&all)).stdin(std::process::Stdio::null()))?;
-    let log = String::from_utf8_lossy(&made.stderr).into_owned();
-    let errors = errors_in(&log);
-    if !made.status.success() {
-        bail!("ffmpeg failed: {}", why(&log));
-    }
-    if let (Some(error), Some(output)) = (errors.first(), args.last()) {
-        let made = probe(output)?;
-        let got = made.audio().and_then(|audio| audio.duration).unwrap_or(made.duration());
-        if length - got > 0.1 {
-            warn_damaged(input, got, length, error);
-        }
-    }
-    Ok(())
+    ffmpeg(&args)
 }
 
 // The picture of a file (ffmpeg's input number `input`) beside its new sound: a video's picture (see picture_args), the
@@ -4006,18 +3998,6 @@ fn is_deep(probed: &Probe) -> bool {
     probed.audio().and_then(|audio| audio.bits).is_some_and(|bits| bits > 16)
 }
 
-// joEdit's AAC settings, at 192 kbit/s. Apple's own encoder is the best and as quick, but it is only right for these
-// speakers and rates: of others it drops channels (the back ones of "quad") or samples (over 48000 a second). For the
-// rest FFmpeg's, whose "fast" search measured closer to the original than its default ("twoloop") on music and speech, in
-// half the time.
-fn aac(shape: &Shape) -> Vec<String> {
-    if cfg!(target_os = "macos") && [44100, 48000].contains(&shape.rate) && ["mono", "stereo", "5.1", "5.1(side)", "7.1"].contains(&shape.layout.as_str()) {
-        strings!["-c:a", "aac_at", "-aac_at_mode", "cvbr", "-aac_at_quality", "1", "-b:a", "192k"]
-    } else {
-        strings!["-c:a", "aac", "-aac_coder", "fast", "-b:a", "192k"]
-    }
-}
-
 // The sound encoder for an output, by its extension (ffmpeg's own choice for the rest). MP3 is LAME's best
 // variable rate (about 250 kbit/s): ffmpeg's default, a constant 128, is clearly worse and takes longer. Level 5 measured
 // as good as LAME's own choice, in three quarters of its time (7 is clearly worse).
@@ -4026,7 +4006,7 @@ fn sound_codec(output: &str, shape: &Shape, deep: bool) -> Vec<String> {
     match extension(output).as_str() {
         "webm" => strings!["-c:a", "libopus", "-b:a", "160k"],
         "opus" => strings!["-b:a", "160k"],
-        "mp4" | "m4v" | "mov" | "m4a" | "aac" => aac(shape),
+        "mp4" | "m4v" | "mov" | "m4a" | "aac" => aac(shape.rate, &shape.layout, 192.0),
         "mp3" => strings!["-c:a", "libmp3lame", "-q:a", "0", "-compression_level", "5"],
         "ogg" => strings!["-c:a", "libvorbis", "-q:a", "6"],
         "wma" => strings!["-b:a", "192k"],
@@ -4049,7 +4029,7 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
         bail!("--start {start} is after the end of the sound ({}s).", round(length));
     }
     let kept = end.min(length) - start;
-    edit_sound(input, output, &strings!["-ss", start], "", false, &strings!["-t", kept], Some(kept))
+    edit_sound(input, output, &strings!["-ss", start], "", false, &strings!["-t", kept])
 }
 
 /// Change the loudness: 2 = twice as loud, 0.5 = half as loud. Louder sound never clips: a limiter holds the
@@ -4065,7 +4045,7 @@ pub fn volume(input: &str, output: &str, factor: f64) -> Result<f64> {
             return Ok(round_to(db(f64::from(top)), 1));
         }
     } else {
-        edit_sound(input, output, &[], &format!("volume={factor}"), true, &[], None)?;
+        edit_sound(input, output, &[], &format!("volume={factor}"), true, &[])?;
     }
     peak_db(output)
 }
@@ -4119,7 +4099,7 @@ pub fn fade(input: &str, output: &str, fade_in: f64, fade_out: f64) -> Result<()
         let start = (info(input)?.duration - fade_out).max(0.0);
         filters.push(format!("afade=t=out:st={start}:d={fade_out}"));
     }
-    edit_sound(input, output, &[], &filters.join(","), true, &[], None)
+    edit_sound(input, output, &[], &filters.join(","), true, &[])
 }
 
 /// Faster or slower, keeping the pitch. 2 = twice as fast, 0.5 = half speed.
@@ -4128,7 +4108,7 @@ pub fn speed(input: &str, output: &str, factor: f64) -> Result<()> {
         bail!("--factor must be between 0.5 and 100.");
     }
     if factor == 1.0 {
-        return edit_sound(input, output, &[], "", true, &[], None);
+        return edit_sound(input, output, &[], "", true, &[]);
     }
     stretch(input, output, factor, 1.0)
 }
@@ -4139,14 +4119,14 @@ pub fn pitch(input: &str, output: &str, semitones: f64) -> Result<()> {
         bail!("--semitones must be between -12 and 12.");
     }
     if semitones == 0.0 {
-        return edit_sound(input, output, &[], "", true, &[], None);
+        return edit_sound(input, output, &[], "", true, &[]);
     }
     stretch(input, output, 1.0, 2f64.powf(semitones / 12.0))
 }
 
 /// Play backwards.
 pub fn reverse(input: &str, output: &str) -> Result<()> {
-    edit_sound(input, output, &[], "areverse", true, &[], None)
+    edit_sound(input, output, &[], "areverse", true, &[])
 }
 
 /// Make the loudness even and standard for online video: -14 LUFS, peaks below -1.5 dB (see `normalize_to`).
@@ -4174,7 +4154,7 @@ pub fn normalize_to(input: &str, output: &str, lufs: f64, peak: f64) -> Result<A
     let too_short = probed.audio().and_then(|audio| audio.duration).is_some_and(|seconds| seconds < 0.4);
     let before = round_to(loudness_of(&ticks).filter(|_| !too_short).unwrap_or(-70.0), 1);
     if before <= -60.0 {
-        edit_sound(input, output, &[], "aresample=48000", true, &[], None)?;
+        edit_sound(input, output, &[], "aresample=48000", true, &[])?;
         return answer(json!({ "lufs": before, "before": before, "after": before, "peak": round_to(true_peak_of(&ticks), 1), "reached": false, "warning": "The sound is silent (or too short to measure), so it was left as it is." }));
     }
     let made = master(&ticks, &open, output, Beside { from: Some((input, &probed)), ..Beside::default() }, (lufs, peak))?;
@@ -4196,7 +4176,7 @@ pub fn repeat(input: &str, output: &str, times: f64) -> Result<()> {
     let mut args = strings!["-stream_loop", times - 1.0, "-i", input];
     args.extend(sound_codec(output, &Shape::of(&probed, input)?, is_deep(&probed)));
     args.push(output.to_string());
-    make(&args, input, times * probed.duration())
+    ffmpeg(&args)
 }
 
 /// Make a steady sound (waves, wind, a room) last `seconds` by repeating it. Each repeat melts into the next, so no seam is heard.
@@ -4223,22 +4203,26 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
     if inputs.len() < 2 {
         bail!("Give at least 2 inputs.");
     }
-    let (mut deep, mut length) = (false, 0.0);
-    for input in inputs {
+    let mut deep = false;
+    let mut parts = Vec::new();
+    for (n, input) in inputs.iter().enumerate() {
         let probed = probe(&require_file(input)?)?;
-        let Some(audio) = probed.audio() else { bail!("No audio in {input}.") };
-        length += audio.duration.unwrap_or(probed.duration());
+        if probed.audio().is_none() {
+            bail!("No audio in {input}.");
+        }
         deep |= is_deep(&probed);
+        // Give every input the same sample rate (48000, like the rest of joEdit) and channels so they can be joined. A
+        // video's sound that starts after its picture keeps the silence before it.
+        let start = if has_extension(input, SOUND_FILES) { "anull" } else { FROM_THE_START };
+        parts.push(format!("[{n}:a]{start},aresample={RATE},{STEREO}[a{n}]"));
     }
-    // Give every input the same sample rate (48000, like the rest of joEdit) and channels so they can be joined.
-    let mut parts: Vec<String> = (0..inputs.len()).map(|n| format!("[{n}:a]aresample={RATE},{STEREO}[a{n}]")).collect();
     let labels: String = (0..inputs.len()).map(|n| format!("[a{n}]")).collect();
     parts.push(format!("{labels}concat=n={}:v=0:a=1[out]", inputs.len()));
     let mut args: Vec<String> = inputs.iter().flat_map(|file| strings!["-i", file]).collect();
     args.extend(strings!["-filter_complex", parts.join(";"), "-map", "[out]"]);
     args.extend(sound_codec(output, &Shape::stereo(), deep));
     args.push(output.to_string());
-    make(&args, &format!("One of {}", inputs.join(", ")), length)
+    ffmpeg(&args)
 }
 
 /// Play sounds at the same time (e.g. voice over music). Lasts as long as the longest input.
@@ -4485,7 +4469,7 @@ pub fn denoise(input: &str, output: &str, amount: f64) -> Result<Answer> {
     let begins = probed.audio().map_or(0.0, |audio| audio.start);
     let late = rate / 80 * 2;
     let filter = format!("apad=pad_len={late},afftdn=nr={amount}:nf={floor}:tn=0{notches},atrim=start_sample={late},asetpts=PTS-{late}/{rate}/TB");
-    edit_sound(input, output, &[], &filter, true, &[], None)?;
+    edit_sound(input, output, &[], &filter, true, &[])?;
     answer(json!({ "noiseFloor": noise_floor, "measuredAt": [round(begins + start), round(begins + end)], "hum": hum }))
 }
 
@@ -4703,7 +4687,7 @@ pub fn eq(input: &str, output: &str, bass: f64, treble: f64) -> Result<()> {
 
 /// Change format based on the output file extension (e.g. .wav → .mp3).
 pub fn convert(input: &str, output: &str) -> Result<()> {
-    edit_sound(input, output, &[], "", true, &[], None)
+    edit_sound(input, output, &[], "", true, &[])
 }
 
 // ---------- Commands ----------

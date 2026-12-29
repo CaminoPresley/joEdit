@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use joedit::areas::sound;
-use joedit::core::shared::{AI_MODELS, FFMPEG, FFPROBE, LICENCE_CONDITIONS, check_licence, probe};
+use joedit::core::shared::{AI_MODELS, FFMPEG, FFPROBE, LICENCE_CONDITIONS, aac, check_licence, probe};
 use std::fs;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -1568,11 +1568,50 @@ fn a_damaged_sound_is_said_to_be_damaged() {
     for command in commands {
         let args: Vec<&str> = command.iter().map(|arg| if *arg == "OUT" { &output[..] } else { arg }).collect();
         let answer = ok_json(&[&["sound"], &args[..]].concat());
-        assert!(answer["warnings"].to_string().contains("is damaged: only "), "{command:?}: {answer}");
+        // Once, in the words every command uses.
+        let warnings = answer["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{command:?}: {answer}");
+        assert!(warnings[0].as_str().unwrap().starts_with(&format!("\"{damaged}\" is damaged, and the result has only what could be read of it")), "{command:?}: {answer}");
+    }
+    // It never takes the place of the file.
+    let before = fs::read(&damaged).unwrap();
+    for edit in [&["volume", "--factor", "1.2"][..], &["volume", "--factor", "0.5"], &["normalize"]] {
+        let run = cli(&[&["sound", edit[0], &damaged, &damaged], &edit[1..]].concat());
+        assert!(run.code == 1 && run.stderr.contains("not replaced"), "{edit:?}: {} {}", run.stdout, run.stderr);
+        assert!(fs::read(&damaged).unwrap() == before, "{edit:?}");
     }
     // The part that can be read is as good as any.
     let answer = ok_json(&["sound", "trim", &damaged, &output, "--start", "0", "--end", "1"]);
     assert_eq!(answer.get("warnings"), None, "{answer}");
+}
+
+#[test]
+fn joined_sounds_keep_the_silence_before_a_late_one() {
+    // A tone that starts 0.5 s after its picture, then another sound.
+    let (video, tone, joined) = (file("late-join.mkv"), file("late-tone.wav"), file("late-joined.wav"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=1:r=48000", &tone]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x64:r=10:d=2", "-itsoffset", "0.5", "-i", &tone, "-map", "0:v", "-map", "1:a", "-c:a", "pcm_s16le", &video]);
+    ok(&["sound", "concat", &video, &tone, &joined]);
+    let (_, channels) = track(&joined);
+    let first = channels[0].iter().position(|v| v.abs() > 0.01).unwrap();
+    assert!((23990..24060).contains(&first) && channels[0].len() == 120_000, "starts at {first}, {} samples", channels[0].len());
+}
+
+#[test]
+fn aac_is_whole_at_every_bitrate_and_layout() {
+    // (Apple's encoder writes a broken file over 320 kbit/s.)
+    let (input, output) = (tones("bitrates.wav", 48000, "stereo", 2, 48000), file("bitrates.m4a"));
+    for (rate, layout, kbps) in [(48000, "stereo", 32.0), (48000, "stereo", 192.0), (48000, "stereo", 320.0), (48000, "stereo", 512.0), (0, "", 192.0)] {
+        let codec = aac(rate, layout, kbps);
+        let mut args = vec!["-loglevel", "error", "-y", "-i", &input];
+        args.extend(codec.iter().map(String::as_str));
+        args.push(&output);
+        run_ffmpeg(&args);
+        let (_, channels) = track(&output);
+        for (c, channel) in channels.iter().enumerate() {
+            near(strength(&channel[9600..38400], 48000, tone_of(c)), 0.1, 0.01);
+        }
+    }
 }
 
 #[test]

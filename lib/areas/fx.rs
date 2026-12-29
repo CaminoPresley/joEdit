@@ -10,7 +10,7 @@
 
 use crate::areas::look::{self, Tile};
 use crate::areas::video;
-use crate::core::gpu::{self, Format, Mix, Picture, Reader, Shader, Sprites};
+use crate::core::gpu::{self, Colour, Format, Mix, Packing, Picture, Reader, Shader, Sprites};
 use crate::core::shared::*;
 use libloading::Library;
 use std::collections::HashSet;
@@ -2058,17 +2058,21 @@ pub struct ApplyOptions {
 pub fn apply(input: &str, output: &str, options: &ApplyOptions) -> Result<Answer> {
     require_file(input)?;
     let steps = prepare_effects(&options.effects, &parse_set(options.set.as_deref().unwrap_or(""))?, options.lut.as_deref())?;
-    let frames = on_every_frame(input, output, options.duration, |picture, _, moment| run_effects(&picture, &steps, Moment { amount: options.amount, ..moment }))?;
+    let grain = options.effects.iter().any(|name| GRAINY.contains(&name.as_str()));
+    let frames = on_every_frame(input, output, options.duration, grain, |picture, _, moment| run_effects(&picture, &steps, Moment { amount: options.amount, ..moment }))?;
     match frames {
         None => answer(json!({ "effects": options.effects })),
         Some(frames) => answer(json!({ "effects": options.effects, "frames": frames })),
     }
 }
 
+// The effects with moving grain.
+const GRAINY: &[&str] = &["grain", "film", "vhs", "night-vision"];
+
 /// Draw on every frame of a video (or on a picture) on the graphics chip: draw(picture, frame number, moment). A picture
 /// with a video output becomes a clip of `duration` seconds (default 5). The sound is kept. Answers how many frames a
-/// video got.
-pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: impl Fn(Picture, u64, Moment) -> Result<Picture>) -> Result<Option<u64>> {
+/// video got. grain: the drawing adds moving grain (see VideoOptions.drawn).
+pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, grain: bool, draw: impl Fn(Picture, u64, Moment) -> Result<Picture>) -> Result<Option<u64>> {
     if is_picture(input) && is_picture(output) {
         let Frame { pixels, width, height, .. } = picture_frame(input, None)?;
         let result = draw(Picture::from_frame(&pixels, width, height, &Format::RGBA)?, 0, Moment::default())?.to_frame(&Format::RGBA)?;
@@ -2078,6 +2082,7 @@ pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: im
     }
     let length = duration;
     let (width, height, fps, duration, audio, see_through);
+    let mut plain = false;
     if is_picture(input) {
         let still = picture_frame(input, None)?;
         see_through = still.pixels.chunks_exact(4).any(|p| p[3] < 255);
@@ -2087,13 +2092,19 @@ pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: im
         // An odd size loses a row or column, as in every other video edit.
         (width, height, fps, duration) = ((details.width & !1).max(2), (details.height & !1).max(2), video::edit_fps(&details), details.duration);
         audio = details.has_audio.then(|| input.to_string());
-        see_through = probe(input)?.video().is_some_and(Stream::has_alpha);
+        let probed = probe(input)?;
+        see_through = probed.video().is_some_and(Stream::has_alpha);
+        plain = probed.video().is_some_and(|stream| stream.is_plain_yuv() && (stream.width, stream.height) == (width, height));
     }
     // A see-through picture or video stays see-through in a .mov (ProRes 4444) or .webm (VP9 with alpha).
     let transparent = see_through && has_extension(output, &["mov", "webm"]);
-    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, transparent, ..Default::default() })?.behind(3);
+    // The chip takes and gives yuv where it can, so ffmpeg converts no colours (a GIF's palette and a see-through picture
+    // need the RGBA).
+    let yuv = !see_through && !has_extension(output, &["gif"]);
+    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, transparent, yuv, drawn: grain, ..Default::default() })?.behind(3);
     let moment = |time: f64| Moment { time, progress: (time / duration).min(1.0), amount: None };
-    let mut readback = Reader::new(width, height, &Format::RGBA, 3)?;
+    let format = if yuv { Format::video(Packing::Yuv420p, Colour::VIDEO) } else { Format::RGBA };
+    let mut readback = Reader::new(width, height, &format, 3)?;
     let mut frames = 0;
     let mut show = |done: Picture| -> Result<()> {
         if let Some(pixels) = readback.read(&done)? {
@@ -2112,9 +2123,13 @@ pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: im
         }
     } else {
         // A video: decoded ahead on one thread and encoded on another, while the GPU does the effects.
-        for (n, frame) in (0..).zip(read_ahead(input, ClipSize { width, height, fps }, None, None)) {
-            let frame = frame?;
-            show(draw(Picture::from_frame(&frame.pixels, width, height, &Format::RGBA)?, n, moment(frame.time))?)?;
+        let given = if plain { Format::video(Packing::Yuv420p, Colour::VIDEO) } else { Format::RGBA };
+        let mut frames = read_frames(input, &FrameOptions { width: Some(width), height: Some(height), fps: Some(fps), yuv: plain, whole: true, ..Default::default() })?.ahead(3);
+        let mut n = 0;
+        while let Some(frame) = frames.next().transpose()? {
+            show(draw(Picture::from_frame(&frame.pixels, width, height, &given)?, n, moment(frame.time))?)?;
+            frames.recycle(frame.pixels);
+            n += 1;
         }
     }
     while let Some(pixels) = readback.last()? {

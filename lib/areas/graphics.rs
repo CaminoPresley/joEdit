@@ -2052,7 +2052,7 @@ fn paint_frames<'a>(output: Out, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'
         let canvas = canvas();
         (canvas.width(), canvas.height())
     };
-    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), transparent: size.transparent, draft: false };
+    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), transparent: size.transparent, drawn: true, ..Default::default() };
     let mut writer = write_video(output, &options)?.behind(3);
     for n in 0..frames {
         paint(f64::from(n) / size.fps)?;
