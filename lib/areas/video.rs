@@ -420,7 +420,9 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
     let infos = inputs.iter().map(|input| require_picture(input)).collect::<Result<Vec<_>>>()?;
     let with_audio = infos.iter().any(|i| i.has_audio) && !has_extension(output, &["gif"]);
     // Clips made alike (cut from the same file, say) are joined as they are: at once, and without losing anything.
-    let copied = if infos.iter().all(|clip| picture_fits(clip, output)) { alike(inputs)? } else { None };
+    // (On the way each picture lies in an .mp4 of its own, which holds these codecs.)
+    let copies = |clip: &VideoInfo| picture_fits(clip, output) && ["h264", "hevc", "av1", "vp9"].contains(&clip.codec.as_str());
+    let copied = if infos.iter().all(copies) { alike(inputs)? } else { None };
     // How long each clip is: its sound is made exactly as long, so picture and sound stay together.
     let lengths = copied.clone().unwrap_or_else(|| infos.iter().map(|clip| clip.duration).collect());
 

@@ -252,6 +252,10 @@ fn clips_made_alike_are_joined_without_encoding() {
     let made = info(&file("parts.mp4"));
     assert!(made.has_audio);
     near(made.duration, 2.5, 0.05);
+    // An old codec that an .mp4 cannot hold is encoded.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-t", "1", "-c:v", "libtheora", &file("old.mkv")]);
+    ok(&["video", "concat", &file("old.mkv"), &file("old.mkv"), &file("old-twice.mkv")]);
+    near(info(&file("old-twice.mkv")).duration, 2.0, 0.05);
 }
 
 #[test]
