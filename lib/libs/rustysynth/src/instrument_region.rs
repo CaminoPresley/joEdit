@@ -6,6 +6,7 @@ use crate::generator_type::GeneratorType;
 use crate::loop_mode::LoopMode;
 use crate::sample_header::SampleHeader;
 use crate::soundfont_math::SoundFontMath;
+use crate::modulator::Modulator;
 use crate::zone::Zone;
 
 fn set_parameter(gs: &mut [i16; GeneratorType::COUNT], generator: &Generator) {
@@ -30,6 +31,7 @@ pub struct InstrumentRegion {
     pub(crate) sample_sample_rate: i32,
     pub(crate) sample_original_pitch: i32,
     pub(crate) sample_pitch_correction: i32,
+    pub(crate) modulators: Vec<Modulator>, // joEdit
 }
 
 impl InstrumentRegion {
@@ -79,6 +81,7 @@ impl InstrumentRegion {
 
         Ok(Self {
             gs,
+            modulators: Modulator::of_instrument(&global.modulators, &local.modulators),
             sample_start: sample.start,
             sample_end: sample.end,
             sample_start_loop: sample.start_loop,

@@ -1564,6 +1564,52 @@ fn not_even_a_short_sound_loses_its_end() {
 }
 
 #[test]
+fn a_sound_whose_file_guesses_its_length_is_never_cut_short() {
+    // An MP3 with a changing bitrate that does not say so guesses its length (here half a second less), and a piped FLAC
+    // says none.
+    let input = file("guess.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*(200+300*t)*t)+0.1*random(0)*lt(mod(t\\,2)\\,1):s=44100:d=6.408", &input]);
+    let (mp3, flac) = (file("guess.mp3"), file("guess.flac"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &input, "-c:a", "libmp3lame", "-q:a", "2", "-write_xing", "0", &mp3]);
+    let piped = Command::new(FFMPEG.as_str()).args(["-loglevel", "error", "-i", &input, "-c:a", "flac", "-f", "flac", "-"]).output().unwrap();
+    fs::write(&flac, piped.stdout).unwrap();
+    assert!(probe(&mp3).unwrap().duration() < 6.0 && probe(&flac).unwrap().duration() == 0.0);
+    let cut = with_ffmpeg("cut-at-6", &format!("case \"$*\" in *'-f f32le -') exec \"{}\" -t 6 \"$@\" ;; *'-i -'*) ;; *) last=\"${{@: -1}}\"; set -- \"${{@:1:$#-1}}\" -t 6 \"$last\" ;; esac", *FFMPEG));
+    for sound in [&mp3, &flac] {
+        let before = fs::read(sound).unwrap();
+        for edit in [&["volume", "--factor", "1.2"][..], &["volume", "--factor", "0.5"], &["convert"], &["reverse"]] {
+            let args = [&["sound", edit[0], sound, sound][..], &edit[1..]].concat();
+            let run = Command::new(env!("CARGO_BIN_EXE_joedit")).args(&args).env("JOEDIT_HOME", &cut).output().unwrap();
+            assert!(!run.status.success() && fs::read(sound).unwrap() == before, "{args:?}: {}", String::from_utf8_lossy(&run.stderr));
+            ok(&[&["sound", edit[0], sound, &file("guessed.wav")][..], &edit[1..]].concat());
+        }
+    }
+}
+
+#[test]
+fn a_part_of_a_ts_with_a_late_sound_is_in_place() {
+    // The sound starts 0.6 s after the picture. (As in joEdit 4.0, FFmpeg's clock can be a block of the sound off.)
+    let source = "aevalsrc=0.3*sin(2*PI*(200+300*t)*t):s=48000:d=1.37";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", source, &file("late-source.wav")]);
+    let wanted = track(&file("late-source.wav")).1.remove(0);
+    for (ending, codec) in [("ts", "aac"), ("mts", "aac"), ("mpg", "mp2")] {
+        let video = file(&format!("late.{ending}"));
+        let form: &[&str] = if ending == "mts" { &["-f", "mpegts"] } else { &[] };
+        run_ffmpeg(&[&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=25:d=2.4", "-itsoffset", "0.6", "-f", "lavfi", "-i", source, "-c:a", codec, "-b:a", "192k"][..], form, &[&video]].concat());
+        for (end, seconds) in [("1.3", 0.5), ("2.38", 1.17)] {
+            let output = file("late-part.wav");
+            let answer = ok_json(&["sound", "trim", &video, &output, "--start", "0.8", "--end", end]);
+            assert!(answer["warnings"].is_null(), "{ending}: {answer}");
+            let made = track(&output).1.remove(0);
+            assert!((made.len() as f64 / 48000.0 - seconds).abs() < 0.03, "{ending} to {end}: {} samples", made.len());
+            let off = |at: usize| made[2400..12000].iter().zip(&wanted[at + 2400..]).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>();
+            let begins = (4800..19200).min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap();
+            assert!((begins as f64 - 9600.0).abs() < 1700.0, "{ending} to {end} begins at sample {begins}");
+        }
+    }
+}
+
+#[test]
 fn a_part_of_a_sound_is_whole_and_in_place() {
     // FFmpeg's own jump arrives a block late in some of these files.
     let input = file("whole-sweep.wav");
@@ -1693,7 +1739,7 @@ fn aac_is_whole_in_every_file_layout_and_rate() {
                 for ending in ["aac", "m4a", "mp4", "mov", "mkv"] {
                     let (output, what) = (file(&format!("grid.{ending}")), format!("{ending}, {layout}, {rate} Hz, {frames} samples"));
                     if ending == "mkv" {
-                        let codec = aac(aac_kbps(count as u32));
+                        let codec = aac(aac_kbps(count as u32), count as u32);
                         run_ffmpeg(&[&["-loglevel", "error", "-y", "-i", &input][..], &codec.iter().map(String::as_str).collect::<Vec<_>>(), &[&output]].concat());
                     } else {
                         ok(&["sound", "convert", &input, &output]);
@@ -1725,6 +1771,18 @@ fn aac_has_more_bits_for_more_channels() {
 }
 
 #[test]
+fn aac_keeps_what_is_heard_up_to_20_khz() {
+    // (The fourth speaker of 5.1 is for the bass only.)
+    let input = file("high.wav");
+    for (layout, count) in [("mono", 1), ("stereo", 2), ("5.1", 6)] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=19000:r=48000:d=2", "-af", &format!("aformat=channel_layouts=mono,pan={layout}{}", (0..count).map(|n| format!("|c{n}=c0")).collect::<String>()), &input]);
+        ok(&["sound", "convert", &input, &file("high.m4a")]);
+        let level = |name: &str| track(&file(name)).1.iter().enumerate().filter(|(n, _)| *n != 3).map(|(_, samples)| 10.0 * (samples[9600..86400].iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / 76800.0).log10()).fold(f64::MAX, f64::min);
+        near(level("high.m4a"), level("high.wav"), 1.0);
+    }
+}
+
+#[test]
 fn an_m4a_loops_without_a_gap() {
     // 1.024 s of a tone that ends where it begins.
     let input = file("loop.wav");
@@ -1746,7 +1804,7 @@ fn an_m4a_loops_without_a_gap() {
 fn aac_is_whole_at_every_bitrate() {
     let (input, output) = (tones("bitrates.wav", 48000, "stereo", 2, 48000), file("bitrates.m4a"));
     for kbps in [32.0, 192.0, 320.0, 512.0] {
-        let codec = aac(kbps);
+        let codec = aac(kbps, 2);
         let mut args = vec!["-loglevel", "error", "-y", "-i", &input];
         args.extend(codec.iter().map(String::as_str));
         args.push(&output);

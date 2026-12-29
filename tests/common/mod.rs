@@ -6,7 +6,7 @@
 use joedit::areas::{fx, graphics, three_d};
 use joedit::core::shared::{FFMPEG, LIB, is_asset_installed, is_model_installed, probe};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 /// Where test files go: a fresh folder per test run (inside the build folder).
@@ -51,6 +51,26 @@ pub fn cli_with(args: &[&str], env: &[(&str, &str)]) -> Run {
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 
+/// Run joEdit, which may not take longer than this: a command that waits for ever fails the test instead of holding it up.
+pub fn cli_within(seconds: u64, args: &[&str]) -> Run {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_joedit"));
+    command.args(args).env("JOEDIT_HOME", lib()).env("JOEDIT_JOBS", jobs_folder()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // A group of its own, so that what it started can be stopped with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let child = command.spawn().expect("run joedit");
+    let id = child.id();
+    let (ended, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || ended.send(child.wait_with_output()));
+    let Ok(output) = wait.recv_timeout(std::time::Duration::from_secs(seconds)) else {
+        let (program, stop) = if cfg!(windows) { ("taskkill", vec!["/F".into(), "/T".into(), "/PID".into(), id.to_string()]) } else { ("kill", vec!["-9".into(), "--".into(), format!("-{id}")]) };
+        let _ = Command::new(program).args(stop).status();
+        panic!("still not done after {seconds} seconds: {}", args.join(" "));
+    };
+    let output = output.expect("run joedit");
+    Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
+}
+
 /// A joEdit folder whose ffmpeg is tests/common/fake_program.rs. models: folders in .models it needs, where they are there.
 pub struct BadFfmpeg {
     home: PathBuf,
@@ -84,8 +104,9 @@ impl BadFfmpeg {
     }
 }
 
-// The same file under another name, or a copy of it.
+// The same file under another name, or a copy of it. (A name from before goes first: copying over it would empty the file itself.)
 fn link(from: &Path, to: &Path) {
+    let _ = std::fs::remove_file(to);
     if std::fs::hard_link(from, to).is_err() {
         std::fs::copy(from, to).expect("copy");
     }
@@ -471,4 +492,39 @@ pub fn wait_until(seconds: f64, mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     done()
+}
+
+/// Files that cannot be replaced or deleted until this is dropped: what an open file is on Windows, and a locked one on a
+/// Mac. None on Linux, where only the system's owner can do that.
+pub struct Held {
+    #[cfg(windows)]
+    _open: Vec<std::fs::File>,
+    #[cfg(target_os = "macos")]
+    locked: Vec<String>,
+}
+
+pub fn hold(files: &[String]) -> Option<Held> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Shared for reading and writing, but not for deleting: as ffmpeg opens a file.
+        Some(Held { _open: files.iter().map(|file| std::fs::OpenOptions::new().read(true).share_mode(3).open(file).expect("open")).collect() })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(Command::new("chflags").arg("uchg").args(files).status().expect("chflags").success());
+        Some(Held { locked: files.to_vec() })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = files;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = Command::new("chflags").arg("nouchg").args(&self.locked).status();
+    }
 }

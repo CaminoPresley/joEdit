@@ -118,10 +118,12 @@ impl Shape {
 /// An FFmpeg filter for a video's sound: silence first when it starts after the picture, so its times are the picture's.
 pub const FROM_THE_START: &str = "aresample=async=1:first_pts=0";
 
-// How many seconds of silence that filter puts before a file's sound. (None in MPEG streams: FFmpeg starts their clock with
-// the first packet it reads.)
+// In these FFmpeg starts the clock with the first packet it reads, so where a sound in them begins is not known.
+const MPEG_STREAMS: &[&str] = &["ts", "mts", "m2ts", "mpg", "mpeg", "vob"];
+
+// How many seconds of silence that filter puts before a file's sound.
 fn silence_before(input: &str, probed: &Probe) -> f64 {
-    let none = has_extension(input, SOUND_FILES) || has_extension(input, &["ts", "mts", "m2ts", "mpg", "mpeg", "vob"]);
+    let none = has_extension(input, SOUND_FILES) || has_extension(input, MPEG_STREAMS);
     probed.audio().filter(|_| !none).map_or(0.0, |audio| audio.start)
 }
 
@@ -215,7 +217,7 @@ impl SoundReader {
                 }
                 bail!("ffmpeg failed: {}", why(&log));
             }
-            note_damage(&["-i", &self.input], &errors_in(&log).join("\n"));
+            note_damage(&read_from(&self.input, self.from), &errors_in(&log).join("\n"));
             self.check(&log)?;
         }
         Ok(!block.is_empty())
@@ -225,18 +227,19 @@ impl SoundReader {
     // stopped early for another reason is a failure: half a sound must never replace a whole one.
     fn check(&self, log: &str) -> Result<()> {
         let probed = probe(&self.input)?;
-        if probed.audio().is_none() {
+        let part = self.from > 0.0 || self.to.is_some();
+        if probed.audio().is_none() || part && has_extension(&self.input, MPEG_STREAMS) {
             return Ok(());
         }
         let rate = f64::from(self.shape.rate);
         let got = self.from + self.frames as f64 / rate * self.pace;
         let start = if self.own { 0.0 } else { silence_before(&self.input, &probed) };
-        let as_it_is = self.from == 0.0 && self.to.is_none() && self.pace == 1.0 && Shape::of(&probed, &self.input)?.rate == self.shape.rate;
+        let as_it_is = !part && self.pace == 1.0 && Shape::of(&probed, &self.input)?.rate == self.shape.rate;
         let is_short = |length: f64| {
             let end = self.to.map_or(start + length, |to| to.min(start + length));
             end - got > rounding(end - self.from, rate, as_it_is)
         };
-        if said_length(&probed).is_some_and(|length| !is_short(length)) {
+        if said_length(&self.input, &probed).is_some_and(|length| !is_short(length)) {
             return Ok(());
         }
         if let Some(error) = errors_in(log).first() {
@@ -251,9 +254,15 @@ impl SoundReader {
     }
 }
 
-// How long a file's first sound track is, as the file says: exactly in most formats, a guess in some. None: it does not say.
-fn said_length(probed: &Probe) -> Option<f64> {
+// How long a file's first sound track is, without decoding it: exactly in most formats, a guess in some. None: not known.
+fn said_length(file: &str, probed: &Probe) -> Option<f64> {
     let audio = probed.audio()?;
+    // An .aac, and an MP3 whose first packet says nothing about the rest (it would start later), are only guessed by their
+    // size; a piped file may say nothing. There the packets are counted: a tenth of a second for an hour.
+    let guessed = ["aac", "mp3"].contains(&probed.format.format_name.as_str()) && audio.start_time.unwrap_or(0.0) == 0.0;
+    if guessed || audio.duration.is_none() && probed.duration() == 0.0 {
+        return Some(held(file, probed).ok()?.sound - audio.start).filter(|length| *length > 0.0);
+    }
     // (Opus counts 312 samples that come before the sound.)
     let before = if audio.codec_name == "opus" { 312.0 / 48000.0 } else { 0.0 };
     audio.duration.or(Some(probed.duration() - audio.start)).filter(|length| *length > 0.0).map(|length| length - before)
@@ -305,11 +314,12 @@ impl Drop for SoundReader {
 
 // FFmpeg's options to read a file from a time on. It jumps there, but in some files (Matroska, WMA, a FLAC of one block) it
 // arrives a block late, and what is before that is missing. So it jumps `JUMP_BEFORE` seconds less far, and drops those.
+// (Not in MPEG streams: their clock starts anew where it lands.)
 fn read_from(input: &str, start: f64) -> Vec<String> {
-    let jump = (start - JUMP_BEFORE).max(0.0);
+    let jump = if has_extension(input, MPEG_STREAMS) { start } else { (start - JUMP_BEFORE).max(0.0) };
     let mut args = if jump > 0.0 { strings!["-ss", jump] } else { vec![] };
     args.extend(strings!["-i", input]);
-    if start > 0.0 {
+    if start > jump {
         args.extend(strings!["-ss", start - jump]);
     }
     args
@@ -387,7 +397,7 @@ impl SoundWriter {
         all.extend(strings!["-nostats", "-loglevel", "level+verbose"]);
         all.extend(reading_alpha(&bt709(&args)));
         let encodes = args.iter().any(|arg| arg == "-vf");
-        let (args, pictures) = if encodes { count_given(&best_encoder(all), "v", "{t}").map(|(args, given)| (args, Some(given)))? } else { (all, None) };
+        let (args, pictures) = if encodes { count_given(&if says_its_end(&all) { best_encoder(all) } else { all }, "v", "{t}").map(|(args, given)| (args, Some(given)))? } else { (all, None) };
         let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
         let mut command = std::process::Command::new(FFMPEG.as_str());
         command.args(&args).stdin(std::process::Stdio::piped()).stdout(stdout).stderr(stderr);
@@ -1725,7 +1735,7 @@ fn stretch(input: &str, output: &str, speed: f64, pitch: f64) -> Result<()> {
     let shape = Shape::of(&probed, input)?;
     let (rate, channels) = (shape.rate, shape.channels);
     // (Under a hundred samples there is no pitch to hear, and FFmpeg would make nothing of them.)
-    let pitch = if said_length(&probed).is_some_and(|length| length * f64::from(rate) < 100.0) { 1.0 } else { pitch };
+    let pitch = if said_length(input, &probed).is_some_and(|length| length * f64::from(rate) < 100.0) { 1.0 } else { pitch };
     // Played faster, a sound is higher too: the stretcher takes the rest of the speed.
     let faster = js_round(f64::from(rate) * pitch);
     let filter = if pitch == 1.0 { "anull".to_string() } else { format!("aformat=sample_fmts=fltp,asetrate={faster},aresample={rate}") };
@@ -4006,6 +4016,7 @@ fn edit_sound(input: &str, output: &str, filter: &str, part: Option<(f64, f64)>)
     // (A video's sound can start after its picture.)
     let begins = data.audio().map_or(0.0, |audio| audio.start);
     encode_sound(&args, &[input], part.is_none(), &|lengths| match part {
+        Some(_) if has_extension(input, MPEG_STREAMS) => 0.0,
         Some((start, length)) => (begins + lengths[0]).min(start + length) - start.max(begins),
         None => lengths[0],
     })
@@ -4027,7 +4038,7 @@ fn encode_sound(args: &[String], files: &[&str], as_it_is: bool, due: &dyn Fn(&[
     let same_rate = probed.iter().filter_map(Probe::audio).all(|audio| audio.sample_rate.as_deref().map(js_number) == Some(rate));
     let is_short = |due: f64| due - samples / rate > rounding(due, rate, as_it_is && same_rate) * files.len().max(1) as f64;
     // What the files say is mostly enough to know; else their samples are counted.
-    if probed.iter().map(said_length).collect::<Option<Vec<_>>>().is_some_and(|lengths| !is_short(due(&lengths))) {
+    if files.iter().zip(&probed).map(|(file, probed)| said_length(file, probed)).collect::<Option<Vec<_>>>().is_some_and(|lengths| !is_short(due(&lengths))) {
         return Ok(());
     }
     let due = due(&files.iter().map(|file| counted_length(file)).collect::<Result<Vec<_>>>()?);
@@ -4091,7 +4102,7 @@ fn sound_codec(output: &str, shape: &Shape, deep: bool) -> Vec<String> {
     match extension(output).as_str() {
         "webm" => strings!["-c:a", "libopus", "-b:a", "160k"],
         "opus" => strings!["-b:a", "160k"],
-        "mp4" | "m4v" | "mov" | "m4a" | "aac" => aac(aac_kbps(shape.channels as u32)),
+        "mp4" | "m4v" | "mov" | "m4a" | "aac" => aac(aac_kbps(shape.channels as u32), shape.channels as u32),
         "mp3" => strings!["-c:a", "libmp3lame", "-q:a", "0", "-compression_level", "5"],
         "ogg" => strings!["-c:a", "libvorbis", "-q:a", "6"],
         "wma" => strings!["-b:a", "192k"],

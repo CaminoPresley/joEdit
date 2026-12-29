@@ -10,6 +10,37 @@ use serde_json::json;
 use std::fs;
 use std::path::Path;
 
+// When a white picture comes on, and when a tone begins, in seconds: what someone sees and hears at each place.
+fn flashes_and_beeps(path: &str) -> (Vec<f64>, Vec<f64>) {
+    let begins = |on: Vec<bool>, step: f64| -> Vec<f64> { (0..on.len()).filter(|&n| on[n] && (n == 0 || !on[n - 1])).map(|n| n as f64 * step).collect() };
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let raw = file(&format!("seen-{}.raw", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", path, "-map", "0:v:0", "-vf", "fps=100:start_time=0,scale=8:8,format=gray", "-f", "rawvideo", &raw]);
+    let seen = fs::read(&raw).unwrap().chunks(64).map(|frame| frame[36] > 180).collect();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", path, "-map", "0:a:0", "-af", "aresample=48000:async=1:first_pts=0", "-ac", "1", "-f", "s16le", &raw]);
+    let loud = |samples: &[u8]| samples.chunks_exact(2).any(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs() > 8000);
+    let heard = fs::read(&raw).unwrap().chunks(960).map(loud).collect();
+    (begins(seen, 0.01), begins(heard, 0.01))
+}
+
+fn all_near(found: &[f64], expected: &[f64], tolerance: f64, what: &str) {
+    assert!(found.len() == expected.len() && found.iter().zip(expected).all(|(a, b)| (a - b).abs() <= tolerance), "{what}: {found:?}, not {expected:?}");
+}
+
+// Makes a video that is black and silent but for a flash and a beep of 0.2 s at each of these moments.
+fn flashing(path: &str, picture: f64, sound: f64, rate: &str, moments: &[f64]) {
+    let on = |t: &str| moments.iter().map(|at| format!("between({t},{at},{})", at + 0.199)).collect::<Vec<_>>().join("+");
+    let light = format!("color=black:size=160x120:rate={rate}:duration={picture},format=gray,geq=lum='if({},235,16)'", on("T"));
+    let tone = format!("aevalsrc='0.5*sin(6283*t)*min(1,{})':s=48000:d={sound}", on("t"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &light, "-f", "lavfi", "-i", &tone, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", path]);
+}
+
+// The first part of a file: a download or a copy that stopped.
+fn cut_off(path: &str, part: f64, output: &str) {
+    let whole = fs::read(path).unwrap();
+    fs::write(output, &whole[..(whole.len() as f64 * part) as usize]).unwrap();
+}
+
 // The details of a video made by a test.
 fn info(path: &str) -> video::VideoInfo {
     video::info(path).unwrap_or_else(|e| panic!("{path}: {e}"))
@@ -180,19 +211,427 @@ fn fade_reverse_stabilize() {
 
 #[test]
 fn reverse_of_a_long_video_goes_piece_by_piece() {
-    // Longer than 10 seconds: reversed 5 seconds at a time, then joined last piece first.
+    // 1,200 frames, more than are decoded at once (1,000), with a flash and a beep on both sides of the joint (33.33 s).
     setup();
-    run_ffmpeg(&[
-        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30", "-f", "lavfi", "-i", "sine=frequency=440",
-        "-t", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("long.mp4"),
-    ]);
+    let moments = [2.0, 32.8, 33.2, 33.6, 38.0];
+    flashing(&file("long.mp4"), 40.0, 40.0, "30", &moments);
     ok(&["video", "reverse", &file("long.mp4"), &file("long-back.mp4")]);
-    let made = info(&file("long-back.mp4"));
-    near(made.duration, 12.0, 0.2);
+    near(info(&file("long-back.mp4")).duration, 40.0, 0.05);
+    let expected: Vec<f64> = moments.iter().rev().map(|at| 40.0 - at - 0.2).collect();
+    let (seen, heard) = flashes_and_beeps(&file("long-back.mp4"));
+    all_near(&seen, &expected, 0.04, "flashes");
+    all_near(&heard, &expected, 0.04, "beeps");
+    let told = joedit::core::shared::run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_space,color_transfer,color_primaries", "-of", "csv=p=0", &file("long-back.mp4")]).unwrap();
+    assert_eq!(told.trim(), "bt709,bt709,bt709");
+}
+
+#[test]
+fn reverse_shows_the_last_picture_while_the_sound_goes_on_after_it() {
+    setup();
+    for (picture, sound) in [(1.0, 42.0), (11.0, 20.0)] {
+        flashing(&file("sound-on.mp4"), picture, sound, "25", &[0.4]);
+        ok(&["video", "reverse", &file("sound-on.mp4"), &file("sound-on-back.mp4")]);
+        near(info(&file("sound-on-back.mp4")).duration, sound, 0.05);
+        let (seen, heard) = flashes_and_beeps(&file("sound-on-back.mp4"));
+        all_near(&seen, &[sound - 0.6], 0.05, "flash");
+        all_near(&heard, &[sound - 0.6], 0.05, "beep");
+    }
+}
+
+#[test]
+fn a_cut_off_file_is_refused_and_stays_as_it_was() {
+    setup();
+    let made = ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-t", "4", "-pix_fmt", "yuv420p"];
+    run_ffmpeg(&[&made[..], &["-c:v", "libx264", "-movflags", "+faststart", &file("four.mp4")]].concat());
+    run_ffmpeg(&[&made[..], &["-c:v", "libx264", &file("four.mkv")]].concat());
+    for kind in ["mp4", "mkv"] {
+        let cut = file(&format!("cut.{kind}"));
+        cut_off(&file(&format!("four.{kind}")), 0.63, &cut);
+        let before = fs::read(&cut).unwrap();
+        let mut edits = vec![vec!["video", "reverse", &cut, &cut], vec!["video", "concat", &cut, &cut, &cut]];
+        if has_asset("interpolator") {
+            edits.push(vec!["video", "interpolate", &cut, &cut, "--fps", "50", "--method", "ai"]);
+        }
+        edits.push(vec!["video", "stabilize", &cut, &cut]);
+        if has_model("objects") {
+            edits.push(vec!["video", "reframe", &cut, &cut, "--aspect", "9:16", "--follow"]);
+        }
+        for edit in edits {
+            let run = cli(&edit);
+            assert!(run.code == 1 && run.stderr.contains("convert <file> <new.mp4> keeps what can be read"), "{edit:?}: {} {}", run.stdout, run.stderr);
+            assert!(fs::read(&cut).unwrap() == before, "{edit:?} changed the file");
+        }
+    }
+}
+
+#[test]
+fn a_file_whose_sound_is_cut_off_is_never_replaced() {
+    setup();
+    // A second of picture and six of sound: what is missing is only sound.
+    let (whole, cut) = (file("sound-whole.mp4"), file("sound-cut.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=24:d=1", "-f", "lavfi", "-i", "anoisesrc=d=6:a=0.3:seed=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", &whole]);
+    cut_off(&whole, 0.6, &cut);
+    let before = fs::read(&cut).unwrap();
+    let mut edits = vec![vec!["video", "reverse", &cut, &cut], vec!["video", "concat", &cut, &cut, &cut], vec!["video", "stabilize", &cut, &cut]];
+    if has_gpu() {
+        edits.push(vec!["fx", "apply", &cut, &cut, "--effect", "grain"]);
+    }
+    if has_model("faces") {
+        edits.push(vec!["video", "blur-faces", &cut, &cut]);
+    }
+    if has_model("objects") {
+        edits.push(vec!["video", "reframe", &cut, &cut, "--aspect", "9:16", "--follow"]);
+    }
+    if has_asset("interpolator") {
+        edits.push(vec!["video", "interpolate", &cut, &cut, "--fps", "48", "--method", "ai"]);
+    }
+    if has_asset("upscaler") {
+        edits.push(vec!["video", "upscale", &cut, &cut, "--style", "fast"]);
+    }
+    for edit in edits {
+        let run = cli(&edit);
+        assert!(run.code == 1 && run.stderr.contains("its sound is cut off after 3."), "{edit:?}: {} {}", run.stdout, run.stderr);
+        assert!(fs::read(&cut).unwrap() == before, "{edit:?} changed the file");
+    }
+    // The simple ones make what can be read, and say so, but never in the place of the file.
+    for edit in [["speed", "--factor", "0.25"], ["interpolate", "--method", "motion"]] {
+        let run = cli(&["video", edit[0], &cut, &cut, edit[1], edit[2]]);
+        assert!(run.code == 1 && run.stderr.contains("not replaced") && fs::read(&cut).unwrap() == before, "{edit:?}: {} {}", run.stdout, run.stderr);
+    }
+    // Nothing is wrong with sound that ends long before or after the picture.
+    ok(&["video", "reverse", &whole, &file("sound-back.mp4")]);
+}
+
+#[test]
+fn every_track_of_a_damaged_file_counts() {
+    setup();
+    let picture = ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=24:d=1"];
+    let coded = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
+    // Sound that starts 1.5 s late (what is there ends after 4 s, and it is 4 s long), and a second track, much longer than the first.
+    let late = ["-itsoffset", "1.5", "-f", "lavfi", "-i", "anoisesrc=d=4:a=0.3:seed=1"];
+    let second = ["-f", "lavfi", "-i", "sine=d=1", "-f", "lavfi", "-i", "anoisesrc=d=6:a=0.3:seed=1", "-map", "0", "-map", "1", "-map", "2"];
+    for (name, sound, part) in [("late", &late[..], 0.75), ("second", &second[..], 0.6)] {
+        let (whole, cut) = (file(&format!("{name}-whole.mp4")), file(&format!("{name}-cut.mp4")));
+        run_ffmpeg(&[&picture[..], sound, &coded[..], &[&whole]].concat());
+        cut_off(&whole, part, &cut);
+        let before = fs::read(&cut).unwrap();
+        let run = cli(&["video", "reverse", &cut, &cut]);
+        assert!(run.code == 1 && run.stderr.contains("sound is cut off after"), "{name}: {} {}", run.stdout, run.stderr);
+        assert!(fs::read(&cut).unwrap() == before, "{name} changed the file");
+        ok(&["video", "reverse", &whole, &file("track-back.mp4")]);
+    }
+    // No edit replaces such a file, also not one that needs only the picture. Under another name it is made.
+    let cut = file("second-cut.mp4");
+    let before = fs::read(&cut).unwrap();
+    for edit in [["resize", "--width", "80"], ["flip", "--direction", "vertical"], ["mute", "", ""], ["trim", "--end", "0.5"]] {
+        let flags: Vec<&str> = edit[1..].iter().copied().filter(|flag| !flag.is_empty()).chain(if edit[0] == "trim" { vec!["--start", "0"] } else { vec![] }).collect();
+        let run = cli(&[&["video", edit[0], &cut, &cut][..], &flags].concat());
+        assert!(run.code == 1 && run.stderr.contains("not replaced") && fs::read(&cut).unwrap() == before, "{edit:?}: {} {}", run.stdout, run.stderr);
+        ok(&[&["video", edit[0], &cut, &file("second-edited.mp4")][..], &flags].concat());
+    }
+    // Cut exactly between two packets nothing complains: that is said, and the edit is made.
+    let (whole, cut) = (file("second-whole.mp4"), file("between-packets.mp4"));
+    let packets = std::process::Command::new(joedit::core::shared::FFPROBE.as_str()).args(["-v", "error", "-select_streams", "a:1", "-show_entries", "packet=pos", "-of", "csv=p=0", &whole]).output().unwrap().stdout;
+    let places: Vec<usize> = String::from_utf8_lossy(&packets).lines().filter_map(|line| line.trim_matches(',').parse().ok()).collect();
+    fs::write(&cut, &fs::read(&whole).unwrap()[..places[places.len() / 2]]).unwrap();
+    let run = cli(&["video", "reverse", &cut, &file("between-back.mp4")]);
+    assert!(run.code == 0 && run.stderr.contains("may be cut off"), "{} {}", run.stdout, run.stderr);
+}
+
+#[test]
+fn files_that_do_not_say_when_their_pictures_are_shown_are_reversed_and_joined() {
+    // An .avi of H.264 with B-frames gives no times; an .mkv may count them from somewhere else.
+    setup();
+    flashing(&file("times.mp4"), 2.0, 2.0, "25", &[0.4]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("times.mp4"), "-an", "-c:v", "libx264", "-bf", "2", &file("times.avi")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("times.mp4"), "-an", "-c", "copy", &file("times.ts")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-copyts", "-i", &file("times.ts"), "-c", "copy", &file("times.mkv")]);
+    let frames = |path: &str| joedit::core::shared::run_bytes("ffmpeg", &["-loglevel", "error", "-i", path, "-vf", "scale=8:8,format=gray", "-f", "rawvideo", "-"]).unwrap().chunks(64).map(|f| f[36] > 180).collect::<Vec<_>>();
+    let there: Vec<bool> = frames(&file("times.mp4"));
+    let back: Vec<bool> = there.iter().rev().copied().collect();
+    for kind in ["avi", "mkv"] {
+        let input = file(&format!("times.{kind}"));
+        ok(&["video", "reverse", &input, &file("times-back.mp4")]);
+        assert_eq!(frames(&file("times-back.mp4")), back, "{kind} reversed");
+        ok(&["video", "concat", &input, &input, &file("times-twice.mp4")]);
+        assert_eq!(frames(&file("times-twice.mp4")), [&there[..], &there[..]].concat(), "{kind} joined");
+    }
+}
+
+#[test]
+fn concat_keeps_a_sound_that_goes_on_after_its_picture_and_clips_of_other_rates_in_step() {
+    setup();
+    // The beep is heard after the picture has ended.
+    let late = "aevalsrc='0.5*sin(6283*t)*between(t,1.1,1.4)':s=48000:d=1.5";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:size=160x120:rate=25:duration=1", "-f", "lavfi", "-i", late, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("tail.mp4")]);
+    ok(&["video", "concat", &file("tail.mp4"), &file("tail.mp4"), &file("tails.mp4")]);
+    all_near(&flashes_and_beeps(&file("tails.mp4")).1, &[1.1, 2.6], 0.03, "beeps");
+    // One picture at 10 a second, then six times a dark clip and a bright one with a tone, each three pictures at 12 a second.
+    for (name, light, tone, rate, length) in [("one", "gray", "0", "10", "0.1"), ("dark", "black", "0", "12", "0.25"), ("bright", "white", "0.5*sin(6283*t)", "12", "0.25")] {
+        let (light, tone) = (format!("color={light}:size=160x120:rate={rate}"), format!("aevalsrc={tone}:s=48000"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &light, "-f", "lavfi", "-i", &tone, "-t", length, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", &file(&format!("{name}.mov"))]);
+    }
+    let (one, dark, bright, joined) = (file("one.mov"), file("dark.mov"), file("bright.mov"), file("rates.mp4"));
+    let mut edit = vec!["video", "concat", one.as_str()];
+    edit.extend([dark.as_str(), bright.as_str()].repeat(6));
+    edit.push(&joined);
+    ok(&edit);
+    let expected: Vec<f64> = (0..6).map(|n| 0.35 + 0.5 * f64::from(n)).collect();
+    let (seen, heard) = flashes_and_beeps(&joined);
+    all_near(&heard, &expected, 0.02, "tones");
+    all_near(&seen, &expected, 0.06, "pictures"); // (within half a frame, of 0.1 s)
+}
+
+#[test]
+fn clips_of_one_and_two_frames_keep_their_picture_and_their_sound_in_a_join() {
+    setup();
+    // At 24, 25, 60 and 12 frames a second (the first clip's rate is that of the film), and a white picture with a tone.
+    let short = |name: &str, rate: &str, frames: &str| {
+        let length = format!("{}", frames.parse::<f64>().unwrap() / rate.parse::<f64>().unwrap());
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=0x303030:s=160x120:r={rate}"), "-f", "lavfi", "-i", "anullsrc=r=48000", "-frames:v", frames, "-t", &length, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", &file(name)]);
+        file(name)
+    };
+    let clips = [short("one24.mov", "24", "1"), short("one25.mov", "25", "1"), short("one60.mov", "60", "1"), short("two60.mov", "60", "2"), short("one12.mov", "12", "1"), short("two25.mov", "25", "2")];
+    let long = file("one-long.mp4");
+    flashing(&long, 1.0, 1.0, "24", &[0.5]);
+    for (place, rate) in [(0, 25.0), (1, 24.0), (2, 24.0)] {
+        let joined = file(&format!("shorts-{place}.mp4"));
+        let mut edit = vec!["video", "concat"];
+        let short: Vec<&str> = clips.iter().skip(if place == 0 { 1 } else { 0 }).map(String::as_str).collect();
+        match place {
+            0 => edit.extend(short.iter().copied().chain([long.as_str()])), // at the start
+            1 => edit.extend([&short[..3], &[long.as_str()][..], &short[3..], &[long.as_str()][..]].concat()), // in the middle
+            _ => edit.extend([&[long.as_str()][..], &short].concat()), // at the end
+        }
+        edit.push(&joined);
+        ok(&edit);
+        let (seen, heard) = flashes_and_beeps(&joined);
+        assert_eq!(heard.len(), if place == 1 { 2 } else { 1 }, "{heard:?}");
+        all_near(&seen, &heard, 0.5 / rate + 0.011, "pictures and tones");
+        let made = probe(&joined).unwrap();
+        let length = |stream: Option<&joedit::core::shared::Stream>| stream.unwrap().duration.unwrap();
+        near(length(made.video()), length(made.audio()), 0.5 / rate + 0.022);
+    }
+    // Four of one frame and two seconds: every frame is there.
+    let two = file("two-long.mp4");
+    flashing(&two, 2.0, 2.0, "30", &[1.0]);
+    ok(&["video", "concat", &clips[0], &clips[0], &clips[0], &clips[0], &two, &file("shorts.mp4")]);
+    assert_eq!(frame_count(&file("shorts.mp4")), 52);
+}
+
+#[test]
+fn slow_motion_keeps_every_sound_at_its_picture_to_the_end() {
+    setup();
+    let moments = [0.4, 1.2, 1.88, 2.6];
+    flashing(&file("slower.mp4"), 3.0, 3.0, "25", &moments);
+    for factor in [0.1, 0.25, 0.33] {
+        let slow = file(&format!("slower-{factor}.mp4"));
+        ok(&["video", "speed", &file("slower.mp4"), &slow, "--factor", &factor.to_string()]);
+        let (seen, heard) = flashes_and_beeps(&slow);
+        all_near(&heard, &moments.map(|at| at / factor), 0.04, "beeps");
+        all_near(&seen, &heard, 0.05, "flashes"); // (the picture has 25 frames a second)
+        let made = probe(&slow).unwrap();
+        near(made.audio().unwrap().duration.unwrap(), 3.0 / factor, 0.04);
+        near(made.video().unwrap().duration.unwrap(), 3.0 / factor, 0.04);
+    }
+}
+
+#[test]
+fn slow_motion_keeps_a_late_sound_and_the_first_picture_in_their_places() {
+    setup();
+    // A sound track that begins at 0.5 s, and one that begins with the picture (AAC, with its run-up).
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=1", "-itsoffset", "0.5", "-f", "lavfi", "-i", "sine=frequency=1000:duration=0.5", "-af", "volume=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("late-sound.mp4")]);
+    for factor in [0.5, 0.1] {
+        ok(&["video", "speed", &file("late-sound.mp4"), &file("late-slow.mp4"), "--factor", &factor.to_string()]);
+        near(flashes_and_beeps(&file("late-slow.mp4")).1[0], 0.5 / factor, 0.3);
+    }
+    flashing(&file("slow-in.mp4"), 1.0, 1.0, "25", &[0.4]);
+    ok(&["video", "speed", &file("slow-in.mp4"), &file("slow-out.mp4"), "--factor", "0.25", "--smooth"]);
+    let first = joedit::core::shared::run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_entries", "frame=pts_time", "-of", "csv=p=0", &file("slow-out.mp4")]).unwrap();
+    near(first.trim().trim_end_matches(',').parse().unwrap(), 0.0, 0.001);
+    let (seen, heard) = flashes_and_beeps(&file("slow-out.mp4"));
+    all_near(&seen, &[1.6], 0.1, "flash");
+    all_near(&heard, &[1.6], 0.1, "beep");
+}
+
+// An interpolator (macOS and Linux: it is a shell script) that copies the first picture, and spoils the thirtieth.
+#[cfg(unix)]
+#[test]
+fn a_picture_that_cannot_be_used_stops_the_ai_edit() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    setup();
+    flashing(&file("small-in.mp4"), 1.0, 1.0, "20", &[0.4]);
+    for (name, spoil) in [("gone", "rm \"$o/00000030.png\"; mkdir \"$o/00000030.png\""), ("broken", "head -c 60 \"$i/00000001.png\" > \"$o/00000030.png\"")] {
+        let home = fake_home(&format!("ai-{name}"));
+        symlink(lib().join("libs"), home.join("libs")).unwrap();
+        let program = home.join(".assets").join("interpolator").join("rife-ncnn-vulkan");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        let script = format!("#!/bin/sh\nwhile [ $# -gt 1 ]; do case $1 in -i) i=$2;; -o) o=$2;; -n) n=$2;; esac; shift; done\nk=1; while [ $k -le $n ]; do cp \"$i/00000001.png\" \"$o/$(printf %08d $k).png\"; k=$((k+1)); done\n{spoil}\n");
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let input = file("small-ai.mp4");
+        fs::copy(file("small-in.mp4"), &input).unwrap();
+        let run = cli_in(&home, &home, &["video", "interpolate", &input, &input, "--fps", "40", "--method", "ai"], &[]);
+        assert_eq!(run.code, 1, "{name}: {} {}", run.stdout, run.stderr);
+        assert!(fs::read(&input).unwrap() == fs::read(file("small-in.mp4")).unwrap(), "{name}: the video was replaced");
+    }
+}
+
+#[test]
+fn reverse_shows_every_frame_backwards_across_its_pieces() {
+    // 4K frames of one grey each: only 32 of them are decoded at a time.
+    setup();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:size=3840x2160:rate=25,format=gray,geq=lum='40+N*4'", "-frames:v", "40", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", &file("steps.mp4")]);
+    ok(&["video", "reverse", &file("steps.mp4"), &file("steps-back.mp4")]);
+    let greys = |path: &str| -> Vec<i32> {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-i", path, "-vf", "scale=16:16,format=gray", "-f", "rawvideo", &file("steps.raw")]);
+        fs::read(file("steps.raw")).unwrap().chunks(256).map(|frame| i32::from(frame[100])).collect()
+    };
+    let (there, back) = (greys(&file("steps.mp4")), greys(&file("steps-back.mp4")));
+    assert_eq!((there.len(), back.len()), (40, 40));
+    assert!(there.iter().rev().zip(&back).all(|(a, b)| (a - b).abs() <= 2), "{there:?} {back:?}");
+}
+
+#[test]
+fn stabilize_calms_a_shaking_camera_and_leaves_a_still_one_alone() {
+    setup();
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    // A picture full of detail, looked at through a window that shakes by up to 12 pixels; then another, held still.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "mandelbrot=size=720x480:rate=1:start_scale=0.02:end_pts=1", "-frames:v", "1", &file("scene.png")]);
+    let shaking = "loop=-1:1,fps=30,trim=end_frame=60,crop=640:400:'40+12*sin(n*1.9)':'40+12*sin(n*2.7)':exact=1,format=yuv420p,setsar=1[a];[1]loop=-1:1,fps=30,trim=end_frame=30,crop=640:400:40:40,negate,format=yuv420p,setsar=1[b];[a][b]concat";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("scene.png"), "-i", &file("scene.png"), "-filter_complex", &format!("[0]{shaking}"), "-c:v", "libx264", "-crf", "12", &file("shaken.mp4")]);
+    // (Written by x264 everywhere: the last check is on the pictures, not on how alike each encoder keeps them.)
+    let made = cli_with(&["video", "stabilize", &file("shaken.mp4"), &file("calm.mp4")], &[("JOEDIT_VIDEO_CPU", "1")]);
+    let result: serde_json::Value = serde_json::from_str(&made.stdout).unwrap_or_else(|_| panic!("{}", made.stderr));
+    assert_eq!(result["shots"], 2, "{result}");
+    assert!(result["zoom"].as_f64().unwrap() > 0.02, "{result}");
+    // How much changes from a frame to the next, in the shaking shot.
+    let changes = |path: &str| {
+        frame_at(path, 0.99, &file("calm-1.png"));
+        frame_at(path, 1.09, &file("calm-2.png"));
+        region_diff(&file("calm-1.png"), &file("calm-2.png"), "560x320+40+40")
+    };
+    let (before, after) = (changes(&file("shaken.mp4")), changes(&file("calm.mp4")));
+    assert!(after < before * 0.35, "it still shakes: {after} of {before}");
+    // The shot that stood still is the same picture.
+    frame_at(&file("shaken.mp4"), 2.5, &file("calm-3.png"));
+    frame_at(&file("calm.mp4"), 2.5, &file("calm-4.png"));
+    assert!(region_diff(&file("calm-3.png"), &file("calm-4.png"), "640x400+0+0") < 0.02);
+}
+
+#[test]
+fn stabilize_holds_a_dark_shot_together_however_hard_it_shakes() {
+    setup();
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    // Two plain boxes and a bright dot, in a window that shakes by up to 16 pixels a frame: hardly a point to follow.
+    let scene = "color=0x060708:s=576x324:r=24:d=3,drawbox=x=170:y=60:w=60:h=230:c=0x909090:t=fill,drawbox=x=260:y=20:w=60:h=230:c=0x707070:t=fill,drawbox=x=248:y=175:w=7:h=7:c=white:t=fill,gblur=sigma=1.2";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("{scene},crop=180:304:140+9*sin(2*n):8+5*cos(2.55*n),setsar=1,format=yuv420p"), "-c:v", "libx264", "-crf", "14", &file("dark.mp4")]);
+    let result = ok_json(&["video", "stabilize", &file("dark.mp4"), &file("dark-calm.mp4")]);
+    assert_eq!(result["shots"], 1, "{result}");
+    // Where the dot is in every frame, and the most its movement changes from one frame to the next, in pixels.
+    let worst_jump = |path: &str| {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-i", path, "-vf", "format=gray", "-f", "rawvideo", &file("dark.raw")]);
+        let places: Vec<[f64; 2]> = fs::read(file("dark.raw")).unwrap().chunks(180 * 304).map(|frame| {
+            let brightest = f64::from(*frame.iter().max().unwrap());
+            let bright = frame.iter().enumerate().map(|(at, light)| ([at % 180, at / 180], (f64::from(*light) - brightest * 0.8).max(0.0)));
+            let sum = bright.fold([0.0; 3], |[x, y, all], ([across, down], light)| [x + across as f64 * light, y + down as f64 * light, all + light]);
+            [sum[0] / sum[2], sum[1] / sum[2]]
+        }).collect();
+        places.windows(3).map(|p| (p[2][0] - 2.0 * p[1][0] + p[0][0]).hypot(p[2][1] - 2.0 * p[1][1] + p[0][1])).fold(0.0, f64::max)
+    };
+    let (before, now) = (worst_jump(&file("dark.mp4")), worst_jump(&file("dark-calm.mp4")));
+    assert!(before > 20.0 && now < 1.5, "the worst jump is {now} pixels, and was {before}");
+    // Three pictures of something else in the middle are not a shot of their own, to be enlarged by itself.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("dark.mp4"), "-f", "lavfi", "-i", "testsrc=s=180x304:r=24:d=3", "-filter_complex", "[0][1]overlay=enable='between(n,36,38)',format=yuv420p", "-c:v", "libx264", "-crf", "14", &file("dark-flash.mp4")]);
+    let result = ok_json(&["video", "stabilize", &file("dark-flash.mp4"), &file("dark-calm.mp4")]);
+    assert!(result["shots"] == 2 && frame_count(&file("dark-calm.mp4")) == 72, "{result}");
+}
+
+#[test]
+fn videos_of_every_size_are_steadied_and_slowed() {
+    setup();
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    // Points are looked for in cells of 16 pixels: every rest, tiny, very wide and very tall.
+    let mut sizes: Vec<(u32, u32)> = (0..16).step_by(2).map(|n| (96 + n, 80 + (n * 5) % 16)).collect();
+    sizes.extend([(160, 90), (640, 426), (2, 2), (8, 8), (24, 26), (640, 18), (18, 640), (2000, 16), (16, 2000)]);
+    for (width, height) in sizes {
+        let (clip, made) = (file(&format!("size-{width}x{height}.mp4")), file("size-made.mp4"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=s=640x480:r=12:d=0.5,scale={width}:{height},setsar=1,format=yuv420p"), "-c:v", "libx264", &clip]);
+        ok(&["video", "stabilize", &clip, &made]);
+        assert_eq!(frame_count(&made), 6, "{width}x{height}");
+        if has_asset("interpolator") && (width, height) == (160, 90) {
+            ok(&["video", "interpolate", &clip, &made, "--fps", "24", "--method", "ai"]);
+            assert_eq!(frame_count(&made), 12);
+            ok(&["video", "speed", &clip, &made, "--factor", "0.5", "--smooth"]);
+            assert_eq!(frame_count(&made), 12);
+        }
+    }
+}
+
+#[test]
+fn clips_made_alike_are_joined_without_encoding() {
+    setup();
+    ok(&["video", "trim", &file("in.mp4"), &file("part-1.mp4"), "--start", "0", "--end", "1"]);
+    // From between two frames: the one on screen comes first, at 0.
+    ok(&["video", "trim", &file("in.mp4"), &file("part-2.mp4"), "--start", "1.02", "--end", "2.5"]);
+    ok(&["video", "concat", &file("part-1.mp4"), &file("part-2.mp4"), &file("parts.mp4")]);
+    let pictures = |path: &str| joedit::core::shared::run_bytes("ffmpeg", &["-loglevel", "error", "-i", path, "-map", "0:v", "-f", "rawvideo", "-"]).unwrap();
+    assert!(pictures(&file("parts.mp4")) == [pictures(&file("part-1.mp4")), pictures(&file("part-2.mp4"))].concat(), "the same frames, to the bit");
+    let times = joedit::core::shared::run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time", "-of", "csv=p=0", &file("parts.mp4")]).unwrap();
+    let times: Vec<f64> = times.lines().map(|time| time.trim_end_matches(',').parse().unwrap()).collect();
+    assert!(times.iter().enumerate().all(|(n, time)| (time - n as f64 / 30.0).abs() < 0.001), "{times:?}");
+    let made = info(&file("parts.mp4"));
     assert!(made.has_audio);
-    frame_at(&file("long.mp4"), 11.95, &file("long-end.png"));
-    frame_at(&file("long-back.mp4"), 0.0, &file("long-back-start.png"));
-    assert!(region_diff(&file("long-end.png"), &file("long-back-start.png"), "160x120+0+0") < 0.05);
+    near(made.duration, 2.5, 0.05);
+    // What is seen and heard stays together from clip to clip.
+    flashing(&file("beat.mp4"), 1.0, 1.0, "25", &[0.4]);
+    let beat = file("beat.mp4");
+    ok(&["video", "concat", &beat, &beat, &beat, &beat, &file("beats.mp4")]);
+    let (seen, heard) = flashes_and_beeps(&file("beats.mp4"));
+    all_near(&seen, &[0.4, 1.4, 2.4, 3.4], 0.011, "flashes");
+    all_near(&heard, &[0.4, 1.4, 2.4, 3.4], 0.02, "beeps");
+    // An old codec that an .mp4 cannot hold is encoded.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-t", "1", "-c:v", "libtheora", &file("old.mkv")]);
+    ok(&["video", "concat", &file("old.mkv"), &file("old.mkv"), &file("old-twice.mkv")]);
+    near(info(&file("old-twice.mkv")).duration, 2.0, 0.05);
+}
+
+#[test]
+fn see_through_clips_stay_see_through() {
+    setup();
+    // A white square on a clear ground whose hidden colour is red.
+    let square = "color=red:size=160x120:rate=25,format=gbrap,geq=r=255:g='if(between(X,40,79)*between(Y,40,79),255,0)':b='if(between(X,40,79)*between(Y,40,79),255,0)':a='if(between(X,40,79)*between(Y,40,79),255,0)'";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", square, "-t", "1", "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", &file("square.mov")]);
+    ok(&["video", "trim", &file("square.mov"), &file("square-cut.mov"), "--start", "0.2", "--end", "0.8"]);
+    ok(&["video", "reverse", &file("square-cut.mov"), &file("square-back.mov")]);
+    ok(&["video", "frame", &file("square-back.mov"), &file("square.png"), "--time", "0.2"]);
+    assert_eq!(rgba(&file("square.png"), Some("1x1+10+10"))[3], 0, "the ground is clear");
+    assert_eq!(rgba(&file("square.png"), Some("1x1+60+60"))[3], 255, "the square is not");
+    // Where a file cannot be see-through, the ground is black, not the colour hidden in it.
+    ok(&["video", "convert", &file("square.mov"), &file("square.mp4")]);
+    frame_at(&file("square.mp4"), 0.2, &file("square-flat.png"));
+    assert!(mean(&file("square-flat.png"), Some("20x20+5+5")) < 0.03);
+    assert!(mean(&file("square-flat.png"), Some("20x20+50+50")) > 0.9);
+}
+
+#[test]
+fn a_recording_that_does_not_say_how_long_it_is_can_be_edited() {
+    setup();
+    // Written to a pipe, a file cannot go back to note its length.
+    let piped = joedit::core::shared::run_bytes("ffmpeg", &["-loglevel", "error", "-i", &file("in.mp4"), "-c", "copy", "-f", "matroska", "-"]).unwrap();
+    fs::write(file("live.mkv"), piped).unwrap();
+    near(info(&file("live.mkv")).duration, 3.0, 0.1);
+    ok(&["video", "fade", &file("live.mkv"), &file("live-faded.mp4"), "--out", "1"]);
+    ok(&["video", "speed", &file("live.mkv"), &file("live-fast.mp4"), "--factor", "2"]);
+    let fast = info(&file("live-fast.mp4"));
+    assert!(fast.has_audio);
+    near(fast.duration, 1.5, 0.1);
 }
 
 #[test]
@@ -221,6 +660,18 @@ fn a_sound_file_given_to_video_frame_says_it_has_no_picture() {
     assert_eq!(result.code, 1);
     assert!(result.stderr.contains("no picture"), "{}", result.stderr);
     assert!(cli(&["picture", "resize", &file("in.mp4"), &file("x.png"), "--width", "10"]).stderr.contains("not a picture"));
+}
+
+#[test]
+fn trim_keeps_the_sound_before_a_picture_that_begins_late() {
+    let clip = file("late-picture.mkv");
+    let tone = "aevalsrc='0.5*sin(6283*t)*between(t,0.6,0.8)':s=48000:d=5";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-itsoffset", "1", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=25:d=4", "-f", "lavfi", "-i", tone, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac", &clip]);
+    for (start, heard) in [("0.1", 0.5), ("0.5", 0.1)] {
+        let made = file("late-picture-made.mp4");
+        ok(&["video", "trim", &clip, &made, "--start", start, "--end", "3"]);
+        all_near(&flashes_and_beeps(&made).1, &[heard], 0.03, start);
+    }
 }
 
 #[test]
@@ -374,6 +825,36 @@ fn reframe_follow_keeps_a_moving_subject_in_the_crop() {
 }
 
 #[test]
+fn reframe_follow_reads_the_video_once_and_makes_the_same_from_its_cache() {
+    if !has_model("objects") || !has_gpu() {
+        return skip("objects model or graphics chip missing");
+    }
+    paint(&file("ball-quick.png"), 100, 100, |x, y| if in_circle(x, y, 50.0, 50.0, 45.0) { RED } else { CLEAR });
+    let watched = BadFfmpeg::new("once", &["onnx-community/dfine_s_coco-ONNX"]);
+    // A quick ball, without a cut and with one (after 2.2 seconds, to a darker place where it is on the left again).
+    let quick = "[0][1]overlay=x='20+t*110':y=130,format=yuv420p";
+    let cut = "[0][1]overlay=x='if(lt(t,2.2),500-t*30,40+(t-2.2)*30)':y=130,format=yuv420p,eq=brightness='if(lt(t,2.2),0,-0.5)':eval=frame";
+    for (name, filter) in [("quick", quick), ("cut", cut)] {
+        let clip = file(&format!("once-{name}.mp4"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xDDDDDD:s=640x360:r=30:d=4.5", "-i", &file("ball-quick.png"), "-filter_complex", filter, &clip]);
+        let (first, again, asked) = (file("once-first.mp4"), file("once-again.mp4"), file("once-asked.txt"));
+        let _ = fs::remove_file(&asked);
+        let run = watched.cli_with("", &["video", "reframe", &clip, &first, "--aspect", "9:16", "--follow", "--smooth", "1"], &[("ASKED", &asked)]);
+        assert_eq!(run.code, 0, "{name}: {}", run.stderr);
+        // ffmpeg makes the pictures for the looks, reads the frames and writes them. Only a cut is searched for.
+        let commands = fs::read_to_string(&asked).unwrap();
+        let reads = commands.lines().filter(|line| line.contains(&clip)).count();
+        assert_eq!(reads, if name == "cut" { 3 } else { 2 }, "{name}: {commands}");
+        let answer: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+        let cached = ok_json(&["video", "reframe", &clip, &again, "--aspect", "9:16", "--follow", "--smooth", "1"]);
+        assert!(answer["path"] == cached["path"] && answer["cached"] == 0 && cached["cached"] != 0, "{name}: {answer} {cached}");
+        // The frames that were made while the subject was still being found went by the same path.
+        let frames = |video: &str| std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-v", "error", "-i", video, "-map", "0:v", "-f", "framemd5", "-"]).output().unwrap().stdout;
+        assert!(frame_count(&first) == 135 && frames(&first) == frames(&again), "{name}: other frames");
+    }
+}
+
+#[test]
 fn reframe_follow_with_nothing_to_follow_holds_still() {
     if !has_model("objects") {
         return skip("objects model not installed");
@@ -457,6 +938,35 @@ fn interpolate_raises_the_frame_rate() {
     assert_eq!(info(&file("smooth.mp4")).fps, 60.0);
 }
 
+// Without a graphics chip stabilize is ffmpeg's deshake, which works in parts as interpolate does. (No computer has this
+// kind of chip outside a browser.)
+const NO_CHIP: &[(&str, &str)] = &[("WGPU_BACKEND", "webgpu")];
+
+fn ok_without_chip(args: &[&str]) {
+    let run = cli_with(args, NO_CHIP);
+    assert_eq!(run.code, 0, "{args:?}: {}", run.stderr);
+}
+
+#[test]
+fn a_gif_on_top_plays_again_and_again_and_raw_h264_is_trimmed() {
+    setup();
+    // Red, then blue, half a second each.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=60x60:r=10:d=0.5", "-f", "lavfi", "-i", "color=blue:s=60x60:r=10:d=0.5", "-filter_complex", "[0][1]concat", &file("two.gif")]);
+    ok(&["video", "overlay", &file("in.mp4"), &file("two.gif"), &file("gif-on-top.mp4")]);
+    assert_eq!(frame_count(&file("gif-on-top.mp4")), frame_count(&file("in.mp4")));
+    for (time, red) in [(0.25, true), (0.75, false), (2.25, true), (2.75, false)] {
+        frame_at(&file("gif-on-top.mp4"), time, &file("gif-on-top.png"));
+        let color = rgba(&file("gif-on-top.png"), Some("1x1+160+120"));
+        assert_eq!(color[0] > color[2], red, "at {time}: {color:?}");
+    }
+    flashing(&file("to-raw.mp4"), 2.0, 2.0, "25", &[1.0]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("to-raw.mp4"), "-an", "-c:v", "copy", &file("to-trim.h264")]);
+    ok(&["video", "trim", &file("to-trim.h264"), &file("raw-part.mov"), "--start", "0.6", "--end", "1.6"]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("raw-part.mov"), "-f", "lavfi", "-i", "anullsrc", "-c:v", "copy", "-shortest", &file("raw-heard.mov")]);
+    near(info(&file("raw-part.mov")).duration, 1.0, 0.05);
+    all_near(&flashes_and_beeps(&file("raw-heard.mov")).0, &[0.4], 0.05, "flash");
+}
+
 #[test]
 fn slow_filters_in_parts_make_what_one_run_makes() {
     // 9 s at a broken rate, with sound: long enough for both commands to work on several parts at once.
@@ -468,7 +978,7 @@ fn slow_filters_in_parts_make_what_one_run_makes() {
     let interpolated = "tpad=stop_mode=clone:stop=4,minterpolate=fps=50:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,trim=end_frame=450";
     for (command, flags, filter) in [("stabilize", vec!["--zoom", "0"], "deshake=rx=32:ry=32:edge=mirror"), ("interpolate", vec!["--fps", "50", "--method", "motion"], interpolated)] {
         let (made, whole) = (file(&format!("parts-{command}.mp4")), file(&format!("whole-{command}.mp4")));
-        ok(&[&["video", command, &clip, &made], flags.as_slice()].concat());
+        ok_without_chip(&[&["video", command, &clip, &made], flags.as_slice()].concat());
         run_ffmpeg(&["-loglevel", "error", "-y", "-i", &clip, "-vf", filter, "-c:v", "libx264", "-crf", "8", "-an", &whole]);
         let run = std::process::Command::new(joedit::core::shared::FFMPEG.as_str())
             .args(["-hide_banner", "-i", &made, "-i", &whole, "-lavfi", "[0]setpts=N[a];[1]setpts=N[b];[a][b]psnr=eof_action=endall", "-f", "null", "-"]).output().unwrap();
@@ -501,12 +1011,21 @@ fn slow_filters_keep_every_frame_of_unusual_files() {
     for (name, interpolated, stabilized, begins) in cases {
         for (command, flags, frames) in [("interpolate", vec!["--fps", "60", "--method", "motion"], interpolated), ("stabilize", vec![], stabilized)] {
             let made = file(&format!("{command}-{name}.mp4"));
-            ok(&[&["video", command, &file(name), &made], flags.as_slice()].concat());
+            ok_without_chip(&[&["video", command, &file(name), &made], flags.as_slice()].concat());
             if frames > 0 {
                 assert_eq!(frame_count(&made), frames, "{command} {name}");
             }
             near(joedit::core::shared::probe(&made).unwrap().video().unwrap().start_time.unwrap(), begins, 0.01);
         }
+        // On the graphics chip the first picture is there from the start on, so all the others keep their time.
+        let made = file(&format!("steady-{name}.mp4"));
+        ok(&["video", "stabilize", &file(name), &made]);
+        if stabilized > 0 {
+            assert_eq!(frame_count(&made), stabilized + (begins * 25.0).round() as usize, "stabilize {name}");
+        } else {
+            near(info(&made).duration, 3.0, 0.03); // (ffprobe takes raw video for another frame rate)
+        }
+        near(joedit::core::shared::probe(&made).unwrap().video().unwrap().start_time.unwrap(), 0.0, 0.01);
     }
 }
 
@@ -521,8 +1040,11 @@ fn slow_filters_keep_the_time_of_every_frame_in_trimmed_files_with_gaps() {
         run_ffmpeg(&["-loglevel", "error", "-y", "-ss", "1.5", "-i", &whole, "-c", "copy", &clip]);
         for (command, flags, filter) in [("stabilize", vec!["--zoom", "0"], "deshake=rx=32:ry=32:edge=mirror,fps=25"), ("interpolate", vec!["--fps", "50", "--method", "motion"], "tpad=stop_mode=clone:stop=4,minterpolate=fps=50:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,trim=end_frame=625")] {
             let (made, one_run) = (file(&format!("{name}-{command}.mp4")), file(&format!("{name}-{command}-one.mp4")));
-            ok(&[&["video", command, &clip, &made], flags.as_slice()].concat());
+            let edit = [&["video", command, &clip, &made], flags.as_slice()].concat();
             run_ffmpeg(&["-loglevel", "error", "-y", "-i", &clip, "-vf", filter, "-c:v", "libx264", &one_run]);
+            ok_without_chip(&edit);
+            assert_eq!(colours(&made), colours(&one_run), "{command} {name} without a chip");
+            ok(&edit);
             assert_eq!(colours(&made), colours(&one_run), "{command} {name}");
         }
     }
@@ -567,7 +1089,7 @@ fn turned_footage_may_change_size_too() {
             let clip = turned(&plain);
             let size = if ["90", "270"].contains(&degrees) { "180:320" } else { "320:180" };
             // (Colors as smooth as read_frames makes them.)
-            let filters = format!("scale={size}:flags=bicublin+accurate_rnd+full_chroma_int,format=rgba");
+            let filters = format!("scale={size}:flags=neighbor+accurate_rnd+full_chroma_int,format=rgba");
             let shown = std::process::Command::new(FFMPEG.as_str()).args(["-v", "error", "-i", &clip, "-vf", &filters, "-f", "rawvideo", "-"]).output().unwrap().stdout;
             let ours: Vec<u8> = read_frames(&clip, &FrameOptions::default()).unwrap().flat_map(|frame| frame.unwrap().pixels).collect();
             assert!(ours == shown, "{name}: not as ffmpeg turns it");
@@ -580,6 +1102,34 @@ fn turned_footage_may_change_size_too() {
     if has_model("faces") {
         ok(&["video", "blur-faces", &file("turned90-display_hflip.mp4"), &file("turned-faces.mp4")]);
         assert_eq!(colours(&file("turned-faces.mp4")), "25 red, 25 green, 25 blue");
+    }
+}
+
+#[test]
+fn a_png_of_a_frame_has_the_right_colors_whatever_the_video_stores() {
+    for chroma in ["420", "422", "444"] {
+        for depth in ["", "10le", "12le"] {
+            let format = format!("yuv{chroma}p{depth}");
+            let (clip, still) = (file(&format!("stored-{format}.mkv")), file(&format!("stored-{format}.png")));
+            let filters = format!("scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format={format}");
+            run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=2:d=1", "-vf", &filters, "-c:v", "ffv1", "-colorspace", "bt709", "-color_range", "tv", &clip]);
+            ok(&["video", "frame", &clip, &still, "--time", "0"]);
+            // The reference: another converter (zimg).
+            let raw = |input: &str, filters: &str| {
+                let run = std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-v", "error", "-i", input, "-frames:v", "1", "-vf", filters, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).output().unwrap();
+                assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+                run.stdout
+            };
+            let (ours, right) = (raw(&still, "null"), raw(&clip, "zscale=f=bicubic:r=full:m=gbr,format=gbrp"));
+            assert_eq!(ours.len(), right.len(), "{format}");
+            let off: f64 = ours.iter().zip(&right).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / ours.len() as f64;
+            assert!(off < 4.0, "{format}: {off:.1} off on average");
+            let at = (100 * 320 + 100) * 3;
+            assert!(ours[at] < 5 && ours[at + 1] > 250 && ours[at + 2] < 5, "{format}: green came back as {:?}", &ours[at..at + 3]);
+            // What is stored in more than 8 bits stays so.
+            let deep = probe(&still).unwrap().video().unwrap().pix_fmt.clone().unwrap();
+            assert_eq!(deep.contains("48"), !depth.is_empty(), "{format} became {deep}");
+        }
     }
 }
 
@@ -625,6 +1175,12 @@ fn interpolate_with_ai_keeps_the_length_and_the_sound() {
     assert_eq!(made.fps, 48.0);
     near(made.duration, info(&file("in.mp4")).duration, 0.1);
     assert!(made.has_audio);
+    // A frame rate that changes adds no frame.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30", "-vf", "select='not(mod(n,3))+lt(n,10)'", "-t", "1.3", "-fps_mode", "vfr", "-c:v", "libx264", "-bf", "0", "-pix_fmt", "yuv420p", &file("changing.mp4")]);
+    let length = joedit::core::shared::run("ffprobe", &["-v", "error", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", &file("changing.mp4")]).unwrap();
+    let length = length.lines().map(|line| line.split(',').filter_map(|n| n.parse::<f64>().ok()).sum()).fold(0.0, f64::max);
+    ok(&["video", "interpolate", &file("changing.mp4"), &file("changing-ai.mp4"), "--fps", "60", "--method", "ai"]);
+    near(info(&file("changing-ai.mp4")).duration, length, 0.009);
 }
 
 #[test]
@@ -857,6 +1413,17 @@ fn jump_cuts_keep_picture_and_sound_together() {
 }
 
 #[test]
+fn thousands_of_jump_cuts_work() {
+    // A long talk: a beep every second for 40 minutes.
+    setup();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=gray:size=32x32:rate=10", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(440*2*PI*t)*lt(mod(t,1),0.1)':s=8000", "-t", "2400", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", &file("long-talk.mp4")]);
+    let result = ok_json(&["video", "remove-silence", &file("long-talk.mp4"), &file("long-talk-cut.mp4"), "--min", "0.5"]);
+    assert!(result["cuts"].as_u64().unwrap() > 2000, "{result}");
+    let made = info(&file("long-talk-cut.mp4"));
+    near(made.picture_duration, result["after"].as_f64().unwrap(), 0.2);
+}
+
+#[test]
 fn frame_at_the_very_end_gives_the_last_frame() {
     setup();
     let length = info(&file("in.mp4")).duration;
@@ -1074,6 +1641,27 @@ fn an_hdr_video_on_top_of_hdr_footage_gets_the_same_colours() {
 }
 
 #[test]
+fn smooth_slow_motion_makes_the_frames_between() {
+    setup();
+    let short = file("smooth-in.mp4");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &short]);
+    ok(&["video", "speed", &short, &file("slow-plain.mp4"), "--factor", "0.5"]);
+    ok(&["video", "speed", &short, &file("slow-smooth.mp4"), "--factor", "0.5", "--smooth"]);
+    let made = info(&file("slow-smooth.mp4"));
+    near(made.duration, 2.0, 0.1);
+    assert_eq!((made.fps, made.has_audio), (15.0, true));
+    // How many frames are not the one before again.
+    let new_ones = |path: &str| {
+        let frames = joedit::core::shared::run_bytes("ffmpeg", &["-loglevel", "error", "-i", path, "-vf", "format=gray", "-f", "rawvideo", "-"]).unwrap();
+        let frames: Vec<&[u8]> = frames.chunks(320 * 240).collect();
+        frames.windows(2).filter(|pair| pair[0].iter().zip(pair[1]).filter(|(a, b)| a.abs_diff(**b) > 24).count() > 100).count()
+    };
+    let (plain, smooth) = (new_ones(&file("slow-plain.mp4")), new_ones(&file("slow-smooth.mp4")));
+    assert!(plain <= 15 && smooth >= 26, "plain {plain}, smooth {smooth}");
+    assert_eq!(cli(&["video", "speed", &short, &file("x.mp4"), "--factor", "2", "--smooth"]).code, 1);
+}
+
+#[test]
 fn slow_motion_keeps_sharp_sounds_in_sync() {
     // A beep every 0.8 s; after half speed each beep's sound must be centred where the slowed time puts it.
     run_ffmpeg(&[
@@ -1149,4 +1737,29 @@ fn footage_with_an_odd_changing_frame_rate_gets_a_usual_one() {
         assert_eq!(info(&file(made)).rate, "48/1", "{made}");
     }
     near(info(&file("odd-rate-out.mp4")).duration, 1.0, 0.05);
+    // Joins and speed get the rate that the other edits pick too.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=r=30:s=64x64:d=1", "-pix_fmt", "yuv420p", &file("usual-rate.mp4")]);
+    ok(&["video", "speed", &file("odd-rate.mp4"), &file("odd-rate-out.mp4"), "--factor", "2"]);
+    ok(&["video", "concat", &file("odd-rate.mp4"), &file("usual-rate.mp4"), &file("odd-rate-join.mp4")]);
+    for made in ["odd-rate-out.mp4", "odd-rate-join.mp4"] {
+        assert_eq!(info(&file(made)).rate, "48/1", "{made}");
+    }
+}
+
+#[test]
+fn raw_video_is_trimmed_at_its_own_rate() {
+    let (raw, made) = (file("raw-rate.h264"), file("raw-rate.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=r=30000/1001:s=320x180:d=3", "-pix_fmt", "yuv420p", &raw]);
+    ok(&["video", "trim", &raw, &made, "--start", "0", "--end", "2"]);
+    assert_eq!((info(&made).rate.as_str(), frame_count(&made)), ("30000/1001", 60));
+}
+
+#[test]
+fn a_transport_stream_is_trimmed_at_the_asked_place() {
+    // A key frame every 2 seconds, in a file so big that ffmpeg, which guesses the place in it, lands on the key frame after it.
+    let (stream, made) = (file("place.ts"), file("place.mp4"));
+    let colors = "color=red:s=640x360:r=25:d=2[r];color=lime:s=640x360:r=25:d=2[g];color=blue:s=640x360:r=25:d=2[b];[r][g][b]concat=n=3,noise=alls=40:allf=t";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", colors, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "50", "-sc_threshold", "0", &stream]);
+    ok(&["video", "trim", &stream, &made, "--start", "2.4", "--end", "5.4"]);
+    assert_eq!(colours(&made), "40 green, 35 blue");
 }

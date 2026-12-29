@@ -831,6 +831,50 @@ fn render_options_choose_codec_size_fps_quality_and_sound_only_outputs() {
     assert!(run.code == 1 && run.stderr.contains("--sheet needs a picture"), "{}", run.stderr);
 }
 
+// The render's own check finds the same black and still stretches as the check of any file, also where they go on
+// through a cut, end at one, or come from the encoder.
+#[test]
+fn black_and_still_stretches_are_the_ones_the_check_finds_in_the_file() {
+    let dir = folder("movie-moments", &[]);
+    // Two seconds of something moving, then its last picture for three more; and a black film.
+    let still = "testsrc2=s=320x180:r=25:d=2,tpad=stop_mode=clone:stop_duration=3";
+    for (source, name) in [(still, "still.mp4"), ("color=black:s=320x180:r=25:d=2", "black.mp4")] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p", &at(&dir, name)]);
+    }
+    let scenes = json!([{ "video": "still.mp4" }, { "video": "black.mp4", "to": 1 }, { "video": "black.mp4", "to": 1.2 }, { "video": "still.mp4", "to": 1.5 }]);
+    let film = |name: &str, scenes: Value| write(&dir, name, &json!({ "size": "320x180", "fps": 25, "scenes": scenes }));
+    let movie = film("moments.json", scenes);
+    let found = |report: &Value| -> Vec<(String, String)> {
+        let lists = [&report["problems"], &report["expected"]];
+        let all = lists.into_iter().filter_map(Value::as_array).flatten();
+        let picture = all.filter(|p| p["problem"].as_str().is_some_and(|text| text.contains("black picture") || text.contains("frozen")));
+        picture.map(|p| (p["problem"].as_str().unwrap().split(' ').next().unwrap().to_string(), p["at"].as_str().unwrap().to_string())).collect()
+    };
+    for (codec, name) in [("h264", "a.mp4"), ("hevc", "b.mov"), ("prores", "c.mov")] {
+        let output = at(&dir, name);
+        let made = found(&ok_json(&["movie", "render", &movie, &output, "--codec", codec])["check"]);
+        let stretches = [("black", "0:05.0-0:07.2"), ("frozen", "0:02.0-0:05.0"), ("frozen", "0:05.0-0:07.2")];
+        assert_eq!(made, stretches.map(|(what, at)| (what.to_string(), at.to_string())), "{codec}");
+        assert_eq!(made, found(&ok_json(&["check", &output])), "{codec}");
+    }
+    // Exactly two still seconds before a cut; the same still picture in two scenes, a shade apart; and a fine
+    // flicker that the lowest quality leaves out.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "smptebars=s=320x180:r=25:d=0.04,tpad=stop_mode=clone:stop_duration=3,drawbox=x=0:y=0:w=8:h=8:c=white:t=fill", "-crf", "1", "-pix_fmt", "yuv420p", &at(&dir, "shade.mp4")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "smptebars=s=320x180:r=25:d=0.04,tpad=stop_mode=clone:stop_duration=3", "-crf", "1", "-pix_fmt", "yuv420p", &at(&dir, "held.mp4")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "nullsrc=s=320x180:r=25:d=4,geq=lum='110+6*mod(N,2)*mod(X+Y,2)':cb=128:cr=128", "-crf", "0", "-pix_fmt", "yuv420p", &at(&dir, "flicker.mp4")]);
+    let films = [
+        ("two-seconds.json", json!([{ "video": "still.mp4", "to": 4 }, { "video": "still.mp4", "to": 1.5 }]), "17"),
+        ("a-shade.json", json!([{ "video": "held.mp4", "to": 1.4 }, { "video": "shade.mp4", "to": 1.4 }]), "17"),
+        ("flicker.json", json!([{ "video": "flicker.mp4" }]), "51"),
+    ];
+    for (name, scenes, quality) in films {
+        let output = at(&dir, "out.mp4");
+        let made = found(&ok_json(&["movie", "render", &film(name, scenes), &output, "--quality", quality])["check"]);
+        assert_eq!(made.iter().map(|(what, _)| what.as_str()).collect::<Vec<_>>(), ["frozen"], "{name}");
+        assert_eq!(made, found(&ok_json(&["check", &output])), "{name}");
+    }
+}
+
 // ---------- 3.2 review fixes ----------
 
 #[test]
@@ -949,14 +993,14 @@ fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
         ],
     });
     let movie = write(&dir, "keys.json", &film);
-    // The names CACHE_VERSION 12 gives this movie's cached parts and picture (a final and a draft), encoded
+    // The names CACHE_VERSION 14 gives this movie's cached parts and picture (a final and a draft), encoded
     // by the processor: a part made by NVIDIA's encoder has a name of its own.
     for args in [&["movie", "render", &movie, &at(&dir, "keys.mp4")][..], &["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]] {
         let run = cli_with(args, &[("JOEDIT_VIDEO_CPU", "1")]);
         assert_eq!(run.code, 0, "{}", run.stderr);
     }
-    for name in ["part-b88f32e821dc3446.mp4", "part-51cb236c1e292294.mp4", "picture-9fbe23124f20bddf.mp4", "part-ff679f42e2fe796f.mp4", "part-8c2c6e27b0e01071.mp4", "picture-cb827df2a870e312.mp4"] {
-        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 12");
+    for name in ["part-b8404970d789aee0.mp4", "part-72d994c6682706a1.mp4", "picture-9c7b5af3397a0b2d.mp4", "part-9cd65069acbe7da2.mp4", "part-a535692ede721dd0.mp4", "picture-0fbffb00710f475b.mp4"] {
+        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 14");
     }
     // A movie written from the Rust types reads back as valid (fields not given are left out, not null).
     use joedit::areas::movie::{Movie, Scene, validate};
@@ -1392,15 +1436,20 @@ fn a_film_wide_video_goes_on_through_a_scene_cut() {
     // More, fewer and as many frames a second as the film, and a rate that does not fit it.
     for clip_fps in [60, 6, 10, 7] {
         brighter(&at(&dir, "clip.mp4"), clip_fps);
-        let shown = |scenes: &[f64]| {
+        let shown = |scenes: &[f64], quality: &[&str]| {
             let scenes: Vec<Value> = scenes.iter().map(|d| json!({ "color": "black", "duration": d })).collect();
             let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "scenes": scenes, "layers": [{ "video": "clip.mp4", "width": 1 }] }));
-            ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+            ok(&[&["movie", "render", &movie, &at(&dir, "out.mp4")], quality].concat());
             first_pixels(&at(&dir, "out.mp4"))
         };
-        let (one, three) = (shown(&[2.0]), shown(&[0.7, 0.6, 0.7]));
-        assert_eq!(one.len(), 20);
-        assert!(one.iter().zip(&three).all(|(a, b)| a.abs_diff(*b) <= 1), "{clip_fps} fps: {one:?}\nin three scenes: {three:?}");
+        // Each frame shows the clip's own picture of that moment (the light of a second of it goes up by 90 of 219).
+        let one = shown(&[2.0], &["--quality", "0"]);
+        let wanted: Vec<u8> = (0..20).map(|n| ((4.0 + 90.0 * f64::from(n * clip_fps / 10) / f64::from(clip_fps)) * 255.0 / 219.0) as u8).collect();
+        same_frames(&one, &wanted, 2);
+        same_frames(&shown(&[0.7, 0.6, 0.7], &["--quality", "0"]), &one, 1);
+        // At the quality films have by default, the frames are still those (each 0.1 s is 10 brighter).
+        same_frames(&shown(&[2.0], &[]), &one, 3);
+        same_frames(&shown(&[0.7, 0.6, 0.7], &[]), &one, 3);
     }
 }
 
@@ -1543,5 +1592,707 @@ fn a_clips_sound_that_starts_after_its_picture_stays_there() {
         ok(&["movie", "render", &write(&dir, "movie.json", &film), &output]);
         let sound = joedit::areas::sound::mono_of(&output).unwrap();
         near(sound.iter().position(|v| v.abs() > 0.01).unwrap() as f64 / 48000.0, 0.978, 0.03);
+    }
+}
+
+// ---------- 4.1: what the render must notice ----------
+
+// joEdit with an ffmpeg that does something wrong in some of its runs. fault: lines of bash that may change `args` (the
+// arguments) before the real one, `$real`, runs with them. `$all` is all of them as one text.
+#[cfg(unix)]
+struct Faulty {
+    home: String,
+}
+
+#[cfg(unix)]
+impl Faulty {
+    fn new(dir: &str, fault: &str) -> Faulty {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = at(dir, "home");
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(at(&home, "libs/ffmpeg")).unwrap();
+        let link_all = |from: &Path, to: &str, but: &str| {
+            for entry in fs::read_dir(from).unwrap().map(|entry| entry.unwrap()).filter(|entry| entry.file_name() != but) {
+                symlink(entry.path(), Path::new(to).join(entry.file_name())).unwrap();
+            }
+        };
+        link_all(&lib(), &home, "libs");
+        link_all(&lib().join("libs"), &at(&home, "libs"), "ffmpeg");
+        link_all(&lib().join("libs/ffmpeg"), &at(&home, "libs/ffmpeg"), "ffmpeg");
+        let program = at(&home, "libs/ffmpeg/ffmpeg");
+        let frames = "frames() { for i in \"${!args[@]}\"; do if [ \"${args[i]}\" = -frames:v ]; then args[i+1]=$1; fi; done; }";
+        let real = lib().join("libs/ffmpeg/ffmpeg");
+        fs::write(&program, format!("#!/bin/bash\nreal='{}'\nargs=(\"$@\")\nall=\" $* \"\n{frames}\n{fault}\nexec \"$real\" \"${{args[@]}}\"\n", real.display())).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        Faulty { home }
+    }
+
+    fn render(&self, movie: &str, output: &str) -> Run {
+        let jobs = jobs_folder().to_string_lossy().into_owned();
+        cli_in(Path::new(&self.home), Path::new("."), &["movie", "render", movie, output], &[("JOEDIT_JOBS", &jobs)])
+    }
+}
+
+// How ffmpeg is called: to encode the frames of a part, to read a clip's frames, to put picture and sound together.
+#[cfg(unix)]
+const ENCODES: &str = r#"[[ "$all" == *" -f rawvideo "*" -i - "* ]]"#;
+#[cfg(unix)]
+const READS: &str = r#"[[ "$all" == *" -fps_mode passthrough -f rawvideo - " ]]"#;
+#[cfg(unix)]
+const MUXES: &str = r#"[[ "$all" == *" -map 1:a:0 "* ]]"#;
+
+// Each frame of `shown` is the one of `wanted` with the same number.
+fn same_frames(shown: &[u8], wanted: &[u8], within: u8) {
+    assert_eq!(shown.len(), wanted.len(), "{shown:?}\nnot {wanted:?}");
+    assert!(shown.iter().zip(wanted).all(|(a, b)| a.abs_diff(*b) <= within), "{shown:?}\nnot {wanted:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_encoder_that_stops_early_fails_the_render_and_leaves_nothing_in_the_cache() {
+    let dir = folder("movie-short-encoder", &[]);
+    brighter(&at(&dir, "clip.mp4"), 15);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 15, "scenes": [{ "video": "clip.mp4" }] }));
+    // Without a word, and with one (ffmpeg then still ends as if all went well).
+    for (fault, says) in [("frames 28", "30 frames"), ("frames 4", "30 frames"), ("frames 12; echo 'Something went wrong' >&2", "Something went wrong")] {
+        let run = Faulty::new(&dir, &format!("if {ENCODES}; then {fault}; fi")).render(&movie, &at(&dir, "short.mp4"));
+        assert!(run.code == 1 && run.stderr.contains(says), "{fault}: {}{}", run.stdout, run.stderr);
+        assert!(!Path::new(&at(&dir, "short.mp4")).exists());
+    }
+    assert_eq!(ok_json(&["movie", "render", &movie, &at(&dir, "out.mp4")])["cached"], 0);
+    same_frames(&first_pixels(&at(&dir, "out.mp4")), &first_pixels(&at(&dir, "clip.mp4")), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_clip_that_is_not_read_to_its_end_fails_the_render() {
+    let dir = folder("movie-short-decoder", &[]);
+    brighter(&at(&dir, "clip.mp4"), 15);
+    let video = json!({ "video": "clip.mp4" });
+    let crossed = json!({ "video": "clip.mp4", "transition": { "type": "fade", "duration": 0.4 } });
+    let films = [("alone", json!([video])), ("in two parts", json!([video, crossed])), ("held", json!([{ "video": "clip.mp4", "duration": 3 }]))];
+    let frame = 64 * 64 * 3 / 2;
+    let faults = [
+        ("stops early", "frames 12".to_string()),
+        ("lacks its last frame", format!("all=$(mktemp); \"$real\" \"${{args[@]}}\" > $all; head -c $(($(wc -c < $all) - {frame})) $all; rm $all; exit 0")),
+        ("stops and says why", "frames 12; echo 'Something went wrong' >&2".to_string()),
+        ("half a frame", format!("\"$real\" \"${{args[@]}}\" | head -c {}; exit 0", frame * 12 + 100)),
+        ("fails after its last frame", "\"$real\" \"${args[@]}\"; exit 1".to_string()),
+    ];
+    for (film, scenes) in &films {
+        let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 15, "scenes": scenes }));
+        for (what, fault) in &faults {
+            let run = Faulty::new(&dir, &format!("if {READS}; then {fault}; fi")).render(&movie, &at(&dir, "short.mp4"));
+            assert!(run.code == 1 && run.stderr.contains("clip.mp4"), "{film}, {what}: {}{}", run.stdout, run.stderr);
+            assert!(!fault.contains("Something") || run.stderr.contains("Something went wrong"), "{film}: {}", run.stderr);
+        }
+        let _ = fs::remove_dir_all(at(&dir, ".joedit-cache"));
+        ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+    }
+    // The clip that is over holds its last frame, as asked.
+    let mut wanted = first_pixels(&at(&dir, "clip.mp4"));
+    wanted.resize(45, wanted[29]);
+    same_frames(&first_pixels(&at(&dir, "out.mp4")), &wanted, 3);
+}
+
+// Held after the clip is over, at any speed: 30 frames that get brighter, played from a moment in the middle.
+#[test]
+fn a_clip_held_past_its_end_at_another_speed_shows_the_frames_it_has() {
+    let dir = folder("movie-held-speed", &[]);
+    brighter(&at(&dir, "clip.mp4"), 15);
+    let clip = first_pixels(&at(&dir, "clip.mp4"));
+    for speed in [0.5, 1.0, 1.7, 2.0, 3.0, 8.0] {
+        for from in [0.0, 0.6, 1.2] {
+            let crossed = json!({ "color": "black", "duration": 1, "transition": { "type": "fade", "duration": 0.4 } });
+            let scenes = json!([{ "video": "clip.mp4", "from": from, "speed": speed, "duration": 5 }, crossed]);
+            let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 15, "scenes": scenes }));
+            ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+            let shown = first_pixels(&at(&dir, "out.mp4"));
+            let first = from * 15.0;
+            let end = ((30.0 - first) / speed - 0.02f64).ceil(); // the scene's frames before the clip is over
+            for (n, pixel) in shown[..69].iter().enumerate() {
+                let wanted = clip[(first + (n as f64).min(end - 1.0) * speed + 0.02).floor() as usize];
+                assert!(pixel.abs_diff(wanted) <= 3, "speed {speed}, from {from}, frame {n}: {pixel}, not {wanted}");
+            }
+        }
+    }
+}
+
+// ffmpeg rounds the times in a file to the file's own steps, which are a hundredth of a second in a GIF and a whole picture
+// in an .avi. So a clip can be over a frame or two before its times say.
+#[test]
+fn clips_with_coarse_times_are_not_refused_at_any_start_speed_and_rate() {
+    let dir = folder("movie-coarse-times", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=96x64:r=10:d=2", &at(&dir, "plain.gif")]);
+    let movie = write(&dir, "movie.json", &json!({ "size": "96x64", "fps": 25, "scenes": [{ "video": "plain.gif", "from": 0.33, "speed": 2.75, "duration": 3 }] }));
+    ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+    assert_eq!(frames_of(&at(&dir, "out.mp4")), 75);
+    brighter(&at(&dir, "clip.mp4"), 10);
+    let clip = first_pixels(&at(&dir, "clip.mp4"));
+    let gray = "split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=none";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at(&dir, "clip.mp4"), "-vf", gray, &at(&dir, "clip.gif")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at(&dir, "clip.mp4"), "-c", "copy", &at(&dir, "clip.avi")]);
+    for name in ["clip.gif", "clip.avi"] {
+        for fps in [12.5, 23.976, 60.0] {
+            // Twelve starts and speeds in one film. The crossfades make the ends of clips parts of their own.
+            let whole = |seconds: f64| (seconds * fps).round() / fps;
+            let (long, cross) = (whole(2.0), whole(0.4));
+            let plays: Vec<(f64, f64)> = (0..12).map(|n| (f64::from(n * 37 % 180) / 100.0, [2.75, 0.7, 1.0, 3.3, 1.9, 7.1, 0.35][n as usize % 7])).collect();
+            let scenes: Vec<Value> = plays
+                .iter()
+                .enumerate()
+                .map(|(n, (from, speed))| {
+                    let mut scene = json!({ "video": name, "from": from, "speed": speed, "duration": long });
+                    if n % 3 == 1 {
+                        scene["transition"] = json!({ "type": "fade", "duration": cross });
+                    }
+                    scene
+                })
+                .collect();
+            let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": fps, "scenes": scenes }));
+            ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+            let shown = first_pixels(&at(&dir, "out.mp4"));
+            let mut start = 0.0;
+            for (n, (from, speed)) in plays.iter().enumerate() {
+                let crossed = if n % 3 == 1 { cross } else { 0.0 };
+                start -= crossed;
+                let first = (start * fps).round() as usize;
+                let end = ((2.0 - from) / speed * fps).ceil() - 1.0; // the last frame before the clip is over, which is held
+                for frame in ((crossed * fps).round() as usize + 1)..((1.5 * fps) as usize) {
+                    // The picture due at that moment, or a neighbour of it.
+                    let due = (((from + (frame as f64).min(end) / fps * speed) * 10.0) as usize).min(19);
+                    let (pixel, least, most) = (shown[first + frame], clip[due.saturating_sub(1)] - 3, clip[(due + 1).min(19)] + 3);
+                    assert!((least..=most).contains(&pixel), "{name}, {fps} fps, from {from} at {speed}, frame {frame}: {pixel}, not {least} to {most}");
+                }
+                start += long;
+            }
+        }
+    }
+}
+
+// A camera's .ts (.mts) and an .mpg have no list of their key frames, and ffmpeg lands between two of them.
+#[test]
+fn a_ts_or_mpg_clip_starts_with_the_picture_that_is_due() {
+    let dir = folder("movie-ts-start", &[]);
+    // Lighter by 24 a second, under the fine noise that gives a file the size of a camera's.
+    let source = "nullsrc=s=320x180:r=25:d=8,geq=lum='24+24*T':cb=128:cr=128,noise=c0s=6:allf=t";
+    let encodes = [("clip.ts", ["libx264", "-crf", "12"]), ("clip.mts", ["libx264", "-crf", "12"]), ("clip.mpg", ["mpeg2video", "-q:v", "3"])];
+    for (name, encode) in encodes {
+        let form: &[&str] = if name.ends_with("mts") { &["-f", "mpegts"] } else { &[] };
+        run_ffmpeg(&[&["-loglevel", "error", "-y", "-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p", "-g", "50", "-c:v"][..], &encode, form, &[&at(&dir, name)]].concat());
+        let starts = [0.3, 0.64, 1.12, 1.8, 2.0, 2.52, 3.32, 4.72, 6.2, 7.48];
+        let scenes: Vec<Value> = starts.iter().map(|from| json!({ "video": name, "from": from, "duration": 0.4 })).collect();
+        let movie = write(&dir, "movie.json", &json!({ "size": "320x180", "fps": 25, "scenes": scenes }));
+        ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+        let light = |file: &str| {
+            run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at(&dir, file), "-vf", "scale=16:16:flags=area", "-crf", "0", &at(&dir, "small.mp4")]);
+            first_pixels(&at(&dir, "small.mp4"))
+        };
+        let (clip, shown) = (light(name), light("out.mp4"));
+        assert_eq!(shown.len(), 100);
+        for (n, from) in starts.iter().enumerate() {
+            for frame in 0..10 {
+                let due = clip[(from * 25.0_f64).floor() as usize + frame];
+                assert!(shown[n * 10 + frame].abs_diff(due) <= 3, "{name} from {from}, frame {frame}: {}, not {due}", shown[n * 10 + frame]);
+            }
+        }
+    }
+}
+
+// Files that are unusual, but whole (or whole but for their last picture), play: each frame shows the picture that is due.
+#[test]
+fn healthy_odd_clips_are_not_refused() {
+    let dir = folder("movie-odd-clips", &[]);
+    brighter(&at(&dir, "clip.mp4"), 10);
+    let clip = first_pixels(&at(&dir, "clip.mp4"));
+    let (first, second) = (at(&dir, "clip.mp4"), at(&dir, "longer.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-stream_loop", "1", "-i", &first, "-c", "copy", &second]);
+    // A file, how ffmpeg makes it from the clip, and which of the clip's 20 pictures the film shows.
+    let all = || (0..20).collect::<Vec<usize>>();
+    let held = |frames: usize| (0..frames).map(|n| n.min(19)).collect::<Vec<usize>>();
+    let sound = |long: &'static str| ["-f", "lavfi", "-i", long, "-map", "0:v", "-map", "1:a", "-c:v", "copy"].to_vec();
+    let made: Vec<(&str, Vec<&str>, Vec<usize>)> = vec![
+        ("two-tracks.mp4", vec!["-i", &second, "-map", "0:v", "-map", "1:v", "-c", "copy"], held(40)),
+        ("longer-sound.mp4", sound("sine=d=3"), held(30)),
+        ("shorter-sound.mp4", sound("sine=d=1"), all()),
+        ("gap.mp4", vec!["-vf", "select='not(between(n,5,12))'", "-fps_mode", "vfr", "-c:v", "libx264", "-crf", "0"], (0..20).map(|n| if (5..=12).contains(&n) { 4 } else { n }).collect()),
+        ("edit-list.mp4", vec!["-ss", "0.6", "-i", &first, "-map", "1", "-c", "copy"], (6..20).collect()),
+        ("moving.gif", vec!["-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=none"], all()),
+        ("live.webm", vec!["-c:v", "libvpx", "-crf", "4", "-b:v", "2M", "-live", "1"], all()),
+        ("one-frame.mp4", vec!["-frames:v", "1", "-c", "copy"], vec![0]),
+        ("one-frame.h264", vec!["-frames:v", "1", "-crf", "0"], vec![0; 30]),
+        ("one-frame.mkv", vec!["-frames:v", "1", "-c", "copy", "-live", "1"], vec![0; 30]),
+        ("late.ts", vec!["-c", "copy", "-output_ts_offset", "7"], all()),
+        ("damaged-end.mp4", vec!["-c", "copy", "-movflags", "+faststart"], (0..20).map(|n| n.min(18)).collect()),
+    ];
+    for (name, args, wanted) in made {
+        let file = at(&dir, name);
+        run_ffmpeg(&[&["-loglevel", "error", "-y", "-i", &first][..], &args, &[&file]].concat());
+        if name.starts_with("damaged") {
+            let bytes = fs::read(&file).unwrap();
+            fs::write(&file, &bytes[..bytes.len() - 5]).unwrap();
+        }
+        let scene = if wanted == [0; 30] { json!({ "video": name, "duration": 3 }) } else { json!({ "video": name }) };
+        let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "scenes": [scene] }));
+        ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+        println!("{name}");
+        same_frames(&first_pixels(&at(&dir, "out.mp4")), &wanted.iter().map(|n| clip[*n]).collect::<Vec<_>>(), 3);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_film_that_loses_frames_in_the_last_step_is_not_finished() {
+    let dir = folder("movie-short-mux", &[]);
+    brighter(&at(&dir, "clip.mp4"), 24);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 24, "scenes": [{ "video": "clip.mp4", "duration": 3 }] }));
+    let fault = format!("if {MUXES}; then last=$((${{#args[@]}} - 1)); args=(\"${{args[@]:0:last}}\" -frames:v 9 \"${{args[last]}}\"); fi");
+    // (In a film's name a % is a %, whatever follows it: only pictures are numbered with it.)
+    for name in ["out.mp4", "100%good.mp4", "100%d.mp4"] {
+        let output = at(&dir, name);
+        fs::write(&output, "the film from before").unwrap();
+        let run = Faulty::new(&dir, &fault).render(&movie, &output);
+        assert!(run.code == 1 && run.stderr.contains("9 of 72 frames"), "{}{}", run.stdout, run.stderr);
+        assert_eq!(fs::read_to_string(&output).unwrap(), "the film from before");
+        // Not even one that may not be written, by an ffmpeg that fails at once.
+        fs::set_permissions(&output, std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
+        let run = Faulty::new(&dir, &format!("if {MUXES}; then exit 1; fi")).render(&movie, &output);
+        assert_eq!((run.code, fs::read_to_string(&output).unwrap()), (1, "the film from before".to_string()));
+        ok(&["movie", "render", &movie, &output]);
+        assert_eq!(frames_of(&output), 72);
+    }
+    let left = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned());
+    assert!(left.filter(|name| name.starts_with(".joedit-")).all(|name| name == ".joedit-cache"));
+}
+
+#[test]
+fn a_clip_that_was_cut_off_fails_the_render() {
+    let dir = folder("movie-cut-off", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=3", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &at(&dir, "whole.mp4")]);
+    // Only the .mp4 says how long its picture is; the .mkv says how long the file is.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at(&dir, "whole.mp4"), "-c", "copy", &at(&dir, "whole.mkv")]);
+    for name in ["mp4", "mkv"] {
+        let bytes = fs::read(at(&dir, &format!("whole.{name}"))).unwrap();
+        fs::write(at(&dir, &format!("cut.{name}")), &bytes[..bytes.len() * 52 / 100]).unwrap();
+        let film = |clip: &str, more: Value| {
+            let mut scene = json!({ "video": format!("{clip}.{name}") });
+            scene.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            write(&dir, "movie.json", &json!({ "size": "320x180", "fps": 24, "scenes": [scene] }))
+        };
+        for _ in 0..2 {
+            let run = cli(&["movie", "render", &film("cut", json!({})), &at(&dir, "out.mp4")]);
+            assert!(run.code == 1 && run.stderr.contains("video convert"), "{name}: {}{}", run.stdout, run.stderr);
+        }
+        // What is there can be used, and a whole clip still holds its last frame.
+        ok(&["movie", "render", &film("cut", json!({ "to": 1 })), &at(&dir, "out.mp4")]);
+        ok(&["movie", "render", &film("whole", json!({ "duration": 4 })), &at(&dir, "out.mp4")]);
+    }
+}
+
+#[test]
+fn a_cached_part_or_picture_that_was_changed_is_made_again() {
+    let dir = folder("movie-changed-cache", &[]);
+    brighter(&at(&dir, "clip.mp4"), 15);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 15, "scenes": [{ "video": "clip.mp4" }] }));
+    let output = at(&dir, "out.mp4");
+    ok(&["movie", "render", &movie, &output]);
+    let good = first_pixels(&output);
+    let cached = |start: &str, end: &str| {
+        let files = fs::read_dir(at(&dir, ".joedit-cache")).unwrap().map(|entry| entry.unwrap().path());
+        let found: Vec<_> = files.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(start) && path.extension().unwrap() == end).collect();
+        assert_eq!(found.len(), 1, "{start} {end}: {found:?}");
+        found[0].to_string_lossy().into_owned()
+    };
+    let black = at(&dir, "black.mp4");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=64x64:r=15:d=2", "-pix_fmt", "yuv420p", &black]);
+    for damage in ["black part", "no part", "black picture", "bad part json", "no part json", "bad picture json"] {
+        let (what, kind) = damage.split_once(' ').unwrap();
+        let file = if kind.ends_with("json") { cached(kind.split(' ').next().unwrap(), "json") } else { cached(kind, "mp4") };
+        match what {
+            "black" => drop(fs::copy(&black, &file).unwrap()),
+            "bad" => fs::write(&file, "{\"count\": ").unwrap(),
+            _ => fs::remove_file(&file).unwrap(),
+        }
+        if kind.starts_with("part") {
+            fs::remove_file(cached("picture", "mp4")).unwrap(); // else the parts are not needed
+        }
+        for made in 0..2 {
+            let result = ok_json(&["movie", "render", &movie, &output]);
+            assert_eq!(result["picture"] == "rendered", made == 0, "{damage}: {result}");
+            assert_eq!(result["rendered"] == 1, made == 0 && kind.starts_with("part"), "{damage}: {result}");
+            same_frames(&first_pixels(&output), &good, 1);
+        }
+    }
+}
+
+// Two renders of one film at the same time make the same cache files. On Windows neither can replace a file the other has
+// open, so it uses that one.
+#[test]
+fn a_cache_file_that_another_render_made_and_holds_is_used() {
+    let dir = folder("movie-held-cache", &[]);
+    brighter(&at(&dir, "clip.mp4"), 15);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 15, "scenes": [{ "video": "clip.mp4" }, { "color": "red", "duration": 1 }] }));
+    let output = at(&dir, "out.mp4");
+    ok(&["movie", "render", &movie, &output]);
+    let good = first_pixels(&output);
+    // The parts, the picture and the sound are there, but their cards are not yet: this render makes them all again.
+    let cache = at(&dir, ".joedit-cache");
+    let entries = || fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().path().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    let (cards, files): (Vec<_>, Vec<_>) = entries().into_iter().filter(|path| Path::new(path).is_file()).partition(|path| path.ends_with(".json"));
+    assert_eq!((cards.len(), files.len()), (4, 4), "{cards:?} {files:?}");
+    let texts: Vec<String> = cards.iter().map(|card| fs::read_to_string(card).unwrap()).collect();
+    cards.iter().for_each(|card| fs::remove_file(card).unwrap());
+    let Some(held) = hold(&files) else { return };
+    std::thread::scope(|scope| {
+        let render = scope.spawn(|| ok(&["movie", "render", &movie, &output]));
+        // The other render writes each card once this one is at work.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        for (card, text) in cards.iter().zip(&texts) {
+            fs::write(card, text).unwrap();
+        }
+        render.join().unwrap();
+    });
+    drop(held);
+    same_frames(&first_pixels(&output), &good, 1);
+}
+
+#[test]
+fn renders_of_one_film_at_the_same_time_all_end_whole() {
+    let dir = folder("movie-same-time", &[]);
+    brighter(&at(&dir, "clip.mp4"), 15);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at(&dir, "clip.mp4"), "-f", "lavfi", "-i", "sine=d=2", "-c:v", "copy", &at(&dir, "sounding.mp4")]);
+    let score = json!({ "tempo": 120, "bars": 2, "tracks": [{ "instrument": "piano", "chords": "C G" }] });
+    fs::write(at(&dir, "score.json"), score.to_string()).unwrap();
+    let mut film = json!({ "size": "64x64", "fps": 15, "scenes": [{ "video": "sounding.mp4" }, { "video": "clip.mp4", "transition": "fade" }], "sfx": [{ "type": "whoosh", "at": 1 }] });
+    if joedit::core::shared::is_asset_installed("instruments") {
+        film["music"] = json!({ "score": "score.json" });
+    }
+    for round in 0..3 {
+        film["scenes"][1]["speed"] = json!(1.0 + f64::from(round) / 10.0); // nothing of it is in the cache
+        let movie = write(&dir, "movie.json", &film);
+        let output = at(&dir, "out.mp4");
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| ok(&["movie", "render", &movie, &output]));
+            }
+        });
+        let alone = at(&dir, "alone.mp4");
+        ok(&["movie", "render", &movie, &alone]);
+        same_frames(&first_pixels(&output), &first_pixels(&alone), 1);
+        let left: Vec<String> = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(".joedit-") && name != ".joedit-cache").collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+#[test]
+fn an_output_that_is_a_folder_touches_no_other_file() {
+    let dir = folder("movie-folder-output", &["sound.mp3"]);
+    let movie = write(&dir, "movie.json", &json!({ "scenes": [{ "color": "red", "duration": 1 }], "audio": [{ "file": "sound.mp3" }] }));
+    fs::create_dir_all(at(&dir, "mix.wav")).unwrap();
+    fs::write(at(&dir, "mix.wav.part"), "mine").unwrap();
+    assert_eq!(cli(&["movie", "render", &movie, &at(&dir, "mix.wav")]).code, 1);
+    assert_eq!(fs::read_to_string(at(&dir, "mix.wav.part")).unwrap(), "mine");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_check_sees_the_encoded_picture_and_hears_the_finished_sound() {
+    let dir = folder("movie-check-the-file", &["sound.mp3"]);
+    brighter(&at(&dir, "clip.mp4"), 15);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 15, "scenes": [{ "video": "clip.mp4" }], "audio": [{ "file": "sound.mp3" }] }));
+    let black = format!("if {ENCODES}; then last=$((${{#args[@]}} - 1)); args=(\"${{args[@]:0:last}}\" -vf drawbox=t=fill:c=black \"${{args[last]}}\"); fi");
+    let silent = format!("if {MUXES}; then last=$((${{#args[@]}} - 1)); args=(\"${{args[@]:0:last}}\" -c:a aac -af volume=0 \"${{args[last]}}\"); fi");
+    for (fault, says) in [(black, "black picture"), (silent, "the sound is silent")] {
+        let _ = fs::remove_dir_all(at(&dir, ".joedit-cache"));
+        let run = Faulty::new(&dir, &fault).render(&movie, &at(&dir, "out.mp4"));
+        let result: Value = serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+        assert!(result["check"]["passed"] == false && result["check"]["problems"].to_string().contains(says), "no {says}: {result}");
+    }
+}
+
+// Red frames, then blue ones of another size, in one file.
+#[test]
+fn a_clip_that_changes_size_keeps_every_frame_in_its_place() {
+    let dir = folder("movie-size-change", &[]);
+    for (color, size) in [("red", "160x96"), ("blue", "320x192")] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color={color}:s={size}:r=10:d=1"), "-pix_fmt", "yuv420p", "-c:v", "libx264", &at(&dir, &format!("{color}.ts"))]);
+    }
+    fs::write(at(&dir, "list.txt"), "file 'red.ts'\nfile 'blue.ts'\n").unwrap();
+    // Joined by ffmpeg, and simply put one after another (the times begin again halfway).
+    for name in ["both.ts", "both.mp4"] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "concat", "-i", &at(&dir, "list.txt"), "-c", "copy", &at(&dir, name)]);
+    }
+    fs::write(at(&dir, "raw.ts"), [fs::read(at(&dir, "red.ts")).unwrap(), fs::read(at(&dir, "blue.ts")).unwrap()].concat()).unwrap();
+    for name in ["both.ts", "both.mp4", "raw.ts"] {
+        let movie = write(&dir, "movie.json", &json!({ "size": "160x96", "fps": 10, "scenes": [{ "video": name, "duration": 2 }] }));
+        ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+        let frames: Vec<char> = joedit::core::shared::read_frames(&at(&dir, "out.mp4"), &Default::default())
+            .unwrap()
+            .map(|frame| if frame.unwrap().pixels[0] > 128 { 'r' } else { 'b' })
+            .collect();
+        assert_eq!(frames.iter().collect::<String>(), "rrrrrrrrrrbbbbbbbbbb", "{name}");
+    }
+}
+
+// Clips the file has turned or mirrored: like ffmpeg shows them, also when their pictures change size on the way.
+#[test]
+fn a_turned_clip_that_changes_size_keeps_every_frame_and_its_side_up() {
+    let dir = folder("movie-turned", &[]);
+    // A picture with four different corners, brighter with every frame.
+    let source = |size: &str, first: u32| format!("nullsrc=s={size}:r=24:d=1.5,geq=lum='40+2*(N+{first})+40*lt(X,W/2)*lt(Y,H/2)':cb='if(lt(X,W/2),90,166)':cr='if(lt(Y,H/2),90,166)',setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709");
+    for (name, size, first) in [("a", "320x180", 0), ("b", "640x360", 36), ("c", "320x180", 36)] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source(size, first), "-pix_fmt", "yuv420p", "-crf", "5", &at(&dir, &format!("{name}.ts"))]);
+    }
+    let turns: [&[&str]; 8] = [&["90"], &["180"], &["270"], &["0", "-display_hflip"], &["0", "-display_vflip"], &["90", "-display_hflip"], &["90", "-display_vflip"], &["20"]];
+    for (n, turn) in turns.iter().enumerate() {
+        let frames = |parts: &str, make: bool| {
+            let clip = format!("{parts}-{n}.mp4");
+            fs::write(at(&dir, "list.txt"), parts.chars().map(|part| format!("file '{part}.ts'\n")).collect::<String>()).unwrap();
+            run_ffmpeg(&["-loglevel", "error", "-y", "-f", "concat", "-i", &at(&dir, "list.txt"), "-c", "copy", &at(&dir, "joined.mp4")]);
+            run_ffmpeg(&[&["-loglevel", "error", "-y", "-display_rotation"], *turn, &["-i", &at(&dir, "joined.mp4"), "-c", "copy", &at(&dir, &clip)]].concat());
+            let size = if ["90", "270"].contains(&turn[0]) { "180x320" } else { "320x180" };
+            let film = if make {
+                ok(&["movie", "render", &write(&dir, "movie.json", &json!({ "size": size, "fps": 24, "scenes": [{ "video": clip }] })), &at(&dir, "out.mp4")]);
+                "out.mp4"
+            } else {
+                &clip
+            };
+            let frames = joedit::core::shared::read_frames(&at(&dir, film), &Default::default()).unwrap().map(Result::unwrap);
+            // The colours in the middle of each quarter.
+            frames.map(|f| [(1, 1), (3, 1), (1, 3), (3, 3)].map(|(x, y)| { let at = ((f.height * y / 4 * f.width + f.width * x / 4) * 4) as usize; [f.pixels[at], f.pixels[at + 1], f.pixels[at + 2]] })).collect::<Vec<_>>()
+        };
+        let wanted = frames("ac", false); // as ffmpeg turns a clip of one size
+        for parts in ["ac", "ab"] {
+            let shown = frames(parts, true);
+            assert_eq!(shown.len(), 72, "{turn:?} {parts}");
+            for (n, (a, b)) in shown.iter().zip(&wanted).enumerate() {
+                assert!(a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a.abs_diff(*b) <= 6), "{turn:?} {parts}, frame {n}: {a:?}, not {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sound_or_picture_that_starts_late_in_its_file_starts_late_in_the_film() {
+    let dir = folder("movie-late-start", &[]);
+    // The picture from 0 s with a tone from 1 s; and the tone from 0 s with the picture from 1 s.
+    let (picture, tone) = ("color=white:s=64x64:r=10:d=2", "sine=f=1000:r=48000:d=2");
+    for name in ["mp4", "mkv", "ts"] {
+        for (first, second, map, file) in [(picture, tone, ["0:v", "1:a"], "late-sound"), (tone, picture, ["1:v", "0:a"], "late-picture")] {
+            let file = at(&dir, &format!("{file}.{name}"));
+            run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", first, "-itsoffset", "1", "-f", "lavfi", "-i", second, "-map", map[0], "-map", map[1], "-pix_fmt", "yuv420p", &file]);
+        }
+        let render = |scene: Value| {
+            let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "master": "none", "scenes": [scene] }));
+            ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+            first_pixels(&at(&dir, "out.mp4"))
+        };
+        for (from, speed) in [(0.0, 1.0), (0.5, 1.0), (0.0, 0.5), (0.5, 0.25), (0.5, 2.0)] {
+            let case = format!("{name} from {from} at speed {speed}");
+            // The film's moment at which the late one starts, and how exact a sound at another speed is.
+            let (start, near) = ((1.0 - from) / speed, if speed == 1.0 { 0.05 } else { 0.1 });
+            render(json!({ "video": format!("late-sound.{name}"), "from": from, "to": 2, "speed": speed }));
+            let sounds = |start: f64, end: f64| level(&at(&dir, "out.mp4"), start, end);
+            let (before, after) = (sounds(0.0, start - near), sounds(start + near, start + 0.4));
+            assert!(before < -60.0 && after > -30.0, "{case}: {before} then {after}");
+            let shown = render(json!({ "video": format!("late-picture.{name}"), "from": from, "to": 2, "speed": speed }));
+            let before = sounds(0.0, start - 0.1);
+            assert!(before > -30.0, "{case}: the sound before the picture is {before}");
+            let starts = shown.iter().position(|light| *light > 128).unwrap() as f64 / 10.0;
+            // (A .ts can start its picture 20 ms later, and a frame shows from the next tenth of a second.)
+            assert!((starts - start).abs() < 0.11 + 0.03 / speed, "{case}: the picture starts at {starts}");
+        }
+    }
+}
+
+// A .ts or .mpg whose picture starts after its sound: ffmpeg's times then begin with the picture, wherever it was sent to.
+#[test]
+fn a_late_picture_in_a_ts_or_mpg_shows_the_frame_that_is_due() {
+    let dir = folder("movie-late-ts", &[]);
+    // The picture's light tells its number.
+    let picture = "nullsrc=s=64x64:r=30:d=4,geq=lum='30+N':cb=128:cr=128";
+    let encodes = [("ts", ["libx264", "-crf", "0"], "mpegts"), ("mts", ["libx264", "-crf", "0"], "mpegts"), ("mpg", ["mpeg2video", "-q:v", "1"], "mpeg")];
+    for (kind, encode, form) in encodes {
+        for late in [0.6, 2.0] {
+            let clip = format!("late-{late}.{kind}");
+            run_ffmpeg(&[&["-loglevel", "error", "-y", "-itsoffset", &late.to_string(), "-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", "sine=d=6", "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-g", "30", "-bf", "0", "-c:v"][..], &encode, &["-f", form, &at(&dir, &clip)]].concat());
+            // (How long after its sound the picture starts, as the file says: an .mpg rounds it.)
+            let probed = joedit::core::shared::probe(&at(&dir, &clip)).unwrap();
+            let starts = probed.video().unwrap().start_time.unwrap() - probed.format.start_time.unwrap();
+            assert!((starts - late).abs() < 0.05, "{clip} starts its picture at {starts}");
+            for speed in [1.0, 2.0] {
+                let begins = [late - 0.2, late + 0.08, late + 0.31, late + 0.98, late + 1.52];
+                let scenes: Vec<Value> = begins.iter().map(|from| json!({ "video": clip, "from": from, "speed": speed, "duration": 0.6 })).collect();
+                // And once as a layer over black, from before its picture starts.
+                let layer = json!([{ "video": clip, "width": 1, "at": 0, "from": late - 0.2, "duration": 1 }]);
+                let films = [json!({ "size": "64x64", "fps": 30, "scenes": scenes }), json!({ "size": "64x64", "fps": 30, "scenes": [{ "color": "black", "duration": 1, "layers": layer }] })];
+                for (n, film) in films.iter().enumerate().take(if speed == 1.0 { 2 } else { 1 }) {
+                    ok(&["movie", "render", &write(&dir, "movie.json", film), &at(&dir, "out.mp4")]);
+                    let shown = first_pixels(&at(&dir, "out.mp4"));
+                    let (begins, long) = if n == 0 { (&begins[..], 18) } else { (&begins[..1], 30) };
+                    assert_eq!(shown.len(), begins.len() * long);
+                    for (scene, from) in begins.iter().enumerate() {
+                        for frame in 0..long {
+                            let due = (from + frame as f64 / 30.0 * speed - starts) * 30.0;
+                            let pixel = f64::from(shown[scene * long + frame]);
+                            if due > 1.0 {
+                                let wanted = (30.0 + due - 16.0) * 255.0 / 219.0;
+                                assert!((pixel - wanted).abs() < 2.6, "{clip} from {from} at {speed}, frame {frame} (film {n}): {pixel}, not {wanted}");
+                            } else if due < -1.0 {
+                                assert!(pixel < 20.0, "{clip} from {from} at {speed}, frame {frame} (film {n}): {pixel} before its picture starts");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Each kind of file has its own way of telling when a picture shows: an .avi only when it is decoded.
+#[test]
+fn every_kind_of_video_file_holds_the_whole_film() {
+    let dir = folder("movie-kinds", &[]);
+    for fps in [24.0_f64, 25.0, 29.97, 30.0, 60.0] {
+        let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": fps, "scenes": [{ "color": "red", "duration": 1 }] }));
+        let kinds: &[&str] = if fps == 25.0 { &["avi", "mp4", "m4v", "mov", "mkv"] } else { &["avi"] };
+        for kind in kinds {
+            let film = at(&dir, &format!("out.{kind}"));
+            ok(&["movie", "render", &movie, &film]);
+            assert_eq!(frames_of(&film), fps.round() as u64, "{kind} at {fps} fps");
+        }
+    }
+}
+
+// Clips that start together and ones whose sound or picture starts late, in one film: each keeps its own time.
+#[test]
+fn a_late_sound_or_picture_moves_nothing_in_the_other_scenes() {
+    let dir = folder("movie-late-mixed", &[]);
+    // Two seconds of a clip that gets brighter, with one tone from 1.2 to 1.5 s.
+    let light = |start: f64| format!("nullsrc=s=64x64:r=20:d={},geq=lum='20+90*(T+{start})':cb=128:cr=128", 2.0 - start);
+    let tone = |start: f64| format!("aevalsrc='0.5*sin(6283*t)*between(t+{start},1.2,1.5)':d={}:s=48000", 2.0 - start);
+    let clips = [("plain.mp4", 0.0, 0.0), ("late-sound.mp4", 0.0, 1.0), ("plain.ts", 0.0, 0.0), ("late-picture.mkv", 1.0, 0.0), ("plain.mkv", 0.0, 0.0), ("late-sound.ts", 0.0, 1.0)];
+    for (name, picture, sound) in clips {
+        let (first, second) = (picture.to_string(), sound.to_string());
+        run_ffmpeg(&["-loglevel", "error", "-y", "-itsoffset", &first, "-f", "lavfi", "-i", &light(picture), "-itsoffset", &second, "-f", "lavfi", "-i", &tone(sound), "-pix_fmt", "yuv420p", "-crf", "1", &at(&dir, name)]);
+    }
+    // (from, speed, crossfade into it)
+    let plays = [(1.0, 1.0, 0.0), (0.0, 1.0, 0.2), (0.4, 2.0, 0.0), (0.4, 0.5, 0.2), (0.8, 1.0, 0.0), (0.4, 1.0, 0.0)];
+    for turn in 0..clips.len() {
+        let mut scenes = Vec::new();
+        let mut spans = Vec::new();
+        let mut at_time = 0.0;
+        for n in 0..clips.len() {
+            let ((name, late_picture, _), (from, speed, cut)) = (clips[(n * 5 + turn) % clips.len()], plays[n]);
+            let long = (1.8 - from) / speed;
+            let mut scene = json!({ "video": name, "from": from, "speed": speed, "duration": long });
+            if cut > 0.0 {
+                scene["transition"] = json!({ "type": "fade", "duration": cut });
+            }
+            scenes.push(scene);
+            at_time -= cut;
+            spans.push((name, late_picture, from, speed, at_time, at_time + long));
+            at_time += long;
+        }
+        let film = at(&dir, "out.mp4");
+        ok(&["movie", "render", &write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 20, "master": "none", "scenes": scenes })), &film]);
+        let shown = first_pixels(&film);
+        for (name, late_picture, from, speed, start, end) in spans {
+            let case = format!("order {turn}: {name} from {from} at speed {speed}, {start} to {end} s in the film");
+            let moment = |time: f64| start + (time - from) / speed;
+            let near = 0.03 + 0.02 * (1.0 - speed).abs();
+            let sounds = |from: f64, to: f64| if to - from < 0.02 { -91.0 } else { level(&film, from, to) };
+            let (before, tone, after) = (sounds((start + 0.2).min(moment(1.2) - near - 0.02), moment(1.2) - near), sounds(moment(1.2) + near, moment(1.5) - near), sounds(moment(1.5) + near, end - 0.21));
+            assert!(before < -50.0 && tone > -16.0 && after < -50.0, "{case}: {before}, {tone}, {after}");
+            let middle = ((start + 0.25 + end - 0.25) / 2.0 * 20.0).round();
+            let time = from + (middle / 20.0 - start) * speed;
+            let wanted = if time < late_picture { 0.0 } else { (20.0 + 90.0 * time - 16.0) * 255.0 / 219.0 };
+            assert!((f64::from(shown[middle as usize]) - wanted).abs() < 6.0 + 6.0 * speed, "{case}: the picture at {time} is {}, not {wanted}", shown[middle as usize]);
+        }
+    }
+}
+
+// A scene that is over before its sound starts, or starts after it, is silent, and the next one is heard.
+#[test]
+fn a_scene_without_any_of_its_sound_ends_in_time() {
+    let dir = folder("movie-unheard", &[]);
+    let (picture, tone) = ("color=white:s=64x64:r=10:d=3", "sine=f=1000:r=48000:d=1");
+    for (name, late) in [("late.mp4", "2"), ("short.mp4", "0")] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", picture, "-itsoffset", late, "-f", "lavfi", "-i", tone, "-map", "0:v", "-map", "1:a", "-pix_fmt", "yuv420p", &at(&dir, name)]);
+    }
+    let heard = json!({ "video": "short.mp4", "duration": 1 });
+    for silent in [json!({ "video": "late.mp4", "speed": 0.5, "duration": 1 }), json!({ "video": "short.mp4", "from": 1.5, "speed": 0.5, "duration": 1 }), json!({ "video": "short.mp4", "from": 1.2, "speed": 1.5, "duration": 1 })] {
+        let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "master": "none", "scenes": [silent, heard] }));
+        ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+        let (first, second) = (level(&at(&dir, "out.mp4"), 0.0, 0.95), level(&at(&dir, "out.mp4"), 1.05, 1.95));
+        assert!(first < -60.0 && second > -30.0, "{silent}: {first} then {second}");
+    }
+}
+
+// The scenes' sound is known again in the cache like their picture: a file that was changed is made again.
+#[test]
+fn a_cached_sound_that_was_changed_is_made_again() {
+    let dir = folder("movie-changed-sound", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=white:s=64x64:r=10:d=2", "-f", "lavfi", "-i", "sine=d=2", "-pix_fmt", "yuv420p", &at(&dir, "clip.mp4")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=2", &at(&dir, "silence.wav")]);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "master": "none", "scenes": [{ "video": "clip.mp4" }] }));
+    let film = at(&dir, "out.mp4");
+    ok(&["movie", "render", &movie, &film]);
+    let good = level(&film, 0.0, 2.0);
+    let sound = fs::read_dir(at(&dir, ".joedit-cache")).unwrap().map(|entry| entry.unwrap().path()).find(|path| path.extension().unwrap() == "wav").unwrap();
+    let whole = fs::read(&sound).unwrap();
+    for changed in [fs::read(at(&dir, "silence.wav")).unwrap(), whole[..whole.len() / 2].to_vec(), Vec::new()] {
+        fs::write(&sound, changed).unwrap();
+        ok(&["movie", "render", &movie, &film]);
+        near(level(&film, 0.0, 2.0), good, 0.1);
+        assert_eq!(fs::read(&sound).unwrap().len(), whole.len());
+    }
+}
+
+// AAC starts with 1024 samples that are not to be heard: an .mkv film says so, like an .mp4.
+#[test]
+fn an_mkv_film_starts_at_0_and_has_the_sound_of_an_mp4() {
+    let dir = folder("movie-mkv-start", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=white:s=64x64:r=10:d=2", "-f", "lavfi", "-i", "aevalsrc='gte(t,1)*sin(6283*t)*0.5':d=2:s=48000", "-pix_fmt", "yuv420p", &at(&dir, "clip.mp4")]);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "master": "none", "scenes": [{ "video": "clip.mp4" }] }));
+    let heard = ["mp4", "mkv"].map(|kind| {
+        let film = at(&dir, &format!("out.{kind}"));
+        ok(&["movie", "render", &movie, &film]);
+        let probed = joedit::core::shared::probe(&film).unwrap();
+        near(probed.video().unwrap().start_time.unwrap(), 0.0, 1e-6);
+        let sound = joedit::core::shared::run_bytes("ffmpeg", &["-loglevel", "error", "-i", &film, "-f", "s16le", "-ac", "1", "-"]).unwrap();
+        let samples: Vec<i16> = sound.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
+        (samples.len(), samples.iter().position(|sample| sample.abs() > 8000).unwrap())
+    });
+    assert_eq!(heard[0].0, heard[1].0);
+    near(heard[0].1 as f64, heard[1].1 as f64, 4.0); // (an .mkv counts in milliseconds)
+    near(heard[1].1 as f64, 48000.0, 60.0);
+}
+
+#[test]
+fn a_video_whose_length_is_not_in_the_file_plays() {
+    let dir = folder("movie-no-length", &[]);
+    let raw = at(&dir, "raw.h264");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "nullsrc=s=64x64:r=10:d=1,geq=lum='20+20*N':cb=128:cr=128", "-r", "10", "-c:v", "libx264", "-crf", "0", "-pix_fmt", "yuv420p", &raw]);
+    for scene in [json!({ "video": "raw.h264", "duration": 1 }), json!({ "video": "raw.h264", "to": 1 }), json!({ "video": "raw.h264" })] {
+        let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 25, "scenes": [scene] }));
+        ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+        let shown = first_pixels(&at(&dir, "out.mp4"));
+        assert!(shown.len() >= 10 && shown.windows(2).all(|pair| pair[1] + 3 >= pair[0]) && shown[shown.len() - 1] > shown[0] + 100, "{scene}: {shown:?}");
+    }
+}
+
+#[test]
+fn every_codec_says_its_colors() {
+    let dir = folder("movie-color-tags", &[]);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "scenes": [{ "color": "red", "duration": 0.5 }] }));
+    for (codec, name) in [("h264", "a.mp4"), ("hevc", "b.mp4"), ("hevc10", "c.mp4"), ("prores", "d.mov")] {
+        ok(&["movie", "render", &movie, &at(&dir, name), "--codec", codec]);
+        let probed = joedit::core::shared::probe(&at(&dir, name)).unwrap();
+        let picture = probed.video().unwrap();
+        for tag in [&picture.color_space, &picture.color_primaries, &picture.color_transfer] {
+            assert_eq!(tag.as_deref(), Some("bt709"), "{codec}: {picture:?}");
+        }
+        assert_eq!(picture.color_range.as_deref(), Some("tv"), "{codec}");
     }
 }
