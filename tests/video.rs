@@ -1020,6 +1020,27 @@ fn an_hdr_video_on_top_of_hdr_footage_gets_the_same_colours() {
 }
 
 #[test]
+fn smooth_slow_motion_makes_the_frames_between() {
+    setup();
+    let short = file("smooth-in.mp4");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &short]);
+    ok(&["video", "speed", &short, &file("slow-plain.mp4"), "--factor", "0.5"]);
+    ok(&["video", "speed", &short, &file("slow-smooth.mp4"), "--factor", "0.5", "--smooth"]);
+    let made = info(&file("slow-smooth.mp4"));
+    near(made.duration, 2.0, 0.1);
+    assert_eq!((made.fps, made.has_audio), (15.0, true));
+    // How many frames are not the one before again.
+    let new_ones = |path: &str| {
+        let frames = joedit::core::shared::run_bytes("ffmpeg", &["-loglevel", "error", "-i", path, "-vf", "format=gray", "-f", "rawvideo", "-"]).unwrap();
+        let frames: Vec<&[u8]> = frames.chunks(320 * 240).collect();
+        frames.windows(2).filter(|pair| pair[0].iter().zip(pair[1]).filter(|(a, b)| a.abs_diff(**b) > 24).count() > 100).count()
+    };
+    let (plain, smooth) = (new_ones(&file("slow-plain.mp4")), new_ones(&file("slow-smooth.mp4")));
+    assert!(plain <= 15 && smooth >= 26, "plain {plain}, smooth {smooth}");
+    assert_eq!(cli(&["video", "speed", &short, &file("x.mp4"), "--factor", "2", "--smooth"]).code, 1);
+}
+
+#[test]
 fn slow_motion_keeps_sharp_sounds_in_sync() {
     // A beep every 0.8 s; after half speed each beep's sound must be centred where the slowed time puts it.
     run_ffmpeg(&[

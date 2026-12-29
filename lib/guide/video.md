@@ -8,7 +8,8 @@ resize <in> <out> [--width N] [--height N]
 crop <in> <out> --x N --y N --width N --height N
 flip <in> <out> --direction horizontal|vertical
 rotate <in> <out> --degrees 90|180|270
-speed <in> <out> --factor 0.5..100          2 = twice as fast (sound too); the frame rate stays the clip's own
+speed <in> <out> --factor 0.1..100 [--smooth]   2 = twice as fast (sound too), 0.5 = slow motion; the frame rate stays the clip's own;
+                                            --smooth: slow motion with new pictures between the frames, instead of each shown twice
 mute <in> <out>                             remove the sound
 extract-audio <in> <out.mp3|.wav|.m4a>
 add-audio <in> <out> --audio FILE           replaces the sound; stops at the shorter one
@@ -36,7 +37,7 @@ blur-faces <in> <out> [--every 0.2] [--strength 1] [--pad 0.3] [--min 0.6]   fol
 reframe <in> <out> --aspect 9:16|1:1|4:5|16:9 [--x 0..1] [--y 0..1] [--width 1080]   crop to a new shape; --x 0 = keep left, 1 = keep right
 reframe <in> <out> --aspect 9:16 --follow [--smooth 2] [--every 0.5] [--width 1080]   the crop follows the main subject as it moves
 pip <main> <small> <out> [--corner bottom-right] [--size 0.3]   picture-in-picture (sound from main)
-interpolate <in> <out> [--fps 60] [--method auto|ai|motion]   invents in-between frames: smoother motion, or slow motion with `speed`
+interpolate <in> <out> [--fps 60] [--method auto|ai|motion]   invents in-between frames: smoother motion (for slow motion, `speed --smooth`)
 upscale <in> <out> [--scale 2|3|4] [--width 1920] [--style photo|art|fast]   bigger, with AI-restored detail
 generate <out.mp4> --prompt "..." [--image first.png] [--end-image last.png] [--seconds 5] [--width 1280] [--height 720] [--seed N] [--model auto|wan-14b|wan-5b] [--sound] [--draft]
          [--upscale sharp|photo|art|fast|none] [--memory auto|full|gpu|offload|small]    AI video clip, from words or from a still
@@ -63,6 +64,6 @@ talk <photo> <voice.wav> <out.mp4> --consent "who is shown, and that they agreed
   model is held (`auto` goes by the card; `small` is for under 10 GB).
 - `talk` (`install talk`) makes a photo speak a recording, or a line from `voice speak`: mouth, eyes and head move, everything else stands still. Best is one face towards the camera with its mouth closed. It keeps the photo's framing (up to 1920 pixels on the long side) at 25 fps; `--motion` is how much the head moves (0 to 2),
   `--emotion` how they feel (left out: from the voice). It needs `--consent`, a sentence about whose face it is and that they agreed, which is saved in `<out>.consent.txt`; a made-up person is fine, and saying so is enough. About 1 to 1.5 s of work per second of speech on an M5 Pro.
-- `upscale` (`install upscaler`) works on any video: `photo` for real footage (sharpest, but slow: about 2 s a frame for 360p on a laptop GPU, so minutes for a few seconds of video; run long clips with `--background`), `art` for drawn and animated, `fast` for a quick pass over drawn and animated clips (about 10x quicker; on real footage it draws ink lines round hair, cloth and cracks). Both `upscale` and AI `interpolate` say how far they are (frames done, about how long is left) on stderr every 5 seconds and in `jobs`, and go through the video in parts, so a long one needs no more room on the disk than a short one. `interpolate` uses AI (`install interpolator`, RIFE) when it is installed: smooth 24 → 60 fps, or slow motion when followed by `speed`, and clean cuts (nothing is made up between two shots); `--method motion` uses ffmpeg's motion interpolation instead.
+- `upscale` (`install upscaler`) works on any video: `photo` for real footage (sharpest, but slow: about 2 s a frame for 360p on a laptop GPU, so minutes for a few seconds of video; run long clips with `--background`), `art` for drawn and animated, `fast` for a quick pass over drawn and animated clips (about 10x quicker; on real footage it draws ink lines round hair, cloth and cracks). Both `upscale` and AI `interpolate` say how far they are (frames done, about how long is left) on stderr every 5 seconds and in `jobs`, and go through the video in parts, so a long one needs no more room on the disk than a short one. `interpolate` uses AI (`install interpolator`, RIFE) when it is installed: smooth 24 → 60 fps, and clean cuts (nothing is made up between two shots); `--method motion` uses ffmpeg's motion interpolation instead.
 
 Related: `footage` (recipes for talks, podcasts, interviews), `cutting`, `social`, `prompts`, `movie`.

@@ -322,13 +322,32 @@ pub fn flip(input: &str, output: &str, direction: &str) -> Result<()> {
 }
 
 /// Change playback speed. 2 = twice as fast, 0.5 = half speed. The frame rate stays the clip's own (slow motion
-/// repeats frames; for smooth slow motion, run `interpolate` on the result).
+/// repeats frames; `slow_motion` makes new ones).
 pub fn speed(input: &str, output: &str, factor: f64) -> Result<()> {
-    if !(0.5..=100.0).contains(&factor) {
-        bail!("--factor must be between 0.5 and 100.");
+    if !(0.1..=100.0).contains(&factor) {
+        bail!("--factor must be between 0.1 and 100.");
     }
     let source = require_picture(input)?;
     let rate = if source.fps > 0.0 { source.rate.clone() } else { "30".to_string() };
+    speed_at(input, output, factor, &rate)
+}
+
+/// Slow motion with new pictures between the frames (see `interpolate`), where `speed` shows each frame several times.
+pub fn slow_motion(input: &str, output: &str, factor: f64) -> Result<()> {
+    if !(0.1..1.0).contains(&factor) {
+        bail!("--smooth is for slow motion: a --factor from 0.1 up to 1.");
+    }
+    let source = require_picture(input)?;
+    let rate = steady_rate(&source);
+    with_temp_dir(|folder| {
+        let between = file_in(folder, "between.mkv"); // (nearly without loss)
+        interpolate(input, &between, (fraction(&rate) / factor).min(240.0), "auto")?;
+        speed_at(&between, output, factor, &rate)
+    })
+}
+
+fn speed_at(input: &str, output: &str, factor: f64, rate: &str) -> Result<()> {
+    let source = require_picture(input)?;
     let filters = format!("setpts=PTS/{factor},fps={rate}");
     let mut args = strings!["-i", input, "-map", "0:v:0", "-vf", picture_chain(&source, &filters, output)];
     args.extend(sound_map(output));
@@ -3041,7 +3060,7 @@ pub fn pip(main: &str, small: &str, output: &str, corner: &str, size: f64, margi
     let graph = format!(
         "[0:v]{}null[main];[1:v]{}scale={w}:-2,setsar=1[s];[main][s]overlay={position}:eof_action=pass,{}[v]",
         first_filters(&source),
-        first_filters(&small_info),
+        first_filters(&VideoInfo { alpha: false, ..small_info }), // a see-through one lies on the main one as it is
         last_filters(output)
     );
     let mut args = strings!["-i", main, "-i", small, "-filter_complex", graph, "-map", "[v]"];
@@ -3370,9 +3389,10 @@ pub fn commands() -> Commands {
         ),
         (
             "speed",
-            Command::new("speed <input> <output> --factor 0.5..100", |a| {
+            Command::new("speed <input> <output> --factor 0.1..100 [--smooth]  (below 1 is slow motion; --smooth makes new pictures between its frames)", |a| {
                 let (input, output) = in_out(a)?;
-                speed(&input, &output, number_flag(a, "factor")?)?;
+                let change = if a.is_true("smooth") { slow_motion } else { speed };
+                change(&input, &output, number_flag(a, "factor")?)?;
                 answer(())
             }),
         ),
