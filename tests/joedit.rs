@@ -1055,6 +1055,32 @@ print("kept:", sorted(os.listdir(copies)))
 }
 
 #[test]
+fn the_videogen_pack_leaves_the_card_after_every_clip() {
+    // Not every picture of a clip is wanted: also a clip that is not read to its end gives the card back.
+    let script = r#"from unittest.mock import MagicMock
+import types
+sys.modules["numpy"] = sys.modules["torch"] = MagicMock()
+import wan_torch
+said = []
+class Decoder:
+    def __init__(self, path, device): said.append("small decoder")
+    def decode(self, latents): yield from range(8)
+wan_torch.TinyDecoder = Decoder
+engine = wan_torch.Engine({"tiny": __file__})
+engine.turns = types.SimpleNamespace(clear=lambda: said.append("card free"))
+engine._decode = lambda model, latents: (said.append("full decoder"), iter(range(8)))[1]
+for places in ({"tiny": __file__}, {"tiny": "nowhere"}):
+    engine.places = places
+    for frame in engine.decode("wan-5b", MagicMock()):
+        if frame == 2:
+            break
+print(said)
+"#;
+    let Some(said) = pack_helpers("videogen", script) else { return };
+    assert_eq!(said.trim(), "['small decoder', 'card free', 'full decoder', 'card free']");
+}
+
+#[test]
 fn the_image_pack_finds_its_model_in_a_folder_with_brackets() {
     let folder = file("joEdit [4.1]");
     fs::create_dir_all(&folder).unwrap();

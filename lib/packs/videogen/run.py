@@ -31,7 +31,7 @@ FPS = {"wan-5b": 24, "wan-14b": 16}
 
 # Every model file is pinned in models.json, so an install today and one next year are the same.
 MODELS = joedit_pack.pinned_models("videogen")
-# The small decoder for the 5B model on Macs (MIT): the address names the commit, and the file is checked.
+# The small decoder for the 5B model (MIT): the address names the commit, and the file is checked.
 TINY = ("https://raw.githubusercontent.com/madebyollin/taehv/9055eee0391548d1787938d040a161cbe396bf98/safetensors/taew2_2_super.safetensors",
         "06503c1f388993e5314e2d1c7ab1276af57b4adab2f467196ceff100d3a216c4")
 TINY_FILE = os.path.join(joedit_pack.PACKS, "videogen", "models", "taew2_2_super.safetensors")
@@ -59,7 +59,7 @@ def download():
     wanted = ["wan-5b"] + [f"wan-{name}" for name in extra]
     for model in wanted:
         joedit_pack.download_model("videogen", MODELS[model])
-    if MAC and not os.path.exists(TINY_FILE):
+    if not os.path.exists(TINY_FILE):
         with urllib.request.urlopen(TINY[0]) as page:
             data = page.read()
         if hashlib.sha256(data).hexdigest() != TINY[1]:
