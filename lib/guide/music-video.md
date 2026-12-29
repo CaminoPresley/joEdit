@@ -67,7 +67,7 @@ Rule: *the camera only ever moves right, and so does she; in the chorus the worl
 Time words from `listen transcribe` (fix them by ear first). A line appears on its first word and leaves on the next line's first
 word. One family, one size per section; make size mean loudness. Use the `captions` styles for speed, `canvas` for anything special.
 
-A canvas that hears the music (inside a movie, it hears the film's own music from its scene's start):
+A canvas that hears the music (in film.json or a movie file, it hears the film's own music from its shot's start):
 ```js
 export default function draw(ctx, t, info) {
   const { width: w, height: h, level, audio } = info

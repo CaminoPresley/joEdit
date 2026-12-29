@@ -1222,8 +1222,38 @@ impl Checker<'_> {
     }
 }
 
-/// Find every mistake in a movie (the raw JSON), each with a hint on how to fix it.
+/// Find every mistake in a movie (the raw JSON) and everything it needs that is not installed here, each with a hint on
+/// how to fix it.
 pub fn validate(movie: &Value, base: &str) -> Validation {
+    validate_for(movie, base, true)
+}
+
+// What a movie needs that is not installed here: said before any work, not when the render gets to it.
+fn look_for_missing(check: &mut Checker, movie: &Value) {
+    for (n, scene) in Checker::items(movie.get("scenes")).iter().enumerate() {
+        if truthy(scene.get("html"))
+            && let Err(error) = graphics::find_chrome()
+        {
+            check.error(format!("scene {}: {error}", n + 1));
+        }
+        if scene.get("motion").and_then(Value::as_str).is_some_and(|motion| motion.starts_with("parallax"))
+            && truthy(scene.get("image"))
+            && let Err(error) = require_model("depth").and_then(|_| require_add_on("onnxruntime"))
+        {
+            check.error(format!("scene {}: a parallax move finds the picture's depth. {error}", n + 1));
+        }
+    }
+    // Captions listen to the film, unless their words are known: from a transcript or the voice-over.
+    let captions = movie.get("captions").filter(|captions| captions.is_object() || **captions == Value::Bool(true));
+    if let Some(captions) = captions.filter(|captions| !truthy(captions.get("transcript")) && !truthy(movie.get("voiceover")))
+        && let Err(error) = listen::require_whisper(captions.get("model").and_then(Value::as_str).unwrap_or("base"))
+    {
+        check.error(format!("captions: the words have to be heard first. {error}. Or give a \"transcript\"."));
+    }
+}
+
+// seen: the render has a picture (a sound-only one needs less).
+fn validate_for(movie: &Value, base: &str, seen: bool) -> Validation {
     if !movie.is_object() {
         return Validation { valid: false, errors: vec!["The movie must be a JSON object with a \"scenes\" list.".into()] };
     }
@@ -1364,13 +1394,16 @@ pub fn validate(movie: &Value, base: &str) -> Validation {
             }
         }
         let options = voice::SpeakOptions { voice: words("voice"), style: words("style"), engine: words("engine"), ..Default::default() };
-        if let Err(error) = voice::choose_engine(&words("text").unwrap_or_default(), &options) {
+        if let Err(error) = voice::require_voice(&words("text").unwrap_or_default(), &options) {
             check.error(format!("voiceover: {error}"));
         }
         if truthy(voiceover.get("reverb")) && voiceover["reverb"].as_str().and_then(sound::room).is_none() {
             check.error(format!("voiceover: unknown reverb \"{}\". Rooms: {}.", shown(voiceover.get("reverb")), sound::room_names().join(", ")));
         }
         check.sound_settings("voiceover", voiceover);
+    }
+    if seen {
+        look_for_missing(&mut check, movie);
     }
     Validation { valid: check.errors.is_empty(), errors: check.errors }
 }
@@ -1585,8 +1618,24 @@ fn used_files(file: &Path, found: &mut Vec<String>) {
     }
 }
 
-// A canvas module that reacts to sound (it reads info.audio or info.level) gets the movie's music at the scene's moment.
-fn listens(script: &str) -> bool {
+// A film without `music` of its own has its music in the tracks that duck (`joedit film` writes it so): laid out as they
+// play, for the drawings that listen. None: it has none.
+fn music_of_tracks(movie: &Movie, ctx: &Ctx) -> Result<Option<String>> {
+    let tracks: Vec<&Track> = movie.audio.iter().flatten().filter(|track| track.duck == Some(true)).collect();
+    if tracks.is_empty() {
+        return Ok(None);
+    }
+    let length = film_length(movie, &plan_times(movie, &ctx.base, ctx.fps, &[])?);
+    let stamps = tracks.iter().map(|track| file_stamp(&ctx.base, &track.file)).collect::<Result<Vec<_>>>()?;
+    let file = ctx.cache_file(&format!("heard-{}.wav", fingerprint(json_text(&json!([tracks, stamps, length])))));
+    let clips: Vec<sound::Clip> = tracks.iter().map(|track| track_clip(track, path_from(&ctx.base, &track.file), Some("music"))).collect();
+    make_once(&file, ctx, |file| sound::mix_clips(&clips, file, &sound::MixOptions { length: Some(length), duck: None }))?;
+    touch(&file);
+    Ok(Some(file))
+}
+
+/// A canvas module that reacts to sound (it reads info.audio or info.level) gets the movie's music at the scene's moment.
+pub fn listens(script: &str) -> bool {
     let mut files = vec![script.to_string()];
     used_files(Path::new(script), &mut files);
     files.iter().filter(|f| has_extension(f, &["mjs", "js", "cjs"])).any(|f| fs::read_to_string(f).is_ok_and(|text| text.contains("audio") || text.contains("level")))
@@ -3682,13 +3731,13 @@ const SOUND_ONLY: &[&str] = &["m4a", "wav", "mp3"];
 /// Render a movie file. Answers { duration, size, draft, scenes, rendered, cached, picture, seconds, check, warnings?, sheet? }.
 pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result<Answer> {
     let loaded = load_movie(file)?;
-    let Validation { valid, errors } = validate(&loaded.movie, &loaded.base);
+    let sound_only = has_extension(output, SOUND_ONLY);
+    let Validation { valid, errors } = validate_for(&loaded.movie, &loaded.base, !sound_only);
     if !valid {
         bail!("The movie has {} problem(s):\n- {}", errors.len(), errors.join("\n- "));
     }
     let base = loaded.base;
     let mut movie: Movie = serde_json::from_value(loaded.movie).map_err(|error| anyhow!("{file}: {error}"))?;
-    let sound_only = has_extension(output, SOUND_ONLY);
     let codec = Codec::named(options.codec.as_deref().unwrap_or("h264"))?;
     if codec == Codec::ProRes && !sound_only && !has_extension(output, &["mov", "mkv"]) {
         bail!("--codec prores goes in a .mov file.");
@@ -3785,7 +3834,11 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         let listening = movie.scenes.iter().any(|scene| scene.canvas.as_ref().is_some_and(|script| listens(&path_from(&base, script))));
         let music_first = movie.music.is_some() && (movie.beat_sync.is_some() || listening);
         let mut backing = if music_first { movie.music.as_ref().map(|m| make_music(m, &ctx)).transpose()? } else { None };
-        ctx.music = backing.as_ref().map(|b| b.file.clone());
+        ctx.music = match &backing {
+            Some(backing) => Some(backing.file.clone()),
+            None if listening => music_of_tracks(&movie, &ctx)?,
+            None => None,
+        };
         let beats = match (&movie.beat_sync, &backing) {
             (Some(BeatSync::On(true)), Some(backing)) => match &backing.beats {
                 Some(beats) => beats.clone(),

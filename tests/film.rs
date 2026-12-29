@@ -8,7 +8,7 @@ mod common;
 
 use common::*;
 use joedit::areas::film::{self, Engines, GenerateVideo};
-use joedit::core::shared::Answer;
+use joedit::core::shared::{Answer, json_text, sha256_of};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -149,15 +149,17 @@ fn the_film_in_the_guide_passes_its_own_check() {
     let example = page.split("```json").nth(1).unwrap().split("```").next().unwrap();
     let film: Value = serde_json::from_str(example).expect("the example is JSON");
     let folder = film_folder("guide-example", &film);
-    let result = film::check(&folder, &studio()).unwrap();
-    // (A voice may not be installed on this computer.)
-    let faults: Vec<&Value> = result["faults"].as_array().unwrap().iter().filter(|fault| fault["code"] != "engine-missing").collect();
+    // (With a voice, sounds and music too, whatever is installed on this computer.)
+    let whole = Engines { can_voice: || ready("voices"), can_sound: || ready("sounds"), can_music: || ready("songs"), ..studio() };
+    let result = film::check(&folder, &whole).unwrap();
+    let faults = result["faults"].as_array().unwrap();
     assert!(faults.is_empty(), "the example in AGENTS.md has faults: {faults:?}");
     // It lasts as long as it says, and works without any engine too: then only what must be installed is missing.
     assert!((result["length"].as_f64().unwrap() - film["length"].as_f64().unwrap()).abs() < 0.5);
     let missing = film::check(&folder, &bare()).unwrap();
     for fault in missing["faults"].as_array().unwrap() {
-        assert!(["engine-missing", "stills-only"].contains(&fault["code"].as_str().unwrap()), "{fault}");
+        assert!(["engine-missing", "stills-only", "sound-missing", "music-missing"].contains(&fault["code"].as_str().unwrap()), "{fault}");
+        assert!(!fault["code"].as_str().unwrap().ends_with("-missing") || fault["fix"].as_str().unwrap().contains("install"), "{fault}");
     }
 }
 
@@ -813,6 +815,43 @@ fn an_edited_3d_scene_is_out_of_date_until_it_is_rendered_again() {
     assert_eq!(status()["shots"][0]["picture"], "box.py, clip-1 approved");
 }
 
+// 87 frames at 24 a second are 3.625 s: joEdit 4.0 wrote 3.62 or 3.63 into the recipe by chance, and asked for a scene
+// again that nobody had changed.
+#[test]
+fn a_3d_shot_stays_current_when_only_another_shot_changes() {
+    let mut film = json!({ "idea": "x", "shape": "320x180", "shots": [
+        { "id": "first", "see": "A wall", "color": "#202020", "duration": 1.3 },
+        { "id": "box", "see": "A box", "scene3d": "box.py", "duration": 3.625 }
+    ] });
+    let folder = film_folder("film-3d-frames", &film);
+    fs::write(at(&folder, "box.py"), "shape(\"cube\")\n").unwrap();
+    draw(&at(&folder, "box.png"), 1, 320, 180);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=320x180:r=24", "-t", "4", &at(&folder, "box.mp4")]);
+    film::pick(&folder, "box", &at(&folder, "box.mp4"), "mine", &bare()).unwrap();
+    // The recipe a take of 4.0 has: the script (its name and what is in it), the seconds, the shape, the frame rate.
+    let script = json!(["box.py", sha256_of(Path::new(&at(&folder, "box.py"))).unwrap()]);
+    let recipe = |seconds: f64| {
+        let text = at(&folder, "recipe.txt");
+        fs::write(&text, json_text(&json!([script, seconds, "320x180", 24]))).unwrap();
+        json!(sha256_of(Path::new(&text)).unwrap()[..16])
+    };
+    for seconds in [3.62, 3.63] {
+        let mut kept = state(&folder);
+        kept["shots"]["box"]["clips"][0]["recipe"] = recipe(seconds);
+        kept["shots"]["box"]["clips"][0]["engine"] = json!("blender");
+        fs::write(at(&folder, "state.json"), kept.to_string()).unwrap();
+        for first in [1.3, 1.7, 2.1, 0.9] {
+            film["shots"][0]["duration"] = json!(first);
+            write(&folder, &film);
+            assert_eq!(value(film::status(&folder, &bare()).unwrap())["shots"][1]["picture"], "box.py, clip-1 approved", "{seconds} after {first}");
+        }
+    }
+    // One of another length is not this scene.
+    film["shots"][1]["duration"] = json!(3.75);
+    write(&folder, &film);
+    assert_eq!(value(film::status(&folder, &bare()).unwrap())["shots"][1]["picture"], "box.py, clip-1 out of date");
+}
+
 // ---------- render and review ----------
 
 const LAMP: &str = r##"
@@ -1209,4 +1248,175 @@ fn a_grade_that_is_not_one_is_a_fault_with_the_looks_there_are() {
     }
     film["look"]["grade"] = json!("film-portrait");
     assert!(!check(&film_folder("film-grade", &film))["faults"].as_array().unwrap().iter().any(|f| f["path"] == "/look/grade"));
+}
+
+// What the movie engine would refuse is said by `check`, with the shot's name and where it is, before a line is spoken.
+#[test]
+fn check_finds_what_the_engine_would_refuse() {
+    let folder = film_folder("film-refused", &bakery());
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x64:r=24", "-t", "2", &at(&folder, "clip.mp4")]);
+    fs::write(at(&folder, "broken.wav"), "no sound").unwrap();
+    fs::write(at(&folder, "broken.mjs"), "export default (ctx, t, info) => {\n  ctx.fillStyle = info.nothing.color;\n};").unwrap();
+    fs::write(at(&folder, "broken.png"), "no picture").unwrap();
+    fs::write(at(&folder, "broken.json"), "{ \"tempo\": ").unwrap();
+    let cases = [
+        ("/shots/1/layers/0", "wrong-value", "blend", json!({ "layers": [{ "text": "a", "blend": "mulitply" }] })),
+        ("/shots/1/layers/1", "wrong-value", "exactly one", json!({ "layers": [{ "text": "a" }, { "x": 0.5 }] })),
+        ("/shots/1/fx", "wrong-value", "unknown effect", json!({ "fx": "glitchy" })),
+        ("/shots/1", "wrong-value", "unknown transition", json!({ "cut": { "type": "wipeleftt", "duration": 0.4 } })),
+        ("/shots/1", "wrong-value", "fit", json!({ "video": "clip.mp4", "fit": "coverr" })),
+        ("/shots/1/image", "wrong-value", "broken.png", json!({ "image": "broken.png" })),
+        ("/shots/1/canvas", "wrong-value", "line 2", json!({ "canvas": "broken.mjs" })),
+        ("/shots/1/cues/0/sound", "sound-missing", "broken.wav", json!({ "cues": [{ "sound": "broken.wav" }] })),
+        ("/shots/1/cues", "wrong-value", "volume", json!({ "cues": [{ "sound": "a bell", "volume": -3 }] })),
+        ("/captions", "wrong-value", "style", json!({ "captions": { "style": "tiktok" } })),
+        ("/sound/music/score", "music-missing", "broken.json", json!({ "sound": { "music": { "score": "broken.json" } } })),
+        ("/sound/music/file", "music-missing", "broken.wav", json!({ "sound": { "music": { "file": "broken.wav" } } })),
+    ];
+    for (path, code, says, change) in cases {
+        let mut film = bakery();
+        let part = if path.starts_with("/shots") { &mut film["shots"][1] } else { &mut film };
+        for (key, value) in change.as_object().unwrap() {
+            part[key] = value.clone();
+        }
+        write(&folder, &film);
+        let answer = check(&folder);
+        let found: Vec<&Value> = answer["faults"].as_array().unwrap().iter().filter(|f| f["path"] == path).collect();
+        assert_eq!(found.len(), 1, "{change}: {}", answer["faults"]);
+        assert!(found[0]["code"] == code && found[0]["evidence"].as_str().unwrap().contains(says) && !found[0]["fix"].as_str().unwrap().is_empty(), "{}", found[0]);
+        assert!(!path.starts_with("/shots") || found[0]["shot"] == "fire", "{}", found[0]);
+    }
+    // Good ones pass.
+    let mut film = bakery();
+    film["captions"] = json!({ "style": "bold" });
+    film["shots"][1]["layers"] = json!([{ "text": "a", "blend": "multiply" }]);
+    film["shots"][1]["fx"] = json!("bloom");
+    film["shots"][1]["cut"] = json!("whip");
+    write(&folder, &film);
+    assert!(codes(&check(&folder)).is_empty(), "{}", check(&folder)["faults"]);
+}
+
+#[test]
+fn a_request_can_name_its_length_and_its_shape() {
+    setup();
+    let cases = [
+        ("a 20 second story about a keeper", 20.0, "16:9"),
+        ("Make a 15-second ad, a vertical video for the shop", 15.0, "9:16"),
+        ("a one minute explainer in 1:1", 60.0, "1:1"),
+        ("an ad for a bakery 5 minutes from the station on a square", 20.0, "16:9"),
+        ("a story, 45 seconds long", 45.0, "16:9"),
+    ];
+    for (n, (request, length, shape)) in cases.into_iter().enumerate() {
+        let made = ok_json(&["film", "new", &file(&format!("film-named-{n}")), "--idea", request]);
+        assert_eq!((made["length"].as_f64(), made["shape"].as_str()), (Some(length), Some(shape)), "{request}");
+    }
+    // A flag goes before the words.
+    assert_eq!(ok_json(&["film", "new", &file("film-named-flag"), "--idea", "a 20 second story", "--length", "9"])["length"].as_f64(), Some(9.0));
+}
+
+// Places made from words come out equally loud, however loud the model made them, and a short one is repeated without a
+// seam.
+#[test]
+fn every_place_is_as_loud_as_the_others() {
+    fn noise(output: &str, options: &film::GenerateSound) -> joedit::core::shared::Result<Answer> {
+        let level = if options.prompt.contains("rain") { "0.5" } else { "0.12" };
+        let seconds = options.duration.unwrap_or(2.0).min(2.0);
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("anoisesrc=color=pink:amplitude={level}:duration={seconds}:sample_rate=48000"), output]);
+        Ok(Answer::new())
+    }
+    let mut film = bakery();
+    film["sound"] = json!({ "ambience": { "kitchen": "rain on the roof", "street": "a quiet street" } });
+    film["shots"][2]["duration"] = json!(5);
+    film["shots"][0]["cues"] = json!([{ "sound": "dough on steel", "at": 0.3 }]);
+    let folder = film_folder("film-places", &film);
+    film::render(&folder, "", true, &Engines { can_sound: || ready("sounds"), sound: noise, can_picture: nothing, ..studio() }).unwrap();
+    let movie: Value = serde_json::from_str(&fs::read_to_string(at(&folder, ".joedit-movie.json")).unwrap()).unwrap();
+    let places: Vec<&Value> = movie["audio"].as_array().unwrap().iter().filter(|track| track["role"] == "ambience").collect();
+    assert_eq!(places.len(), 2);
+    let heard: Vec<f64> = places.iter().map(|track| loudness(&at(&folder, track["file"].as_str().unwrap()), 0.0) + 20.0 * track["volume"].as_f64().unwrap().log10()).collect();
+    near(heard[0], heard[1], 1.0);
+}
+
+// A drawing in a film hears the film's music, from the moment its shot starts.
+#[test]
+fn a_drawing_hears_the_films_music() {
+    let mut film = bakery();
+    film["sound"] = json!({ "music": { "file": "song.wav", "in": "fire" } });
+    for n in 0..3 {
+        film["shots"][n]["canvas"] = json!("pulse.mjs");
+    }
+    let folder = film_folder("film-listens", &film);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=220:duration=9", &at(&folder, "song.wav")]);
+    fs::write(at(&folder, "pulse.mjs"), "export default (ctx, t, info) => { ctx.fillStyle = info.audio.levels[0] >= 0 && info.level > 0.2 ? '#ffffff' : '#000000'; ctx.fillRect(0, 0, info.width, info.height); };").unwrap();
+    assert!(codes(&check(&folder)).iter().all(|code| code != "wrong-value"), "{}", check(&folder)["faults"]);
+    let made = ok_json(&["film", "render", &folder, &at(&folder, "out.mp4"), "--draft"]);
+    let light = |time: f64| {
+        let picture = at(&folder, "frame.png");
+        frame_at(made["output"].as_str().unwrap(), time, &picture);
+        mean(&picture, None)
+    };
+    assert!(light(0.5) < 0.15 && light(2.0) > 0.8 && light(4.0) > 0.8);
+}
+
+// What is not installed is said before any work, with what to install: by `film check`, `film status` and
+// `movie validate`.
+#[test]
+fn what_is_missing_is_named_before_any_work() {
+    let home = fake_home("film-missing-home");
+    let folder = file("film-missing");
+    fs::create_dir_all(&folder).unwrap();
+    let run = |args: &[&str]| -> Value {
+        let run = cli_in(&home, &home, args, &[]);
+        serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{} {}", run.stdout, run.stderr))
+    };
+    let mut film = bakery();
+    film["voice"] = json!({ "name": "af_heart" });
+    film["shots"][0]["line"] = json!("The dough waits for nobody.");
+    film["shots"][0]["cues"] = json!([{ "sound": "dough on steel" }]);
+    film["sound"] = json!({ "music": { "score": "music.json" } });
+    write(&folder, &film);
+    fs::write(at(&folder, "music.json"), json!({ "tempo": 90, "parts": [{ "instrument": "piano", "notes": "C4 E4 G4" }] }).to_string()).unwrap();
+    let checked = run(&["film", "check", &folder]);
+    for (code, install) in [("engine-missing", "install kokoro"), ("sound-missing", "install"), ("music-missing", "install instruments")] {
+        let found = checked["faults"].as_array().unwrap().iter().any(|f| f["code"] == code && f["fix"].as_str().unwrap().contains(install));
+        assert!(found, "{code}: {}", checked["faults"]);
+    }
+    let status = run(&["film", "status", &folder]);
+    assert!(status["engines"]["voice"]["install"].as_str().unwrap().ends_with("install kokoro"), "{}", status["engines"]["voice"]);
+
+    // Footage cannot be read without FFmpeg: that is said, not that it is too short.
+    film["shots"][1]["video"] = json!("clip.mp4");
+    write(&folder, &film);
+    fs::write(at(&folder, "clip.mp4"), "a clip").unwrap();
+    assert!(cli_in(&home, &home, &["film", "check", &folder], &[]).stderr.contains("joedit setup"));
+
+    let movie = at(&folder, "movie.json");
+    let validate = |captions: Value| {
+        fs::write(&movie, json!({ "size": "320x180", "scenes": [{ "color": "#000000", "duration": 1 }], "captions": captions }).to_string()).unwrap();
+        run(&["movie", "validate", &movie])
+    };
+    assert!(validate(json!(true))["errors"][0].as_str().unwrap().contains("install whisper"));
+    assert!(validate(json!({ "model": "turbo" }))["errors"][0].as_str().unwrap().contains("install whisper-turbo"));
+    // Known words need no speech model.
+    fs::write(at(&folder, "words.json"), json!({ "words": [{ "word": "Hi", "start": 0, "end": 0.5 }] }).to_string()).unwrap();
+    assert_eq!(validate(json!({ "transcript": "words.json" }))["valid"], true);
+}
+
+#[test]
+fn a_render_leaves_nothing_behind() {
+    let mut film = json!({ "idea": "x", "shape": "320x180", "shots": [{ "id": "one", "see": "A wall", "color": "#203040", "duration": 1 }] });
+    let folder = film_folder("film-left-behind", &film);
+    let film_file = ok_json(&["film", "render", &folder, "--draft"])["output"].as_str().unwrap().to_string();
+    let names = |folder: String, start: &str| fs::read_dir(folder).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with(start)).count();
+    // Renders at the same time: one plan is kept, that of the render in state.json.
+    at_once(3, |_| ok(&["film", "render", &folder, "--draft"]));
+    assert_eq!(names(at(&folder, ".joedit-cache"), "plan-"), 1);
+    // The film is open in another program: the render fails, the new film does not stay beside it.
+    film["shots"][0]["color"] = json!("#a03040");
+    write(&folder, &film);
+    let Some(held) = hold(std::slice::from_ref(&film_file)) else { return };
+    let refused = cli(&["film", "render", &folder, "--draft"]);
+    drop(held);
+    assert!(refused.code != 0 && refused.stderr.contains("open in another program"), "{}", refused.stderr);
+    assert_eq!(names(folder.clone(), ".joedit-") - names(folder.clone(), ".joedit-cache") - names(folder.clone(), ".joedit-movie.json"), 0);
 }
