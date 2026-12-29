@@ -263,6 +263,24 @@ fn stems_separates_a_voice_from_drums() {
 }
 
 #[test]
+fn stems_run_on_the_processor_when_it_is_not_certain_which_card_has_the_memory() {
+    if !cfg!(windows) || !has_model("stems") {
+        return skip("needs Windows and the stems model");
+    }
+    // nvidia-smi names a big card first and a small one after it: which one the model would run on is not known.
+    let folder = DIR.join("two-cards");
+    std::fs::create_dir_all(&folder).unwrap();
+    // Windows looks for a program beside the one that starts it first.
+    std::fs::copy(env!("CARGO_BIN_EXE_fake-program"), folder.join("nvidia-smi.exe")).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_joedit"), folder.join("joedit.exe")).unwrap();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=1", "-ac", "2", &file("second.wav")]);
+    let cards = "NVIDIA Big, 24576, 24000\nNVIDIA Small, 4096, 4000";
+    let run = std::process::Command::new(folder.join("joedit.exe")).args(["voice", "stems", &file("second.wav"), &file("two-cards-stems")]).env("JOEDIT_HOME", lib()).env("NVIDIA_SMI", cards).output().unwrap();
+    let said = String::from_utf8_lossy(&run.stdout);
+    assert!(said.contains(r#""device":"cpu""#), "{said} {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
 fn stems_gives_four_stems_that_follow_the_music_across_pieces() {
     if !has_model("stems") {
         return skip("stems model not installed");
@@ -276,8 +294,18 @@ fn stems_gives_four_stems_that_follow_the_music_across_pieces() {
     ]);
     let result = ok_json(&["voice", "stems", &file("parts.wav"), &file("four")]);
     assert_eq!(result["stems"], serde_json::json!(["drums", "bass", "other", "vocals"]), "{result}");
-    assert_eq!(result["device"], "cpu");
+    // The processor alone makes the same stems as the graphics card (where there is one for it).
+    let on_cpu = cli_with(&["voice", "stems", &file("parts.wav"), &file("four-cpu")], &[("JOEDIT_AI_CPU", "1")]);
+    assert!(on_cpu.stdout.contains(r#""device":"cpu""#), "{} {}", on_cpu.stdout, on_cpu.stderr);
     for name in ["drums", "bass", "other", "vocals"] {
+        let samples = |folder: &str| -> Vec<f64> {
+            let bytes = std::fs::read(file(&format!("{folder}/{name}.wav"))).unwrap();
+            bytes[44..].chunks_exact(2).map(|s| f64::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0).collect()
+        };
+        let (here, cpu) = (samples("four"), samples("four-cpu"));
+        assert_eq!(here.len(), cpu.len());
+        let apart = (here.iter().zip(&cpu).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / here.len() as f64).sqrt();
+        assert!(apart < 0.001, "{name}: {apart} apart on the {}", result["device"]);
         let info = sound::info(&file(&format!("four/{name}.wav"))).unwrap();
         assert!((info.duration - 12.0).abs() < 0.05, "{name}: {}", info.duration);
     }

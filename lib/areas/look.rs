@@ -223,8 +223,9 @@ fn picture_of(frame: Frame) -> Result<RgbaImage> {
 }
 
 /// When a video's picture ends, in seconds from the start of the file, as a player counts (the picture may start after
-/// the sound). The file may go on after it with sound, so frames are taken from here. A file that does not say how long
-/// it is (a live recording) is read to its end. 0 when there is no picture.
+/// the sound). The file may go on after it with sound, so frames are taken from here. For a file that does not say how long
+/// it is (a live recording), and one that is cut off, it is where the last frame that is there ends. 0 when there is no
+/// picture.
 pub fn picture_length(input: &str) -> f64 {
     // One look asks for it a few times: it is measured again when the file has changed.
     static KNOWN: LazyLock<Mutex<HashMap<String, f64>>> = LazyLock::new(Default::default);
@@ -233,34 +234,34 @@ pub fn picture_length(input: &str) -> f64 {
     if let Some(length) = KNOWN.lock().unwrap_or_else(|error| error.into_inner()).get(&key) {
         return *length;
     }
-    let length = measure_picture_length(input);
+    let length = measure_picture_length(input).unwrap_or(0.0);
     KNOWN.lock().unwrap_or_else(|error| error.into_inner()).insert(key, length);
     length
 }
 
-fn measure_picture_length(input: &str) -> f64 {
-    let ask = |entries: &str| {
-        let mut command = std::process::Command::new(FFPROBE.as_str());
-        // V:0 is the first picture that is not cover art.
-        command.args(["-v", "error", "-select_streams", "V:0", "-show_entries", entries, "-of", "json", input]).stdin(std::process::Stdio::null());
-        output_safely(&mut command).ok().and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok()).unwrap_or(Value::Null)
-    };
-    let data = ask("stream=start_time,duration:stream_tags=DURATION:format=start_time,duration");
+fn measure_picture_length(input: &str) -> Option<f64> {
+    let mut command = std::process::Command::new(FFPROBE.as_str());
+    // V:0 is the first picture that is not cover art. What the file says, and the packets from the last key frame on.
+    command.args(["-v", "error", "-select_streams", "V:0", "-read_intervals", "99999%", "-show_entries"]);
+    command.args(["stream=index,start_time,duration:stream_tags=DURATION:format=start_time,duration:packet=pts_time,duration_time", "-of", "json", input]);
+    let data: Value = serde_json::from_slice(&output_safely(command.stdin(std::process::Stdio::null())).ok()?.stdout).ok()?;
     // Seconds ("2.000000"), or a clock time in the tags ("00:00:02.000000000", Matroska and WebM).
     let seconds = |value: &Value| value.as_str()?.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n));
     let long = |value: &Value| seconds(value).filter(|length| *length > 0.0);
-    let Some(video) = data["streams"].get(0) else { return 0.0 };
+    let video = data["streams"].get(0)?;
     let zero = seconds(&data["format"]["start_time"]).unwrap_or(0.0);
     let start = (seconds(&video["start_time"]).unwrap_or(zero) - zero).max(0.0);
-    if let Some(length) = long(&video["duration"]) {
-        return start + length;
-    }
+    let after = |packet: &Value| Some(seconds(&packet["pts_time"])? + seconds(&packet["duration_time"]).unwrap_or(0.0) - zero);
+    let last = data["packets"].as_array().into_iter().flatten().filter_map(after).reduce(f64::max);
     // The tag is the length in some files and the end in others, which is the same when the picture starts at 0.
-    if start < 0.05 && let Some(length) = long(&video["tags"]["DURATION"]).or_else(|| long(&data["format"]["duration"])) {
-        return length;
+    let tag = || long(&video["tags"]["DURATION"]).or_else(|| long(&data["format"]["duration"])).filter(|_| start < 0.05);
+    let says = long(&video["duration"]).map(|length| start + length).or_else(tag);
+    match (says.or_else(|| long(&data["format"]["duration"])), last) {
+        (Some(all), Some(last)) if last + 0.25 >= all => says.or(Some(last)),
+        (None, last) => last,
+        // Frames may be missing at the end, or the sound goes on after the picture.
+        _ => cut_off(input, video["index"].as_u64()? as u32).or(says).or(last),
     }
-    let frame = |packet: &Value| Some(seconds(&packet["pts_time"])? + seconds(&packet["duration_time"]).unwrap_or(0.0) - zero);
-    ask("packet=pts_time,duration_time")["packets"].as_array().into_iter().flatten().filter_map(frame).fold(0.0, f64::max)
 }
 
 // The last moment a frame can be read from (a frame before the picture's end).
@@ -375,8 +376,12 @@ pub struct Scenes {
 /// Find the cuts between shots (where the picture suddenly becomes another one, on dark cards too).
 /// threshold: 0.1 (sensitive) .. 0.6 (only hard cuts).
 pub fn scenes(input: &str, threshold: f64) -> Result<Scenes> {
-    require_video(input)?;
-    let cuts = Scan::read(input)?.cuts(threshold);
+    let details = require_video(input)?;
+    let scan = Scan::read(input)?;
+    if scan.length() + 0.25 < details.duration {
+        picture_length(input); // it tells about a file that is cut off
+    }
+    let cuts = scan.cuts(threshold);
     Ok(Scenes { count: cuts.len(), cuts })
 }
 
@@ -407,6 +412,11 @@ impl Scan {
             scan.meter.add(small);
         }
         Ok(scan)
+    }
+
+    // How many seconds of picture were read.
+    fn length(&self) -> f64 {
+        self.meter.flat.len() as f64 / self.fps
     }
 
     // The times of the cuts. A picture that starts within the first moments (one black frame, a title that appears) is

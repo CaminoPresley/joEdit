@@ -7,8 +7,10 @@ use common::*;
 use joedit::areas::{picture, video};
 use joedit::core::shared::{FrameOptions, read_frames};
 use serde_json::json;
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // The details of a picture made by a test.
 fn info(path: &str) -> picture::PictureInfo {
@@ -56,6 +58,49 @@ fn resize_to_exact_size() {
     ok(&["picture", "resize", &file("in.png"), &file("resize2.png"), "--width", "100", "--height", "100"]);
     assert_eq!(info(&file("resize2.png")).width, 100);
     assert_eq!(info(&file("resize2.png")).height, 100);
+}
+
+// The biggest piece of memory this test program ever asked for at once.
+struct Watched;
+static BIGGEST: AtomicUsize = AtomicUsize::new(0);
+#[global_allocator]
+static MEMORY: Watched = Watched;
+
+unsafe impl GlobalAlloc for Watched {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        BIGGEST.fetch_max(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        BIGGEST.fetch_max(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[test]
+fn a_tall_line_becomes_a_wide_one_in_little_memory() {
+    let line = image::RgbaImage::from_pixel(1, 4096, image::Rgba([90, 90, 90, 255]));
+    let wide = picture::scale_picture(&line, 4096, 1);
+    assert_eq!(wide.dimensions(), (4096, 1));
+    assert!(wide.pixels().all(|p| p.0 == [90, 90, 90, 255]));
+    // Every pixel of a 4096x4096 square between the two would take 268 MB.
+    let biggest = BIGGEST.load(Ordering::Relaxed) >> 20;
+    assert!(biggest < 200, "{biggest} MB at once");
+}
+
+// A guard, not a proof of something new: 4.0 passes it too.
+#[test]
+fn shrinking_keeps_the_black_beside_a_white_shape_clean() {
+    setup();
+    paint(&file("bar.png"), 300, 40, |x, _| if (120..180).contains(&x) { WHITE } else { BLACK });
+    ok(&["picture", "resize", &file("bar.png"), &file("bar-small.png"), "--width", "200"]);
+    for x in 0..78 {
+        let black = channels(&pixel(&file("bar-small.png"), x, 10))[0];
+        assert!(black <= 3.0, "{black} at {x}, {} pixels from the white", 80 - x);
+    }
 }
 
 #[test]
@@ -294,6 +339,109 @@ fn cutout_removes_the_background() {
     assert_eq!(cli(&["picture", "cutout", &subject(), &file("x.jpg")]).code, 1);
 }
 
+// A joEdit home with this checkout's ONNX Runtime and a cutout model folder without its model.onnx; answers both folders.
+#[cfg(unix)]
+fn home_for_cutout(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let home = fake_home(name);
+    fs::create_dir_all(home.join("libs")).unwrap();
+    std::os::unix::fs::symlink(lib().join("libs").join("onnxruntime"), home.join("libs").join("onnxruntime")).unwrap();
+    let model = home.join(".models").join(joedit::core::shared::AI_MODELS["cutout"].repo);
+    fs::create_dir_all(model.join("onnx")).unwrap();
+    fs::write(model.join("config.json"), "{}").unwrap();
+    (home, model.join("onnx"))
+}
+
+#[test]
+#[cfg(unix)]
+fn cutout_refuses_a_damaged_model() {
+    if !lib().join("libs").join("onnxruntime").exists() {
+        return skip("no ONNX Runtime");
+    }
+    // As long as the real file, and all zeros.
+    let (home, model) = home_for_cutout("damaged-cutout");
+    fs::File::create(model.join("model.onnx")).unwrap().set_len(224_005_088).unwrap();
+    let made = cli_in(&home, &home, &["picture", "cutout", &subject(), "cut.png"], &[]);
+    assert!(made.code == 1 && made.stderr.contains("damaged") && made.stderr.contains("install cutout"), "{} {}", made.stdout, made.stderr);
+    assert!(!home.join("cut.png").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn cutout_refuses_a_model_with_one_wrong_byte() {
+    use std::os::unix::fs::FileExt;
+    if !has_model("cutout") {
+        return skip("cutout model not installed");
+    }
+    // It loads and runs, but finds nothing in any picture.
+    let (home, model) = home_for_cutout("one-byte-cutout");
+    let real = lib().join(".models").join(joedit::core::shared::AI_MODELS["cutout"].repo).join("onnx").join("model.onnx");
+    fs::copy(&real, model.join("model.onnx")).unwrap();
+    fs::OpenOptions::new().write(true).open(model.join("model.onnx")).unwrap().write_all_at(&[0x7d], 112_002_545).unwrap();
+    let made = cli_in(&home, &home, &["picture", "cutout", &subject(), "cut.png"], &[]);
+    assert!(made.code == 1 && made.stderr.contains("damaged") && made.stderr.contains("install cutout"), "{} {}", made.stdout, made.stderr);
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn cutout_sees_a_black_subject_on_see_through_white() {
+    if !has_model("cutout") {
+        return skip("cutout model not installed");
+    }
+    setup();
+    let ball = |x: u32, y: u32| ((f64::from(x) - 384.0) / 155.0).hypot((f64::from(y) - 240.0) / 155.0) < 1.0;
+    paint(&file("black-ball.png"), 768, 480, |x, y| if ball(x, y) { BLACK } else { [255, 255, 255, 0] });
+    let made = ok_json(&["picture", "cutout", &file("black-ball.png"), &file("black-ball-cut.png")]);
+    assert!(made["subject"] == true, "{made}");
+    near(made["coverage"].as_f64().unwrap(), 0.205, 0.01);
+}
+
+#[test]
+#[cfg(unix)]
+fn cutout_needs_no_room_beside_its_model() {
+    use std::os::unix::fs::PermissionsExt;
+    if !has_model("cutout") {
+        return skip("cutout model not installed");
+    }
+    let (home, model) = home_for_cutout("read-only-cutout");
+    let real = lib().join(".models").join(joedit::core::shared::AI_MODELS["cutout"].repo).join("onnx").join("model.onnx");
+    fs::hard_link(&real, model.join("model.onnx")).or_else(|_| fs::copy(&real, model.join("model.onnx")).map(|_| ())).unwrap();
+    // In a folder it may write to, nothing is added; in one it may not, it works the same.
+    for (mode, output) in [(0o755, "cut.png"), (0o555, "cut-read-only.png")] {
+        fs::set_permissions(&model, fs::Permissions::from_mode(mode)).unwrap();
+        let made = cli_in(&home, &home, &["picture", "cutout", &subject(), output], &[]);
+        fs::set_permissions(&model, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(made.code, 0, "{}", made.stderr);
+        assert_eq!(fs::read_dir(&model).unwrap().count(), 1, "something was written beside the model");
+    }
+    assert_eq!(fs::read(home.join("cut.png")).unwrap(), fs::read(home.join("cut-read-only.png")).unwrap());
+}
+
+#[test]
+fn cutout_warns_by_what_its_model_really_needs() {
+    // joEdit's own steps take 2 GB, the published model 9.
+    assert!(picture::cutout_warning(2.0, 8.0).is_none());
+    assert!(picture::cutout_warning(9.0, 8.0).unwrap().contains("about 9 GB"));
+    assert!(picture::cutout_warning(9.0, 16.0).is_none() && picture::cutout_warning(9.0, 0.0).is_none());
+}
+
+#[test]
+fn cutout_leaves_no_halo_of_the_old_background() {
+    if !has_model("cutout") {
+        return skip("cutout model not installed");
+    }
+    setup();
+    // A red ball with a soft edge on white: the edge is pink in the picture, and red with less of it in the cutout.
+    paint(&file("soft-ball.png"), 1600, 1200, |x, y| {
+        let away = (f64::from(x) - 800.0).hypot(f64::from(y) - 600.0);
+        let white = ((away - 340.0) / 4.0).clamp(0.0, 1.0) * 255.0;
+        [255, white as u8, white as u8, 255]
+    });
+    ok(&["picture", "cutout", &file("soft-ball.png"), &file("soft-cut.png")]);
+    let soft: Vec<f64> = rgba(&file("soft-cut.png"), None).chunks(4).filter(|p| (60..200).contains(&p[3])).map(|p| f64::from(p[1])).collect();
+    let white = soft.iter().sum::<f64>() / soft.len().max(1) as f64;
+    assert!(soft.len() > 1000 && white < 80.0, "{} soft pixels with {white} of white in them", soft.len());
+}
+
 #[test]
 fn depth_makes_a_near_white_far_black_map() {
     if !has_model("depth") {
@@ -426,6 +574,83 @@ fn compose_blends_rotates_and_rejects_bad_layers() {
     assert!(cli(&["picture", "compose", &file("bad-blend.json"), &file("x.png")]).stderr.contains("Unknown blend"));
     fs::write(file("no-layers.json"), json!({ "width": 10 }).to_string()).unwrap();
     assert!(cli(&["picture", "compose", &file("no-layers.json"), &file("x.png")]).stderr.contains("needs \"layers\""));
+}
+
+#[test]
+fn quarter_turns_of_a_picture_layer_are_exact() {
+    setup();
+    paint(&file("brick.png"), 40, 31, |_, _| RED);
+    for degrees in [0, 90, 180, 270, -90, 360, 450] {
+        let design = json!({ "width": 100, "height": 100, "layers": [{ "image": "brick.png", "x": 20, "y": 20, "rotate": degrees }] });
+        fs::write(file("quarter.json"), design.to_string()).unwrap();
+        ok(&["picture", "compose", &file("quarter.json"), &file("quarter.png")]);
+        let reds: Vec<u8> = rgba(&file("quarter.png"), None).chunks(4).map(|p| p[0]).filter(|red| *red > 0).collect();
+        assert!(reds.len() == 40 * 31 && reds.iter().all(|red| *red == 255), "{degrees} degrees: {} pixels, some partly red", reds.len());
+    }
+}
+
+#[test]
+fn a_quarter_turn_around_half_a_pixel_keeps_every_row() {
+    setup();
+    // An odd and an even side: the middle of the turn lies between two pixels.
+    paint(&file("six-grays.png"), 3, 2, |x, y| {
+        let gray = [[15, 30, 45], [60, 75, 90]][y as usize][x as usize];
+        [gray, gray, gray, 255]
+    });
+    let (right, left) = ([60, 15, 75, 30, 90, 45], [45, 90, 30, 75, 15, 60]);
+    for (degrees, expected) in [(90, right), (810, right), (270, left), (-90, left), (-450, left)] {
+        let design = json!({ "width": 14, "height": 14, "background": "none", "layers": [{ "image": "six-grays.png", "x": 4, "y": 4, "rotate": degrees }] });
+        fs::write(file("six-grays.json"), design.to_string()).unwrap();
+        ok(&["picture", "compose", &file("six-grays.json"), &file("six-grays-turned.png")]);
+        let seen: Vec<u8> = rgba(&file("six-grays-turned.png"), None).chunks(4).filter(|p| p[3] > 0).map(|p| p[0]).collect();
+        assert_eq!(seen, expected, "{degrees} degrees");
+    }
+}
+
+#[test]
+fn a_picture_layer_may_stick_far_out_of_the_design() {
+    setup();
+    // Two pixels made 8193 high would be 16386 wide: only the middle is seen, where red goes over into blue.
+    paint(&file("two.png"), 2, 1, |x, _| if x == 0 { RED } else { BLUE });
+    fs::write(file("far-out.json"), json!({ "width": 12, "height": 12, "layers": [{ "image": "two.png", "width": 2, "height": 8193 }] }).to_string()).unwrap();
+    ok(&["picture", "compose", &file("far-out.json"), &file("far-out.png")]);
+    let middle = rgba(&file("far-out.png"), Some("1x1+0+5"));
+    assert!((120..136).contains(&middle[0]) && (120..136).contains(&middle[2]), "{middle:?}");
+}
+
+#[test]
+fn a_cropped_picture_layer_still_mixes_with_the_pixels_beside_the_crop() {
+    setup();
+    // The white pixel in the middle fills the box, and fades towards its black neighbours that are cut off.
+    paint(&file("dot-line.png"), 7, 1, |x, _| if x == 3 { WHITE } else { BLACK });
+    fs::write(file("dot-line.json"), json!({ "width": 100, "height": 100, "layers": [{ "image": "dot-line.png", "width": 100, "height": 100 }] }).to_string()).unwrap();
+    ok(&["picture", "compose", &file("dot-line.json"), &file("dot-line-big.png")]);
+    let row = rgba(&file("dot-line-big.png"), Some("100x1+0+50"));
+    for (x, expected) in [(0, 129.0), (20, 180.0), (50, 254.0), (90, 152.0)] {
+        near(f64::from(row[x * 4]), expected, 3.0);
+    }
+}
+
+#[test]
+fn an_svg_background_needs_no_ffmpeg() {
+    let home = fake_home("no-ffmpeg");
+    fs::write(home.join("green.svg"), r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="64" height="48" fill="#00ff00"/></svg>"##).unwrap();
+    fs::write(home.join("green.json"), json!({ "background": "green.svg", "layers": [] }).to_string()).unwrap();
+    let made = cli_in(&home, &home, &["picture", "compose", "green.json", "green.png"], &[]);
+    assert_eq!(made.code, 0, "{}", made.stderr);
+    assert_eq!(image::image_dimensions(home.join("green.png")).unwrap(), (64, 48));
+}
+
+#[test]
+fn a_turned_picture_layer_has_smooth_edges() {
+    setup();
+    paint(&file("red.png"), 100, 100, |_, _| RED);
+    let design = json!({ "width": 200, "height": 200, "background": "#000000", "layers": [{ "image": "red.png", "x": 50, "y": 50, "rotate": 10 }] });
+    fs::write(file("turned.json"), design.to_string()).unwrap();
+    ok(&["picture", "compose", &file("turned.json"), &file("turned.png")]);
+    // Along the turned sides the red fades into the black instead of stepping.
+    let between = rgba(&file("turned.png"), None).chunks(4).filter(|p| (30..225).contains(&p[0])).count();
+    assert!(between > 200, "only {between} mixed pixels along the edges");
 }
 
 #[test]

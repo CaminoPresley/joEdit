@@ -45,6 +45,68 @@ pub fn cli(args: &[&str]) -> Run {
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 
+/// Run joEdit with more environment variables.
+pub fn cli_with(args: &[&str], env: &[(&str, &str)]) -> Run {
+    let output = Command::new(env!("CARGO_BIN_EXE_joedit")).args(args).env("JOEDIT_HOME", lib()).env("JOEDIT_JOBS", jobs_folder()).envs(env.iter().copied()).output().expect("run joedit");
+    Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
+}
+
+/// A joEdit folder whose ffmpeg is tests/common/fake_program.rs. models: folders in .models it needs, where they are there.
+pub struct BadFfmpeg {
+    home: PathBuf,
+}
+
+impl BadFfmpeg {
+    pub fn new(name: &str, models: &[&str]) -> BadFfmpeg {
+        let home = DIR.join(name);
+        let programs = home.join("libs").join("ffmpeg");
+        std::fs::create_dir_all(&programs).expect("folder");
+        let exe = |name: &str| programs.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        link(Path::new(env!("CARGO_BIN_EXE_fake-program")), &exe("ffmpeg"));
+        link(Path::new(joedit::core::shared::FFPROBE.as_str()), &exe("ffprobe"));
+        let links = [(LIB.join("libs"), home.join("libs"), &["onnxruntime"][..]), (LIB.join(".models"), home.join(".models"), models)];
+        for (from, to, names) in links {
+            for name in names {
+                copy_folder(&from.join(name), &to.join(name));
+            }
+        }
+        BadFfmpeg { home }
+    }
+
+    /// Run joEdit with it. what: BAD_FFMPEG (see fake_program.rs).
+    pub fn cli(&self, what: &str, args: &[&str]) -> Run {
+        cli_with(args, &[("JOEDIT_HOME", &self.home.to_string_lossy()), ("GOOD_FFMPEG", FFMPEG.as_str()), ("BAD_FFMPEG", what)])
+    }
+}
+
+// The same file under another name, or a copy of it.
+fn link(from: &Path, to: &Path) {
+    if std::fs::hard_link(from, to).is_err() {
+        std::fs::copy(from, to).expect("copy");
+    }
+}
+
+// A folder with all that is in it, linked (nothing when it does not exist).
+fn copy_folder(from: &Path, to: &Path) {
+    for entry in std::fs::read_dir(from).into_iter().flatten().flatten() {
+        std::fs::create_dir_all(to).expect("folder");
+        if entry.path().is_dir() {
+            copy_folder(&entry.path(), &to.join(entry.file_name()));
+        } else {
+            link(&entry.path(), &to.join(entry.file_name()));
+        }
+    }
+}
+
+/// How many frames a video has.
+pub fn frame_count(video: &str) -> usize {
+    let output = Command::new(joedit::core::shared::FFPROBE.as_str())
+        .args(["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "default=nk=1:nw=1", video])
+        .output()
+        .expect("run ffprobe");
+    String::from_utf8_lossy(&output.stdout).lines().next().and_then(|count| count.trim().parse().ok()).unwrap_or(0)
+}
+
 /// Run joEdit and fail the test if it did not succeed; returns what it printed.
 pub fn ok(args: &[&str]) -> String {
     let run = cli(args);
@@ -56,6 +118,22 @@ pub fn ok(args: &[&str]) -> String {
 pub fn ok_json(args: &[&str]) -> serde_json::Value {
     let out = ok(args);
     serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {out}"))
+}
+
+/// What a video shows, frame by frame, when every frame has one colour: "25 red, 25 green, 25 blue".
+pub fn colours(video: &str) -> String {
+    let filters = "scale=1:1:flags=area,format=rgb24";
+    let output = Command::new(FFMPEG.as_str()).args(["-loglevel", "error", "-i", video, "-map", "0:v", "-fps_mode", "passthrough", "-vf", filters, "-f", "rawvideo", "-"]).output().expect("run ffmpeg");
+    let mut runs: Vec<(usize, &str)> = Vec::new();
+    for pixel in output.stdout.chunks_exact(3) {
+        let brightest = pixel.iter().max().copied().unwrap_or(0);
+        let colour = if brightest < 60 { "black" } else { ["red", "green", "blue"][pixel.iter().position(|value| *value == brightest).unwrap_or(0)] };
+        match runs.last_mut() {
+            Some((count, last)) if *last == colour => *count += 1,
+            _ => runs.push((1, colour)),
+        }
+    }
+    runs.iter().map(|(count, colour)| format!("{count} {colour}")).collect::<Vec<_>>().join(", ")
 }
 
 /// Run joEdit's ffmpeg.
@@ -275,15 +353,7 @@ pub fn cli_in(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> R
 /// A fake home that has the real ffmpeg and no AI models.
 pub fn fake_home_with_ffmpeg(name: &str) -> PathBuf {
     let home = fake_home(name);
-    let (from, to) = (lib().join("libs").join("ffmpeg"), home.join("libs").join("ffmpeg"));
-    std::fs::create_dir_all(&to).expect("fake ffmpeg");
-    for entry in std::fs::read_dir(from).expect("ffmpeg").flatten() {
-        let copy = to.join(entry.file_name());
-        // A link when the disk has them, as the program is large.
-        if std::fs::hard_link(entry.path(), &copy).is_err() {
-            std::fs::copy(entry.path(), &copy).expect("copy ffmpeg");
-        }
-    }
+    copy_folder(&lib().join("libs").join("ffmpeg"), &home.join("libs").join("ffmpeg"));
     home
 }
 

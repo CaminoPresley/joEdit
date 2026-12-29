@@ -172,6 +172,88 @@ fn a_video_that_does_not_say_how_long_it_is_is_looked_at_to_its_end() {
 }
 
 #[test]
+fn footage_that_is_odd_in_two_ways_is_seen_as_a_player_shows_it() {
+    setup();
+    // A second of red, one of green in a smaller size and one of blue in the first size, in one stream.
+    let mut joined = Vec::new();
+    for (color, size) in [("red", "640x360"), ("lime", "320x240"), ("blue", "640x360")] {
+        let part = file("odd-part.hevc");
+        run_ffmpeg(&[
+            "-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color={color}:s={size}:r=25:d=1"), "-pix_fmt", "yuv420p", "-c:v", "libx265", "-preset", "ultrafast",
+            "-x265-params", "log-level=error", "-bf", "0", "-f", "hevc", &part,
+        ]);
+        joined.extend(fs::read(&part).unwrap());
+    }
+    fs::write(file("odd-joined.hevc"), joined).unwrap();
+    let times = "setts=pts=N/25/TB:dts=N/25/TB:duration=1/25/TB";
+    let sizes = file("odd-sizes.mp4");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "hevc", "-framerate", "25", "-i", &file("odd-joined.hevc"), "-c", "copy", "-bsf:v", times, &sizes]);
+    // Its picture is turned on its side, starts a second after the sound, and the file does not say how long it is.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-display_rotation", "90", "-i", &sizes, "-c", "copy", &file("odd-turned.mp4")]);
+    let late = ["-loglevel", "error", "-y", "-itsoffset", "1", "-display_rotation", "90", "-i", &sizes, "-f", "lavfi", "-i", "sine=f=300:d=4", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac"];
+    run_ffmpeg(&[&late[..], &[&file("odd-late.mp4")]].concat());
+    run_ffmpeg(&[&late[..], &["-f", "matroska", "-live", "1", &file("odd-late-live.mkv")]].concat());
+    let colors = |input: &str, times: &[f64]| -> Vec<&str> {
+        let output = format!("{input}.png");
+        let color = |time: &f64| {
+            ok(&["look", "strip", input, &output, "--start", &time.to_string(), "--end", &(time + 0.01).to_string(), "--count", "2", "--width", "100"]);
+            let strip = image::open(&output).unwrap().to_rgb8();
+            let [r, g, b] = strip.get_pixel(58, (strip.height() - 30) / 2 + 15).0;
+            ["red", "lime", "blue"][[r, g, b].iter().enumerate().max_by_key(|(_, light)| **light).unwrap().0]
+        };
+        times.iter().map(color).collect()
+    };
+    for (name, late, turned) in [("odd-sizes.mp4", 0.0, false), ("odd-turned.mp4", 0.0, true), ("odd-late.mp4", 1.0, true), ("odd-late-live.mkv", 1.0, true)] {
+        let input = file(name);
+        let length = look::picture_length(&input);
+        assert!((length - 3.0 - late).abs() < 0.05, "{name}: {length}");
+        let at = [0.2, late + 0.8, late + 1.2, late + 1.8, late + 2.2, late + 2.9];
+        assert_eq!(colors(&input, &at), ["red", "red", "lime", "lime", "blue", "blue"], "{name}");
+        let watched = ok_json(&["look", "watch", &input, "--count", "4", "--output", &file("watched-odd")]);
+        let cuts: Vec<f64> = watched["scenes"].as_array().unwrap().iter().skip(1).map(|scene| scene["start"].as_f64().unwrap() - late).collect();
+        assert!(cuts.len() == 2 && (cuts[0] - 1.0).abs() < 0.05 && (cuts[1] - 2.0).abs() < 0.05, "{name}: {watched}");
+        assert!(watched.get("warnings").is_none(), "{name}: {watched}");
+        let (width, height) = (watched["width"].as_u64().unwrap(), watched["height"].as_u64().unwrap());
+        assert_eq!((width, height), if turned { (360, 640) } else { (640, 360) }, "{name}");
+        // Its frames stand upright, 100 px wide.
+        let strip = size(&format!("{input}.png"));
+        assert_eq!(strip.1 > 170, turned, "{name}: {strip:?}");
+    }
+}
+
+#[test]
+fn a_file_that_is_cut_off_is_looked_at_to_its_real_end() {
+    setup();
+    // Twelve seconds in greys that change each second, the picture a second after the sound. Then only its first part.
+    let (whole, sound) = (file("cut-whole.mp4"), ["-f", "lavfi", "-i", "sine=f=300:d=13"]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=320x180:r=24:d=12,format=gray,geq=lum='30*mod(floor(N/24),7)+random(1)*8',format=yuv420p", "-g", "24", &whole]);
+    let late = [&["-loglevel", "error", "-y", "-itsoffset", "1", "-i", &whole][..], &sound, &["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart"]].concat();
+    for kind in ["mp4", "mkv"] {
+        let (healthy, cut) = (file(&format!("cut-healthy.{kind}")), file(&format!("cut-off.{kind}")));
+        run_ffmpeg(&[&late[..], &[&healthy]].concat());
+        assert!((look::picture_length(&healthy) - 13.0).abs() < 0.05, "{kind}");
+        assert!(ok_json(&["look", "scenes", &healthy]).get("warnings").is_none(), "{kind}");
+        let bytes = fs::read(&healthy).unwrap();
+        fs::write(&cut, &bytes[..bytes.len() * 6 / 10]).unwrap();
+        let length = look::picture_length(&cut);
+        assert!((4.0..11.0).contains(&length), "{kind}: {length}");
+        let watched = ok_json(&["look", "watch", &cut, "--count", "4", "--output", &file("watched-cut")]);
+        assert!((watched["scenes"].as_array().unwrap().last().unwrap()["end"].as_f64().unwrap() - length).abs() < 0.02, "{kind}: {length} {watched}");
+        assert!(watched["sheetTimes"][3].as_f64().unwrap() < length, "{kind}: {watched}");
+        // The picture that is there, at its own times.
+        let last = length - 0.5;
+        let seen = strip_brightness(&cut, last - 3.0, last, 4, 100);
+        let wanted = (0..4).map(|n| 30 * ((last - 3.0 + f64::from(n) - 1.0) as i32 % 7) + 4);
+        assert!(seen.iter().zip(wanted).all(|(light, wanted)| (i32::from(*light) - wanted).abs() < 10), "{kind}: {seen:?} up to {last}");
+        for command in [vec!["look", "scenes", &cut], vec!["look", "sheet", &cut, &file("cut-sheet.png")]] {
+            for answer in [&watched, &ok_json(&command)] {
+                assert!(answer["warnings"][0].as_str().is_some_and(|text| text.contains("cut off after")), "{kind}, {command:?}: {answer}");
+            }
+        }
+    }
+}
+
+#[test]
 fn seconds_between_checks_are_a_number_above_zero() {
     setup();
     fs::create_dir_all(file("every")).unwrap();
