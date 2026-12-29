@@ -736,6 +736,88 @@ fn a_compose_that_fails_keeps_the_stems_it_found() {
     assert!(after[0].1 != before[0].1, "the new stem is there");
 }
 
+// Every file in a folder with its bytes, in order of name.
+fn files_in(folder: &str) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(folder).unwrap().map(|f| f.unwrap()).filter(|f| f.path().is_file()).map(|f| (f.file_name().to_string_lossy().into_owned(), fs::read(f.path()).unwrap())).collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn a_master_or_a_stem_that_cannot_be_replaced_leaves_the_old_song_whole() {
+    let score = |note: &str| json!({ "tempo": 120, "bars": 1, "space": false, "tracks": [{ "instrument": "pluck", "notes": [[note, 0, 1]] }, { "instrument": "pluck", "notes": [[note, 1, 1]] }] });
+    write_json("swap-before.json", &score("A4"));
+    write_json("swap-after.json", &score("C5"));
+    let compose = |score: &str, song: &str, stems: &str| cli(&["music", "compose", &file(score), song, "--stems", stems]);
+    // What stands where the master, the second stem or stems.json belongs can't be replaced: a folder on every system,
+    // on a Mac a locked file too.
+    for blocked in ["song.wav", "stems/2-pluck.wav", "stems/stems.json"] {
+        for locked in [false, true] {
+            if locked && !cfg!(target_os = "macos") {
+                continue;
+            }
+            let home = file(&format!("swap-{}-{locked}", blocked.replace('/', "-")));
+            let (song, stems, blocked) = (format!("{home}/song.wav"), format!("{home}/stems"), format!("{home}/{blocked}"));
+            fs::create_dir_all(&home).unwrap();
+            assert_eq!(compose("swap-before.json", &song, &stems).code, 0);
+            let lock = |flag: &str| assert!(std::process::Command::new("chflags").args([flag, &blocked]).status().unwrap().success());
+            if locked {
+                lock("uchg");
+            } else {
+                fs::remove_file(&blocked).unwrap();
+                fs::create_dir(&blocked).unwrap();
+            }
+            let before = (files_in(&home), files_in(&stems));
+            let failed = compose("swap-after.json", &song, &stems);
+            let after = (files_in(&home), files_in(&stems));
+            if locked {
+                lock("nouchg");
+            } else {
+                fs::remove_dir(&blocked).unwrap();
+            }
+            assert_ne!(failed.code, 0, "{blocked}");
+            assert!(before == after, "{blocked}, locked {locked}: every file is as it was, and none was added: {:?}", after.1.iter().map(|f| &f.0).collect::<Vec<_>>());
+            // Free again, everything is replaced and nothing is left behind.
+            assert_eq!(compose("swap-after.json", &song, &stems).code, 0);
+            assert_eq!(fs::read_dir(&home).unwrap().count(), 2);
+            assert_eq!(files_in(&stems).iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["1-pluck.wav", "2-pluck.wav", "delay.wav", "stems.json"]);
+        }
+    }
+}
+
+#[test]
+fn a_song_is_never_written_over_one_of_its_stems() {
+    let score = json!({ "tempo": 120, "bars": 1, "space": false, "tracks": [{ "instrument": "pluck", "notes": [["A4", 0, 1]] }] });
+    write_json("over.json", &score);
+    let stems = file("over-parts");
+    let song = format!("{stems}/1-pluck.wav");
+    let refused = cli(&["music", "compose", &file("over.json"), &song, "--stems", &stems]);
+    assert!(refused.code != 0 && refused.stderr.contains("would be the same file"), "{}", refused.stderr);
+    assert!(files_in(&stems).is_empty());
+    // Beside its stems, under a name of its own, it is fine.
+    ok(&["music", "compose", &file("over.json"), &format!("{stems}/song.wav"), "--stems", &stems]);
+}
+
+#[test]
+fn of_two_drum_machine_hats_on_one_step_only_the_later_one_in_the_pattern_sounds() {
+    let loudness = |hats: Value, name: &str| {
+        let drums = |kit: &str| json!({ "kit": kit, "pattern": hats, "fills": false, "crash": false });
+        ["synth", "synth808"].map(|kit| {
+            write_json("machine-hats.json", &json!({ "tempo": 120, "bars": 1, "feel": "exact", "space": false, "master": false, "tail": 0, "ending": "cut", "drums": drums(kit) }));
+            ok(&["music", "compose", &file("machine-hats.json"), &file(name)]);
+            loudness_between(&file(name), 0.3, 0.5, "machine-hats-part.wav")
+        })
+    };
+    let step = "x...............";
+    for level in loudness(json!({ "openhat": step, "hat": step }), "machine-closed.wav") {
+        assert!(level < -80.0, "the closed hat stops the open one: {level} dB");
+    }
+    // The styles write the open hat last, so it is the one heard.
+    for level in loudness(json!({ "hat": step, "openhat": step }), "machine-open.wav") {
+        assert!(level > -50.0, "the open hat rings: {level} dB");
+    }
+}
+
 #[test]
 fn a_song_mended_in_the_middle_is_the_original_everywhere_else() {
     // A quiet original and a take made from it at -14 LUFS, as the song pack does: louder, and other music from 3 to 5 s.
@@ -1693,8 +1775,8 @@ fn review_names_only_what_the_guide_says_of_the_starters() {
     if !has_instruments() {
         return skip("instruments asset missing");
     }
-    // R&B and trap were nearly mono; the other four are how their instruments sound, and the guide says so.
-    for (name, expected) in [("rnb", ""), ("trap", ""), ("ambient", "harsh 2-4 kHz"), ("folk", "harsh 2-4 kHz"), ("ballad", "no air"), ("orchestral", "no air")] {
+    // R&B and trap were nearly mono; the others are how their instruments sound and play, and the guide says so.
+    for (name, expected) in [("rnb", ""), ("trap", ""), ("ambient", "harsh 2-4 kHz"), ("folk", "harsh 2-4 kHz"), ("ballad", "no air"), ("orchestral", "no air"), ("synthwave", "the bass and kick rarely land together")] {
         let (score, song, stems) = (file(&format!("named-{name}.json")), file(&format!("named-{name}.wav")), file(&format!("named-{name}")));
         ok(&["music", "starter", name, &score]);
         ok(&["music", "compose", &score, &song, "--stems", &stems]);

@@ -18,7 +18,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -316,6 +316,24 @@ fn run_and_listen<S: AsRef<str>>(program: &str, args: &[S], env: &[(&str, &str)]
     Ok((output.stdout, details))
 }
 
+/// Run a program and hand on its stdout line by line, so that a long answer is never held whole.
+pub fn run_lines<S: AsRef<str>>(program: &str, args: &[S], mut each: impl FnMut(&str)) -> Result<()> {
+    let (messages, stderr) = Messages::new()?;
+    let mut command = Process::new(program_path(program));
+    command.args(args.iter().map(|a| a.as_ref())).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
+    let mut child = spawn_safely(&mut command).map_err(|error| not_installed(program, error))?;
+    let mut lines = std::io::BufReader::new(child.stdout.take().context("no pipe")?);
+    let mut line = String::new();
+    while lines.read_line(&mut line)? > 0 {
+        each(line.trim_end());
+        line.clear();
+    }
+    if !child.wait()?.success() {
+        bail!("{program} failed: {}", messages.read().trim());
+    }
+    Ok(())
+}
+
 // ---------- Starting programs safely ----------
 // macOS (and other systems without pipe2) cannot make a pipe and mark it private to this program in one step. A
 // program started at that moment on another thread inherits the pipe's end and keeps it open, so whoever waits for
@@ -531,14 +549,17 @@ fn written_frames(said: &str) -> Option<u64> {
 
 /// ffmpeg has ended after encoding `frames` frames with these settings: fails unless every one of them is in the file.
 /// Its exit code is not enough: an encoder can stop early, say why and still end as if all went well.
-/// said: its standard output (see `counted_ffmpeg`). When it was the video hardware, the processor does all that follows, and
-/// run_command starts the command again.
+/// said: its standard output (see `counted_ffmpeg`).
 pub fn check_encoded(args: &[String], succeeded: bool, said: &str, messages: &str, frames: u64) -> Result<()> {
-    let done = all_encoded(args, succeeded, said, messages, frames);
-    if done.is_err() && is_hardware(encoder_name(args)) {
+    all_encoded(args, succeeded, said, messages, frames).inspect_err(|_| encoder_failed(args))
+}
+
+/// What ffmpeg made with these settings is not whole. When it was the video hardware, the processor does all that follows,
+/// and run_command starts the command again.
+pub fn encoder_failed(args: &[String]) {
+    if is_hardware(encoder_name(args)) {
         HARDWARE_FAILED.store(true, Ordering::SeqCst);
     }
-    done
 }
 
 fn all_encoded(args: &[String], succeeded: bool, said: &str, messages: &str, frames: u64) -> Result<()> {
@@ -1068,18 +1089,91 @@ pub fn write_json_file(path: impl AsRef<Path>, data: &impl Serialize) -> Result<
 
 // Give a file written under a temporary name its real one. Windows refuses while another program (a virus scanner, say)
 // reads either of them: try again for a second.
-pub fn put_in_place(temporary: &Path, path: &Path) -> std::io::Result<()> {
+fn put_in_place(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    rename_when_free(temporary, path).inspect_err(|_| {
+        let _ = fs::remove_file(temporary);
+    })
+}
+
+fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
-        let Err(error) = fs::rename(temporary, path) else { return Ok(()) };
+        let Err(error) = fs::rename(from, to) else { return Ok(()) };
         let in_use = error.kind() == std::io::ErrorKind::PermissionDenied || cfg!(windows) && error.raw_os_error() == Some(32);
         if !in_use || tries == 50 {
-            let _ = fs::remove_file(temporary);
             return Err(error);
         }
         tries += 1;
         sleep_ms(20);
     }
+}
+
+/// Write a command's output with `write`, then give it and `others` (new file, its real name) their names together: all
+/// of them or none, with the old files as they were when one can't be replaced (locked, or open in another program on
+/// Windows).
+pub fn replace_together(output: &str, write: impl FnOnce(&str) -> Result<()>, others: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let named = final_output(output);
+    let real = link_target(&named);
+    // run_cli already gave the command a temporary name for its output; called from Rust it gets one here.
+    let new = if named == output { temporary_sibling(&real) } else { output.to_string() };
+    let clean_up = |error: anyhow::Error| {
+        let _ = fs::remove_file(&new);
+        error
+    };
+    write(&new).map_err(clean_up)?;
+    // Whoever stops the program now waits for this lock (see stop_now), so it never ends halfway.
+    let _whole = TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = vec![(PathBuf::from(&new), PathBuf::from(&real))];
+    all.extend_from_slice(others);
+    swap_in(&all).map_err(clean_up)?;
+    forget_probe(Path::new(&real));
+    Ok(())
+}
+
+// First every old file is moved aside, which shows that it can be replaced; then the new ones get their names.
+fn swap_in(files: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let mut aside: Vec<(PathBuf, &PathBuf)> = Vec::new();
+    let mut placed: Vec<&PathBuf> = Vec::new();
+    let mut swap = || -> Result<()> {
+        for (_, real) in files.iter().filter(|(_, real)| fs::symlink_metadata(real).is_ok()) {
+            if real.is_dir() {
+                bail!("Could not write {}: a folder has that name.", real.display());
+            }
+            let old = PathBuf::from(temporary_sibling(&path_string(real)));
+            rename_when_free(real, &old).with_context(|| format!("Could not replace {} (is it locked, or open in another program?)", real.display()))?;
+            aside.push((old, real));
+        }
+        for (new, real) in files {
+            rename_when_free(new, real).with_context(|| format!("Could not write {}", real.display()))?;
+            placed.push(real);
+        }
+        Ok(())
+    };
+    let Err(mut error) = swap() else {
+        for (old, _) in &aside {
+            let _ = fs::remove_file(old);
+        }
+        return Ok(());
+    };
+    for real in placed {
+        let _ = fs::remove_file(real);
+    }
+    for (old, real) in &aside {
+        if rename_when_free(old, real).is_err() {
+            error = error.context(format!("The old {} could not get its name back: it is {}", real.display(), old.display()));
+        }
+    }
+    Err(error)
+}
+
+/// Whether two paths, there or not, name the same file (upper and lower case count as the same: most disks see them so).
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    let place = |path: &Path| {
+        let folder = std::path::absolute(path).ok()?.parent().map(Path::to_path_buf)?;
+        let folder = dunce::canonicalize(&folder).unwrap_or(folder);
+        Some(path_string(folder.join(path.file_name()?)).to_lowercase())
+    };
+    place(a).is_some_and(|a| Some(a) == place(b)) || same_file(&path_string(a), &path_string(b))
 }
 
 fn read_json_quietly(path: impl AsRef<Path>) -> Option<Value> {
@@ -1294,6 +1388,9 @@ pub struct Stream {
     /// When it starts in its file, in seconds (sound and picture can start apart).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_time: Option<f64>,
+    /// The steps its times are counted in, in seconds (0.01 in a GIF).
+    #[serde(skip)]
+    pub time_step: f64,
     /// How many frames it has, when the file says (.mp4 and .mov do).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<u64>,
@@ -1332,6 +1429,8 @@ pub struct Format {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>, // seconds (None for single pictures)
     pub format_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<f64>, // when its first stream starts, in the file's own seconds
 }
 
 impl Probe {
@@ -1503,6 +1602,7 @@ fn probe_now(input: &str) -> Result<Probe> {
             avg_frame_rate: text(&s["avg_frame_rate"]).filter(|rate| rate != "0/0").unwrap_or_default(),
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
             start_time: s["start_time"].as_str().map(js_number).filter(|start| start.is_finite()),
+            time_step: fraction(s["time_base"].as_str().unwrap_or("0/1")),
             frames: s["nb_frames"].as_str().and_then(|frames| frames.parse().ok()),
             turned: s["side_data_list"].as_array().into_iter().flatten().any(|side| !side["displaymatrix"].is_null()),
             upright: s["side_data_list"].as_array().into_iter().flatten().find_map(|side| side["displaymatrix"].as_str()).and_then(upright_filter),
@@ -1514,7 +1614,8 @@ fn probe_now(input: &str) -> Result<Probe> {
         });
     }
     let duration = data["format"]["duration"].as_str().map(js_number).filter(|d| *d > 0.0);
-    Ok(Probe { streams, format: Format { duration, format_name: text(&data["format"]["format_name"]).unwrap_or_default() } })
+    let start_time = data["format"]["start_time"].as_str().map(js_number).filter(|start| start.is_finite());
+    Ok(Probe { streams, format: Format { duration, format_name: text(&data["format"]["format_name"]).unwrap_or_default(), start_time } })
 }
 
 // ---------- Frames: raw pixels in and out ----------
@@ -1553,15 +1654,6 @@ pub struct FrameOptions {
     pub on_screen: bool,
     pub yuv: bool,
     pub whole: bool,
-}
-
-/// ffmpeg can also stop reading a damaged video, say why and end as if all went well: fails when it did, and more than a
-/// quarter of a second of the video is missing (`seconds` came, `wanted` were expected).
-pub fn check_decoded(seconds: f64, wanted: f64, messages: &str) -> Result<()> {
-    if !messages.trim().is_empty() && seconds + 0.25 < wanted {
-        bail!("ffmpeg failed: it read {} of {} seconds of the video. If the file is damaged, {CLI} video convert <file> <new.mp4> keeps what can be read. {}", round(seconds), round(wanted), messages.trim());
-    }
-    Ok(())
 }
 
 /// A video's frames as RGBA pixels, one at a time (memory stays small for long videos).
@@ -3137,9 +3229,15 @@ fn check_output_format(output: &str, usage: &str) -> Result<()> {
     Ok(())
 }
 
-// A single output file is written under a temporary name first (folders, and sequences like frame-%04d.png, are not).
+// A single output file is written under a temporary name first (folders, and pictures in a row like frame-%04d.png, are not).
 fn writes_one_file(output: &str) -> bool {
-    !extension(output).is_empty() && !output.contains('%') && !Path::new(output).is_dir()
+    !extension(output).is_empty() && !is_picture_row(output) && !Path::new(output).is_dir()
+}
+
+// Does ffmpeg number the pictures it writes here (%d, %04d)? In any other name a % is a % ("100%good.mp4").
+fn is_picture_row(output: &str) -> bool {
+    has_extension(output, &["png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp", "gif"])
+        && output.split('%').skip(1).any(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('d'))
 }
 
 // The file a path names: a symbolic link is followed to the file it points at (even one not made yet).
@@ -3174,7 +3272,7 @@ pub fn final_output(path: &str) -> String {
 
 // A new name next to a file, with the same extension (so programs still know its format): "clip.mp4" →
 // ".joedit-k3x9q2-clip.mp4".
-fn temporary_sibling(output: &str) -> String {
+pub fn temporary_sibling(output: &str) -> String {
     let folder = Path::new(output).parent().unwrap_or(Path::new(""));
     let name = Path::new(output).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     path_string(folder.join(format!(".joedit-{}-{name}", random_id(6))))
@@ -4550,6 +4648,11 @@ pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Re
     let mut models = LOADED_MODELS.lock().unwrap_or_else(|e| e.into_inner());
     let kept = models.entry(key.to_string()).or_insert(loaded).clone();
     kept.downcast::<T>().map_err(|_| anyhow!("The model \"{key}\" was loaded as another type."))
+}
+
+/// Let go of every loaded model, before long work that needs none (one still at work goes when it is done).
+pub fn forget_models() {
+    LOADED_MODELS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// The model files that run on the GPU: the ones that measured faster there with the same output (M5 Pro, ONNX Runtime
