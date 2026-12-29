@@ -283,10 +283,10 @@ def seed_everything(seed, device):
 
 
 def instrumental_form(duration):
-    """Section tags for an instrumental of this length (joEdit asks for 5 s more than the song gets): a form for the model to follow."""
-    if duration < 30:
+    """Section tags for an instrumental of this length (joEdit asks for about 4 s more than the song gets): a form for the model to follow."""
+    if duration < 28:
         return "[Instrumental]"
-    parts = ["Intro", "Verse", "Chorus", "Outro"] if duration < 55 else ["Intro", "Verse", "Chorus", "Verse", "Chorus", "Bridge", "Chorus", "Outro"]
+    parts = ["Intro", "Verse", "Chorus", "Outro"] if duration < 54 else ["Intro", "Verse", "Chorus", "Verse", "Chorus", "Bridge", "Chorus", "Outro"]
     return "\n\n".join(f"[{part}]\n[Instrumental]" for part in parts)
 
 

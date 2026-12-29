@@ -856,27 +856,30 @@ fn a_song_has_exactly_the_length_asked_for_and_an_ending() {
         let side = format!("0.3*sin(2*PI*330*t)*if(lt(t,{stop}),1,{ring}*exp(-(t-{stop})))");
         let sound = format!("aevalsrc=exprs='{side}|{side}':s=48000:d=25");
         run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &sound, &file(&format!("{name}-made.wav"))]);
-        let how = music::end_at(&file(&format!("{name}-made.wav")), &file(&format!("{name}.wav")), 20.0).unwrap();
+        let (how, silent) = music::end_at(&file(&format!("{name}-made.wav")), &file(&format!("{name}.wav")), 20.0).unwrap();
         let sound = sound::decode(&file(&format!("{name}.wav")), 0.0, None).unwrap().remove(0);
         assert_eq!(sound.len(), 960_000, "{name}");
         let level = move |from: f64, to: f64| {
             let part = &sound[(from * 48000.0) as usize..(to * 48000.0) as usize];
             (part.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / part.len() as f64).sqrt() / 0.3 * 2f64.sqrt()
         };
-        (how, level)
+        (how, silent, level)
     };
     // Still playing at 20 s: it fades out over the last 2 s, and is untouched before.
-    let (how, level) = ended("plays-on", 24.0, 0.0);
+    let (how, silent, level) = ended("plays-on", 24.0, 0.0);
     assert_eq!(how, "faded out over the last 2 s");
     near(level(17.0, 18.0), 1.0, 0.01);
     near(level(18.95, 19.05), 0.5, 0.02);
     assert!(level(19.95, 20.0) < 0.01);
     // Over at 18 s with a ring: that ring stays as it is.
-    let (how, level) = ended("rings-out", 18.0, 0.2);
+    let (how, silent_too, level) = ended("rings-out", 18.0, 0.2);
     assert_eq!(how, "by itself");
     near(level(18.9, 19.1), 0.2 * (-1f64).exp(), 0.01);
-    // Over long before: said in the answer (the test below hears that from the program).
-    assert_eq!(ended("stops", 15.0, 0.0).0, "by itself");
+    assert!(silent < 0.5 && silent_too < 0.5, "{silent} s and {silent_too} s");
+    // Over long before the end: the silence is told.
+    let (how, silent, _) = ended("stops", 15.0, 0.0);
+    assert_eq!(how, "by itself");
+    near(silent, 5.0, 0.1);
 }
 
 #[test]
@@ -952,7 +955,8 @@ fn song_makes_music_from_a_description() {
     }
     let result = ok_json(&["music", "song", &file("song.wav"), "--prompt", "calm acoustic guitar instrumental", "--duration", "10.5", "--seed", "1"]);
     near(sound::info(&file("song.wav")).unwrap().duration, 10.5, 0.001);
-    assert!(["by itself", "faded out over the last 1.05 s"].contains(&result["ending"].as_str().unwrap()), "{result}");
+    let ending = result["ending"].as_str().unwrap();
+    assert!(ending == "by itself" || ending.starts_with("faded out over the last"), "{result}");
     assert_eq!(ok_json(&["listen", "loudness", &file("song.wav")])["verdict"], "good");
     assert!(result.get("seed").is_some());
 }
