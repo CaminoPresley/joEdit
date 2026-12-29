@@ -489,11 +489,15 @@ fn hdr_video_is_tone_mapped_to_the_sdr_colors_everywhere() {
         let probed = probe(&hdr).unwrap();
         assert!(probed.video().unwrap().is_hdr(), "{transfer}");
         // Frames for effects and AI come back near the SDR colors (not grey and flat).
-        let frame = read_frames(&hdr, &FrameOptions { count: Some(1), ..Default::default() }).unwrap().next().unwrap().unwrap();
-        for (k, colour) in colours.iter().enumerate() {
-            let at = (32 * 256 + k * 64 + 32) * 4;
-            let got = &frame.pixels[at..at + 3];
-            assert!(got.iter().zip(colour).all(|(v, c)| (i32::from(*v) - i32::from(*c)).abs() <= 24), "{transfer} bar {k}: {colour:?} came back as {got:?}");
+        // Read small, they are shrunk before they are tone-mapped: the same colors.
+        for width in [256, 64] {
+            let frame = read_frames(&hdr, &FrameOptions { count: Some(1), width: Some(width), ..Default::default() }).unwrap().next().unwrap().unwrap();
+            for (k, colour) in colours.iter().enumerate() {
+                let bar = width as usize / 4;
+                let at = (bar / 2 * width as usize + k * bar + bar / 2) * 4;
+                let got = &frame.pixels[at..at + 3];
+                assert!(got.iter().zip(colour).all(|(v, c)| (i32::from(*v) - i32::from(*c)).abs() <= 24), "{transfer} bar {k}, {width} wide: {colour:?} came back as {got:?}");
+            }
         }
         // A plain edit writes SDR BT.709 8-bit 4:2:0, with all tags agreeing, and the same colors.
         let trimmed = file(&format!("hdr-{transfer}-trim.mp4"));

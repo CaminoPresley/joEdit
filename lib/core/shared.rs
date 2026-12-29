@@ -1439,15 +1439,21 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(f) = on_screen {
         filters.push(fps_on_screen(f));
     }
-    // HDR video is tone-mapped to SDR first, like every joEdit output (see bt709).
+    // HDR video is tone-mapped to SDR, like every joEdit output (see bt709): last when the frames read are smaller or fewer
+    // than the file's (much quicker to look at 4K), with all the colour they have at that size; else first.
     let hdr = video.is_hdr() && options.graph.is_none();
-    if hdr {
+    let light = |width: u32, height: u32, fps: f64| f64::from(width) * f64::from(height) * fps;
+    let hdr_last = hdr && light(width, height, fps) < light(video.width, video.height, video.fps());
+    if hdr && !hdr_last {
         filters.push(HDR_TO_SDR.to_string());
     }
     if let Some(f) = options.fps.filter(|_| on_screen.is_none()) {
         filters.push(format!("fps={f}"));
     }
     filters.push(scale);
+    if hdr_last {
+        filters.push(format!("format=yuv444p10,{}", HDR_TO_SDR.replace("yuv420p", "yuv444p")));
+    }
     filters.push(if options.yuv { "format=yuv420p" } else { "format=rgba" }.to_string());
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
     if on_screen.is_some() {
@@ -4263,7 +4269,8 @@ pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Re
 /// The model files that run on the GPU: the ones that measured faster there with the same output (M5 Pro, ONNX Runtime
 /// 1.31 with its WebGPU plug-in 0.5.0; milliseconds per run on the CPU and on the GPU), and on an RTX 4060. Not here,
 /// also measured: vision and sounds (about 1.4x, but slower than the CPU when the GPU is busy), faces (no faster), stems
-/// (1.3x, but it needs 8 GB) and cutout (the plug-in cannot run it).
+/// (1.3x, but it needs 8 GB) and cutout (the plug-in could not run the published file; with joEdit's own steps an RTX 4060 is
+/// no faster than its processor, and takes 14 s the first time).
 const GPU_MODELS: &[(&str, &str)] = &[
     ("depth", "onnx/model.onnx"),            // 127 → 59
     ("objects", "onnx/model.onnx"),          // 42 → 21
@@ -4274,7 +4281,7 @@ const GPU_MODELS: &[(&str, &str)] = &[
 ];
 
 /// What an NVIDIA card runs on top of that (RTX 4060 beside a 6-core Ryzen 5; whole commands, seconds on the CPU and on
-/// the GPU). Text models, faces and cutout are slower there or cannot run.
+/// the GPU). Text models and faces are slower there.
 const NVIDIA_GPU_MODELS: &[(&str, &str)] = &[
     ("vision", "onnx/vision_model.onnx"),    // 100 pictures: 14.4 → 4.4
     ("sounds", "onnx/audio_model.onnx"),     // 4.0 → 3.8, with a third of the processor's work
