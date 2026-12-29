@@ -115,7 +115,13 @@ fn tail(text: &str, chars: usize) -> String {
 
 // Start a hidden Chrome and connect to it with the DevTools protocol (a WebSocket).
 // timeout: how long each later answer may take (a page stuck in an endless loop never answers).
+// On a very busy computer Chrome now and then gets stuck before it has started: then it is started once more.
 fn open_chrome(profile: &Path, timeout: Duration) -> Result<Chrome> {
+    start_chrome(&profile.join("1"), 20, timeout).or_else(|_| start_chrome(&profile.join("2"), 40, timeout))
+}
+
+// patience: how many seconds Chrome gets to start.
+fn start_chrome(profile: &Path, patience: u64, timeout: Duration) -> Result<Chrome> {
     let mut command = Process::new(find_chrome()?);
     command
         .arg(format!("--user-data-dir={}", path_string(profile)))
@@ -144,7 +150,7 @@ fn open_chrome(profile: &Path, timeout: Duration) -> Result<Chrome> {
     // path); on Windows the file is the reliable one. Whichever comes first is used.
     let pattern = regex::Regex::new(r"DevTools listening on (ws://\S+)")?;
     let port_file = profile.join("DevToolsActivePort");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(patience);
     let mut log = String::new();
     let address = loop {
         if let Ok(text) = fs::read_to_string(&port_file) {
@@ -174,9 +180,9 @@ fn open_chrome(profile: &Path, timeout: Duration) -> Result<Chrome> {
             }
         }
         if Instant::now() > deadline {
-            let _ = process.kill();
+            kill_tree(process.id()); // with the copy of itself it may be stuck in
             let _ = process.wait();
-            bail!("Chrome did not start within 60 s: {}", tail(&log, 300));
+            bail!("Chrome did not start within {patience} s: {}", tail(&log, 300));
         }
     };
     // Screenshots are big messages: no size limits.
@@ -287,12 +293,13 @@ impl Drop for Chrome {
 }
 
 // Script added to every page before it loads: the page's clock is joEdit's, and Math.random gives the same numbers in
-// every run. __joeditSeek draws the moment t and answers whether the page stands still there: nothing in it is
-// scheduled or moving, and nothing was changed.
+// every run. __joeditSeek draws the moment t and answers whether the page stands still there: nothing in it moves, and
+// nothing was changed. photo: the moment is photographed (videos in the page are slow to show, so only then).
 const CLOCK_JS: &str = r##"((info, fonts) => {
   const START = 1700000000000;
-  const wait = window.setTimeout.bind(window), stamp = performance.now.bind(performance);
-  let now = 0, queue = [], timers = [], nextId = 1, changed = false, first = true;
+  const wait = window.setTimeout.bind(window), stamp = performance.now.bind(performance), nextPicture = window.requestAnimationFrame.bind(window);
+  const pause = (ms) => new Promise((r) => wait(r, ms));
+  let now = 0, queue = [], timers = [], nextId = 1, changed = false;
   window.requestAnimationFrame = (cb) => { const id = nextId++; queue.push([id, cb]); return id; };
   window.cancelAnimationFrame = (id) => { queue = queue.filter((q) => q[0] !== id); };
   performance.now = () => now;
@@ -310,9 +317,53 @@ const CLOCK_JS: &str = r##"((info, fonts) => {
     return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
   };
 
+  // Move the clock on, and with it every animation that plays: CSS animations, transitions and element.animate. Chrome's
+  // own time stands still, so what the page does to an animation (pause, reverse, cancel ...) is up to Chrome alone.
+  // Chrome tells the page that one has ended or begins again while it makes its next picture. That is the screenshot;
+  // where none is taken, it is waited for.
+  const advance = async (to, photo) => {
+    let news = false;
+    for (const a of playing()) {
+      const { delay, duration, endTime } = a.effect.getComputedTiming(), round = () => Math.floor((a.currentTime - delay) / duration);
+      const time = a.currentTime + (to - now) * a.playbackRate, before = round();
+      a.currentTime = a.playbackRate < 0 ? Math.max(time, 0) : Math.min(time, endTime);
+      news ||= a.playState !== "running" || round() !== before;
+    }
+    now = to;
+    if (news && !photo) await new Promise((r) => nextPicture(r));
+  };
+  // The page hears that an animation has begun before the picture is taken: it may well change it there.
+  const met = new WeakSet();
+  const greet = async () => {
+    const fresh = playing().filter((a) => !met.has(a));
+    for (const a of fresh) met.add(a);
+    if (fresh.length) await new Promise((r) => nextPicture(r));
+  };
+  const playing = () => document.getAnimations().filter((a) => a.playState === "running" && a.timeline === document.timeline);
+  // Chrome gives these two a new speed only with its next picture; the clock needs it at once.
+  Animation.prototype.updatePlaybackRate = function (rate) { this.playbackRate = rate; };
+  Animation.prototype.reverse = function () {
+    const rate = this.playbackRate;
+    this.playbackRate = -rate;
+    try { this.play(); } catch (error) { this.playbackRate = rate; throw error; }
+  };
+
+  // For a screenshot, those that play are held at speed 0: Chrome draws without a break while one runs, and the screenshot
+  // has to wait for that. What the page does to one meanwhile (in an event, say) lets it go first, so it never notices.
+  const held = new Map(), speed = Object.getOwnPropertyDescriptor(Animation.prototype, "playbackRate"), finish = Animation.prototype.finish;
+  const hold = (a) => { held.set(a, a.playbackRate); speed.set.call(a, 0); };
+  const letGo = (a) => { if (held.has(a)) speed.set.call(a, held.get(a)); held.delete(a); };
+  Object.defineProperty(Animation.prototype, "playbackRate", {
+    ...speed,
+    get() { letGo(this); return speed.get.call(this); },
+    set(rate) { letGo(this); speed.set.call(this, rate); },
+  });
+  Animation.prototype.finish = function () { letGo(this); finish.call(this); };
+
   // Timers go off when the clock reaches them, in order. One without a delay goes off at once, as in any page.
   // `real` is when a timer goes off on a real clock: for a page that waits for it while it draws a frame.
   const run = async (timer) => {
+    changed = true;
     if (timer.every) { timer.due += timer.every; timer.real += timer.every; }
     else timers = timers.filter((t) => t !== timer);
     try { typeof timer.cb === "function" ? timer.cb(...timer.args) : (0, eval)(String(timer.cb)); } catch (error) { reportError(error); }
@@ -329,80 +380,91 @@ const CLOCK_JS: &str = r##"((info, fonts) => {
   window.setInterval = (cb, delay, ...args) => addTimer(cb, delay, args, true);
   window.clearTimeout = window.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
   const earliest = (when) => timers.reduce((a, b) => (a && a[when] <= b[when] ? a : b), null);
-  const runTimers = async (until) => {
+  const runTimers = async (until, photo) => {
     for (let n = 0; n < 100000; n++) {
       const next = earliest("due");
       if (!next || next.due > until + 0.01) return; // (1000 / 30 added up is a hair more than the frame's time)
-      now = Math.min(Math.max(now, next.due), until);
+      await advance(Math.min(Math.max(now, next.due), until), photo);
       await run(next);
-      meet();
     }
   };
-  // Wait for joedit.render. The clock stands still meanwhile, so the timers it waits for go off in real time: the ones
-  // from before 0.1 s later than that, so that they rarely run ahead of the clock when it waits for something else.
-  const finish = async (work) => {
+  // Run joedit.render and wait for it. The clock stands still meanwhile, so the timers it waits for go off in real time:
+  // those from before after 0.1 s at the earliest, so that they rarely run ahead of the clock when it waits for something else.
+  const draw = async (t) => {
     let done = false;
-    for (const timer of timers) timer.real = stamp() + timer.due - now + 100;
+    for (const timer of timers) timer.real = stamp() + Math.max(timer.due - now, 100);
     const watch = async () => {
       while (!done) {
-        await new Promise((r) => wait(r, 2));
+        await pause(2);
         const next = earliest("real");
         if (!done && next?.real <= stamp()) await run(next);
       }
     };
     watch();
-    try { await work; } finally { done = true; }
+    try { await window.joedit.render(t); } finally { done = true; }
   };
 
-  // CSS transitions and animations (and element.animate) start at the moment they first show up. One the page has
-  // paused is the page's to move.
-  const met = new WeakMap(); // animation -> the clock's time and its own when it showed up
-  const meet = () => {
-    const fresh = document.getAnimations().filter((a) => !met.has(a) && a.playState !== "paused");
-    for (const a of fresh) met.set(a, { since: first ? 0 : now, from: a.currentTime ?? 0 });
-    return fresh;
+  // Show a moment of a video.
+  const seek = async (v, time) => {
+    const found = new Promise((r) => v.addEventListener("seeked", r, { once: true }));
+    v.currentTime = time;
+    await Promise.race([found, pause(2000)]);
   };
-  // Put animations at the clock's time. Answers whether any still moves.
-  const animate = (all) => {
-    let moving = false;
-    for (const a of all) {
-      if (a.timeline !== document.timeline || !a.playbackRate) continue; // moved by scrolling, or not at all
-      const end = a.effect?.getComputedTiming().endTime ?? 0, { since, from } = met.get(a);
-      const time = from + (now - since) * a.playbackRate;
-      const over = a.playbackRate < 0 ? time <= 0 : time >= end;
-      moving ||= !over;
-      if (over && Number.isFinite(end)) { if (a.playState !== "finished") a.finish(); }
-      else { a.pause(); a.currentTime = time; }
+  // Put a video at the clock's time. drawn: joedit.render has run since: what it moved itself stays there, and what it
+  // added is shown too.
+  const placed = new WeakMap(); // video -> the source and the time it was put at
+  const place = async (v, t, drawn) => {
+    // A new source is taken up a moment after the page has set it. One that fails, or a video without any, is left alone.
+    if (v.networkState === 3 && !v.error) await pause(4);
+    while (v.readyState < 1 && !v.error && (v.networkState === 2 || (v.networkState === 3 && v.hasAttribute("src")))) await pause(2);
+    if (!v.seekable.length) return;
+    const last = placed.get(v), same = last?.source === v.currentSrc, runs = !v.paused;
+    v.pause();
+    const moved = drawn && !runs && v.currentTime !== (same ? last.time : 0);
+    if (drawn && same && !runs && !moved) return;
+    // A hair past the moment: exactly where two frames meet, it could be either.
+    const at = moved ? v.currentTime : v.loop ? (t + 0.002) % v.duration : Math.min(t + 0.002, v.duration);
+    while (v.seeking) await pause(2);
+    if (!same || Math.abs(v.currentTime - at) > 0.001) await seek(v, at);
+    if (!same || moved) fresh.push(v);
+    placed.set(v, { source: v.currentSrc, time: v.currentTime });
+  };
+  // Between two screenshots Chrome may take up only the first new picture of a video. So a screenshot is taken when a
+  // video had another one before, and then it shows its picture once more (a hair further, or it would not be a new one).
+  let fresh = [];
+  window.__joeditShow = () => Promise.all(fresh.splice(0).map(async (v) => {
+    const at = v.currentTime, near = at + (at + 0.0001 > v.duration ? -0.0001 : 0.0001);
+    for (const time of [near, at, near]) { // (more than once: on a very busy computer the first may still come too early)
+      await seek(v, time);
+      await new Promise((r) => nextPicture(r));
     }
-    return moving;
-  };
+  }));
+  const placeVideos = (t, drawn) => Promise.all([...document.querySelectorAll("video")].map((v) => place(v, t, drawn)));
 
   window.joedit = Object.assign({ time: 0 }, info);
   const observer = new MutationObserver(() => { changed = true; });
   observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-  window.__joeditSeek = async (t) => {
-    await runTimers(t * 1000);
-    now = t * 1000;
+  window.__joeditSeek = async (t, photo) => {
+    for (const a of [...held.keys()]) letGo(a);
+    await runTimers(t * 1000, photo);
+    await advance(t * 1000, photo);
     window.joedit.time = t;
     const callbacks = queue; queue = [];
     for (const [, cb] of callbacks) { try { cb(now); } catch (error) { reportError(error); } }
-    meet();
-    let moving = animate(document.getAnimations().filter((a) => met.has(a)));
     if (window.gsap) window.gsap.globalTimeline.seek(t);
     for (const svg of document.querySelectorAll("svg")) if (!svg.ownerSVGElement) { svg.pauseAnimations(); svg.setCurrentTime(t); }
-    for (const v of document.querySelectorAll("video")) {
-      if (v.error || v.networkState === 3) continue; // no such video: it would never answer
-      v.pause();
-      // A hair past the moment: exactly where two frames meet, it could be either.
-      const at = v.loop && v.duration ? (t + 0.002) % v.duration : Math.min(t + 0.002, v.duration || Infinity);
-      if (Math.abs(v.currentTime - at) > 0.001) await new Promise((r) => { v.addEventListener("seeked", r, { once: true }); v.currentTime = at; });
+    if (photo) await placeVideos(t, false);
+    if (window.joedit.render) {
+      await draw(t);
+      if (photo) await placeVideos(t, true);
     }
-    if (window.joedit.render) await finish(window.joedit.render(t));
-    moving = animate(meet()) || moving; // what render just started
-    first = false;
+    await greet();
+    const moving = playing();
+    if (photo) moving.forEach(hold);
     const same = !changed && !observer.takeRecords().length;
     changed = false;
-    return same && !moving && !queue.length && !timers.length && !window.joedit.render && !window.gsap
+    if (fresh.length) return "fresh";
+    return same && !moving.length && !queue.length && !window.joedit.render && !window.gsap
       && !document.querySelector("video, iframe, object, embed, marquee, animate, animateTransform, animateMotion, set")
       && ![...document.images].some((i) => /gif|webp|apng/i.test(i.currentSrc.slice(-200) + i.currentSrc.slice(0, 40)));
   };
@@ -441,9 +503,16 @@ impl Page {
     }
 
     /// Move the page's virtual clock to `time` seconds (animations, timers and requestAnimationFrame follow it).
-    /// Answers whether the page stands still there: nothing in it moves or waits to move.
-    pub fn seek(&mut self, time: f64) -> Result<bool> {
-        Ok(self.evaluate(&format!("window.__joeditSeek({time})"))? == true)
+    /// photo: a screenshot of this moment follows (videos in the page are put there only then: it takes a while).
+    /// Answers whether the page stands still there: nothing in it moves or has changed.
+    pub fn seek(&mut self, time: f64, photo: bool) -> Result<bool> {
+        let answer = self.evaluate(&format!("window.__joeditSeek({time}, {photo})"))?;
+        if answer == "fresh" {
+            // (see `fresh` in the clock script)
+            self.screenshot("jpeg")?;
+            self.evaluate("window.__joeditShow()")?;
+        }
+        Ok(answer == true)
     }
 
     /// Run JavaScript in the page and return its (JSON) result.
@@ -623,7 +692,7 @@ pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn
             let mut resting = false; // the page stood still for two pictures: it is not photographed again until it moves
             for n in 0..frames {
                 let time = f64::from(n) / fps;
-                let still = page.seek(time).map_err(|error| anyhow!("{error} (at {} s)", round(time)))?;
+                let still = page.seek(time, true).map_err(|error| anyhow!("{error} (at {} s)", round(time)))?;
                 let mut shot = None;
                 if !(still && resting) {
                     let picture = page.screenshot(if jpeg { "jpeg" } else { "png" })?;
@@ -655,9 +724,9 @@ pub fn still(file: &str, output: &str, time: f64, options: &RenderOptions) -> Re
     let fps = options.fps.unwrap_or(30.0);
     with_page(file, &options.page(duration, None), |page| {
         for n in 0..(time * fps - 1e-6).ceil().max(0.0) as u32 {
-            page.seek(f64::from(n) / fps)?;
+            page.seek(f64::from(n) / fps, false)?;
         }
-        page.seek(time)?;
+        page.seek(time, true)?;
         let picture = page.screenshot("png")?;
         if has_extension(output, &["png"]) {
             fs::write(output, picture)?;
@@ -4619,9 +4688,16 @@ fn draw_caption_state(surface: &mut Surface, captions: &Captions, state: &Captio
 /// speaker_colors: words that carry a "speaker" (from listen speakers) get a color per speaker.
 pub fn captions_overlay_with(words: &[CaptionWord], output: &str, options: &CaptionsOverlayOptions, layout: &CaptionLayout) -> Result<CaptionGroups> {
     let captions = plan_captions(words, options, layout)?;
-    // What each frame shows: a caption state, or nothing.
+    // Which state's picture shows each state: the first one that looks the same (words said again are drawn once).
+    let mut looks = HashMap::new();
+    let picture_of = |(n, state): (usize, &CaptionState)| {
+        let words: Vec<_> = captions.groups[state.group?].iter().map(|word| (word.word.trim(), &word.speaker)).collect();
+        Some(*looks.entry((words, state.active, state.entrance.to_bits())).or_insert(n))
+    };
+    let picture_of: Vec<Option<usize>> = captions.states.iter().enumerate().map(picture_of).collect();
+    // What each frame shows: that picture, or nothing.
     let frames = js_round(options.duration * options.fps).max(1.0) as usize;
-    let shown: Vec<Option<usize>> = (0..frames).map(|n| Some(captions.state_at(n as f64 / options.fps)).filter(|state| captions.states[*state].group.is_some())).collect();
+    let shown: Vec<Option<usize>> = (0..frames).map(|n| picture_of[captions.state_at(n as f64 / options.fps)]).collect();
     let mut pictures = shown.clone();
     pictures.dedup();
     pictures.sort_unstable();

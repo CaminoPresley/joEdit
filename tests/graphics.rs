@@ -960,8 +960,7 @@ fn a_video_in_a_page_shows_each_of_its_frames_once_also_when_it_loops() {
     if !has_chrome() {
         return skip("Chrome not found");
     }
-    // One second whose frames get lighter and lighter.
-    run_ffmpeg(&["-y", "-f", "lavfi", "-i", "color=s=320x180:r=30:d=1,format=yuv420p,geq=lum='16+N*7':cb=128:cr=128", "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "10", &file("steps.webm")]);
+    steps();
     let light: Vec<u8> = rendered("steps", r#"<video loop muted src="steps.webm"></video>"#, &["--duration", "2"]).iter().map(|frame| color_at(frame, 100, 90)[0]).collect();
     for (n, pair) in light.windows(2).enumerate().filter(|(n, _)| *n != 29) {
         let step = i32::from(pair[1]) - i32::from(pair[0]);
@@ -1064,4 +1063,156 @@ fn a_very_long_word_fits_the_frame() {
         let height = ink.last().unwrap() / 1920 - ink[0] / 1920;
         assert!(height < 68, "{style}: {height} pixels tall: more than one line");
     }
+}
+
+// Boxes that move 200 px in a second, and what the page does to each at 0.3 s (and at 0.6 s) while they move.
+#[test]
+fn an_animation_changed_while_it_plays_goes_on_from_there() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    let page = r##"<style>
+  div { width: 10px; height: 10px; background: #fff } @keyframes go { to { transform: translateX(200px) } }
+  .go { animation: go 1s linear both } .paused { animation-play-state: paused } .back { animation: go 1s linear both reverse }
+</style><script>
+  const box = (style) => { const div = document.createElement("div"); div.className = style; document.body.append(div); return div; };
+  const move = () => box("").animate([{ transform: "none" }, { transform: "translateX(200px)" }], { duration: 1000, fill: "both" });
+  const styled = () => box("go").getAnimations()[0];
+  const at = { 0.3: [], 0.6: [] };
+  for (const make of [move, styled]) {
+    const [reversed, paused, twice, soon, set, finished, cancelled] = Array.from({ length: 7 }, make);
+    at[0.3].push(() => { reversed.reverse(); paused.pause(); twice.playbackRate = 2; soon.updatePlaybackRate(2); set.currentTime = 800; finished.finish(); cancelled.cancel(); });
+    at[0.6].push(() => paused.play());
+  }
+  const [held, turned, stopped] = [box("go"), box("go"), box("go")];
+  at[0.3].push(() => { held.classList.add("paused"); turned.className = "back"; stopped.className = ""; });
+  at[0.6].push(() => held.classList.remove("paused"));
+  const begun = box("go");
+  begun.onanimationstart = () => { begun.getAnimations()[0].playbackRate = 2; };
+  joedit.render = (t) => { for (const change of at[t] ?? []) change(); };
+</script>"##;
+    let frames = rendered("changed", page, &["--duration", "1", "--fps", "10"]);
+    let (reversed, paused) = ([0, 20, 40, 60, 40, 20, 0, 0, 0, 0], [0, 20, 40, 60, 60, 60, 60, 80, 100, 120]);
+    let (twice, set) = ([0, 20, 40, 60, 100, 140, 180, 200, 200, 200], [0, 20, 40, 160, 180, 200, 200, 200, 200, 200]);
+    let (finished, gone) = ([0, 20, 40, 200, 200, 200, 200, 200, 200, 200], [0, 20, 40, 0, 0, 0, 0, 0, 0, 0]);
+    let at_once = [0, 40, 80, 120, 160, 200, 200, 200, 200, 200];
+    let turned = [0, 20, 40, 140, 120, 100, 80, 60, 40, 20];
+    let seven = [("reversed", reversed), ("paused and played", paused), ("twice as fast", twice), ("updated to twice as fast", twice), ("set to 0.8 s", set), ("finished", finished), ("cancelled", gone)];
+    let by_class = [("paused by its class", paused), ("turned by its class", turned), ("stopped by its class", gone), ("twice as fast as it begins", at_once)];
+    for (n, (what, places)) in seven.iter().chain(&seven).chain(&by_class).enumerate() {
+        let found: Vec<usize> = frames.iter().map(|frame| left_edge(frame, n * 10 + 5)).collect();
+        assert!(found.iter().zip(places).all(|(found, place)| found.abs_diff(*place) <= 1), "row {n}, {what}: at {found:?}, not {places:?}");
+    }
+}
+
+#[test]
+fn what_follows_the_end_of_an_animation_begins_there_in_a_still_too() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    fs::write(
+        file("follows.html"),
+        r##"<!doctype html><body style="margin:0;background:#000"><style>div { width: 20px; height: 20px; background: #fff } @keyframes go { to { transform: translateX(200px) } } #a { animation: go 0.5s linear both }</style>
+<div id="a"></div><div id="b"></div><script>a.onanimationend = () => b.animate({ transform: ["none", "translateX(200px)"] }, { duration: 1000, fill: "both" });</script></body>"##,
+    )
+    .unwrap();
+    ok(&["graphics", "still", &file("follows.html"), &file("follows.png"), "--time", "1", "--width", "320", "--height", "180"]);
+    let picture: Vec<u8> = rgba(&file("follows.png"), None).chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    near(left_edge(&picture, 30) as f64, 100.0, 1.0);
+}
+
+// One second of 30 frames that get lighter and lighter, once for all tests.
+fn steps() -> String {
+    static STEPS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        run_ffmpeg(&["-y", "-f", "lavfi", "-i", "color=s=320x180:r=30:d=1,format=yuv420p,geq=lum='16+N*7':cb=128:cr=128", "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "10", &file("steps.webm")]);
+        file("steps.webm")
+    });
+    STEPS.clone()
+}
+
+// Which frame of steps() is on the page.
+fn step(frame: &[u8]) -> i32 {
+    (f64::from(color_at(frame, 100, 90)[0]) / (7.0 * 255.0 / 219.0)).round() as i32
+}
+
+#[test]
+fn a_page_may_set_and_move_its_videos_while_it_draws() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    steps();
+    let video = r#"<video id="v" muted></video>"#;
+    let pages = [
+        ("video-set", format!(r#"{video}<script>joedit.render = async (t) => {{ if (t === 0) {{ v.src = "steps.webm"; await new Promise((r) => v.onloadeddata = r); }} }}</script>"#), [0, 3, 6, 9]),
+        ("video-set-only", format!(r#"{video}<script>joedit.render = (t) => {{ if (t === 0) v.src = "steps.webm"; }}</script>"#), [0, 3, 6, 9]),
+        ("video-moved", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { v.currentTime = 0.91 - t; }</script>"#.to_string(), [27, 24, 21, 18]),
+        ("video-played", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = () => { v.play(); }</script>"#.to_string(), [0, 3, 6, 9]),
+        ("video-none", r#"<video></video><video src="nowhere.webm"></video>"#.to_string(), [-2; 4]),
+    ];
+    for (name, page, places) in pages {
+        let found: Vec<i32> = rendered(name, &page, &["--duration", "0.4", "--fps", "10"]).iter().map(|frame| step(frame)).collect();
+        if name == "video-none" {
+            continue; // (there is nothing to see; it only has to end)
+        }
+        assert_eq!(found, places, "{name}");
+    }
+}
+
+#[test]
+fn stills_show_the_right_frame_of_a_video_on_a_busy_computer() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    steps();
+    fs::write(file("busy.html"), r#"<!doctype html><body style="margin:0;background:#000"><video muted src="steps.webm"></video></body>"#).unwrap();
+    let still = |n: usize| {
+        let picture = file(&format!("busy-{n}.png"));
+        ok(&["graphics", "still", &file("busy.html"), &picture, "--time", "0.5", "--width", "320", "--height", "180"]);
+        step(&rgba(&picture, None).chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>())
+    };
+    let found: Vec<i32> = std::thread::scope(|threads| {
+        let runs: Vec<_> = (0..8).map(|at| threads.spawn(move || (0..4).map(|n| still(at * 4 + n)).collect::<Vec<_>>())).collect();
+        runs.into_iter().flat_map(|run| run.join().unwrap()).collect()
+    });
+    assert_eq!(found, [15; 32]);
+}
+
+#[test]
+fn a_page_may_wait_almost_as_long_as_the_timeout() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    let within = r#"joedit.render = () => new Promise((r) => setTimeout(r, 1850));"#;
+    let before = r#"const ready = new Promise((r) => setTimeout(r, 1850)); joedit.render = () => ready;"#;
+    for (name, script) in [("nearly-within", within), ("nearly-before", before)] {
+        let page = file(&format!("{name}.html"));
+        fs::write(&page, format!("<!doctype html><body><script>{script}</script></body>")).unwrap();
+        // (50 ms are left: on a very busy computer one try may miss them)
+        let in_time = || cli(&["graphics", "still", &page, &file("nearly.png"), "--time", "0", "--width", "64", "--height", "64", "--timeout", "1.9"]).code == 0;
+        assert!((0..4).any(|_| in_time()), "{name}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn chrome_that_gets_stuck_at_the_start_is_started_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(chrome) = graphics::find_chrome() else { return skip("Chrome not found") };
+    // The first time, a Chrome that never starts and has started another program.
+    let (stuck, once, sleeper) = (file("stuck-chrome"), file("stuck-once"), "76543.21");
+    fs::write(&stuck, format!("#!/bin/sh\nif [ ! -e '{once}' ]; then touch '{once}'; sleep {sleeper}; exit 1; fi\nexec '{chrome}' \"$@\"\n")).unwrap();
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = cli_with(&["graphics", "still", &page(), &file("stuck.png"), "--time", "0", "--width", "64", "--height", "64"], &[("JOEDIT_CHROME", &stuck)]);
+    assert!(run.code == 0, "{}", run.stderr);
+    assert!(processes_with(sleeper).is_empty(), "the first one is still running");
+}
+
+#[test]
+fn a_caption_said_twice_is_kept_once() {
+    let size = |name: &str, last: &str| {
+        caption_frames(name, &[("Welcome", 0.0, 0.5), (last, 3.0, 3.5)], &["--duration", "4"]);
+        fs::metadata(file(&format!("{name}.mov"))).unwrap().len()
+    };
+    let (same, other) = (size("said-twice", "Welcome"), size("said-once", "Farewell"));
+    assert!(same * 5 < other * 4, "{same} bytes for one caption twice, {other} for two");
 }
