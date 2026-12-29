@@ -109,26 +109,14 @@ fn check_timing(fps: f64, duration: f64) -> Result<()> {
 
 // ---------- Helpers: resizing and drawing through Skia ----------
 
-/// Resize to exactly width x height with Lanczos3. See-through pictures are resized with their colors multiplied by
-/// alpha, so edges don't pick up the color of invisible pixels (dark fringes). A picture made smaller is mixed as light
-/// (linear), as a camera or an eye farther away would: fine bright details keep their brightness. One made bigger is
-/// mixed as it is stored, where Lanczos leaves no dark lines around bright edges.
+/// Resize to exactly width x height with Lanczos3 (as sharp does). See-through pictures are resized with their colors
+/// multiplied by alpha, so edges don't pick up the color of invisible pixels (dark fringes). A strip of the new picture at
+/// a time on every processor core, so besides the two pictures it needs only the strips at work, however big the photo.
 pub fn scale_picture(picture: &RgbaImage, width: u32, height: u32) -> RgbaImage {
-    let smaller = u64::from(width) * u64::from(height) < u64::from(picture.width()) * u64::from(picture.height());
-    lanczos(picture, width, height, smaller)
-}
-
-// Lanczos3, mixing the stored numbers or (as_light) light. A strip of the new picture at a time on every processor core,
-// so besides the two pictures it needs only the strips at work, however big the photo.
-fn lanczos(picture: &RgbaImage, width: u32, height: u32, as_light: bool) -> RgbaImage {
     let (width, height) = (width.max(1), height.max(1));
     if picture.dimensions() == (width, height) {
         return picture.clone();
     }
-    let value: Vec<f32> = (0..256).map(|c| c as f32 / 255.0).map(|c| if as_light { light(c) } else { c }).collect();
-    // Back to bytes: from light through a table fine enough for the darkest steps (sRGB's first step is 20 entries wide).
-    let stored: Vec<u8> = (0..=u16::MAX).map(|c| byte(from_light(f32::from(c) / 65535.0))).collect();
-    let to_byte = |c: f32| if as_light { stored[(c.clamp(0.0, 1.0) * 65535.0 + 0.5) as usize] } else { byte(c) };
     let (columns, rows) = (lanczos_weights(picture.width(), width), lanczos_weights(picture.height(), height));
     let (wide, source_row) = (width as usize, picture.width() as usize * 4);
     let mut resized = RgbaImage::new(width, height);
@@ -142,8 +130,8 @@ fn lanczos(picture: &RgbaImage, width: u32, height: u32, as_light: bool) -> Rgba
         let mut narrowed = vec![[0f32; 4]; wide * (end - first)];
         for (source, narrow) in picture.as_raw()[first * source_row..end * source_row].chunks_exact(source_row).zip(narrowed.chunks_exact_mut(wide)) {
             for (to, from) in line.iter_mut().zip(source.chunks_exact(4)) {
-                let alpha = f32::from(from[3]) / 255.0;
-                *to = [value[from[0] as usize] * alpha, value[from[1] as usize] * alpha, value[from[2] as usize] * alpha, alpha];
+                let [r, g, b, a] = [from[0], from[1], from[2], from[3]].map(|c| f32::from(c) / 255.0);
+                *to = [r * a, g * a, b * a, a];
             }
             for (to, (start, weights)) in narrow.iter_mut().zip(&columns) {
                 *to = weighted(line[*start..].iter(), weights);
@@ -153,8 +141,8 @@ fn lanczos(picture: &RgbaImage, width: u32, height: u32, as_light: bool) -> Rgba
             for (x, out) in out.chunks_exact_mut(4).enumerate() {
                 let [r, g, b, a] = weighted(narrowed[(start - first) * wide + x..].iter().step_by(wide), weights);
                 if a > 0.0 {
-                    let color = |c: f32| to_byte(c / a.min(1.0));
-                    out.copy_from_slice(&[color(r), color(g), color(b), byte(a)]);
+                    let a = a.min(1.0);
+                    out.copy_from_slice(&[byte(r / a), byte(g / a), byte(b / a), byte(a)]);
                 }
             }
         }
@@ -192,15 +180,6 @@ fn weighted<'a>(pixels: impl Iterator<Item = &'a [f32; 4]>, weights: &[f32]) -> 
 // A color value 0..1 as a byte.
 fn byte(value: f32) -> u8 {
     (value * 255.0).round().clamp(0.0, 255.0) as u8
-}
-
-// An sRGB color value (0..1) as light, and back.
-fn light(value: f32) -> f32 {
-    if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
-}
-
-fn from_light(value: f32) -> f32 {
-    if value <= 0.003_130_8 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }
 }
 
 /// Shrink to fit inside width x height (keeping the shape; never enlarged). None = no limit that way.
@@ -1484,7 +1463,7 @@ fn find_subject(picture: &RgbaImage) -> Result<Subject> {
     }
     // Scaled by the brightest value, minus the ImageNet averages, as planes of R, G and B.
     let side = MASK_SIDE as u32;
-    let small = lanczos(picture, side, side, false);
+    let small = scale_picture(picture, side, side);
     let brightest = f32::from(small.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).max().unwrap_or(0).max(1));
     let plane = MASK_SIDE * MASK_SIDE;
     let mut pixels = vec![0f32; 3 * plane];

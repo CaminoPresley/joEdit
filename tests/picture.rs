@@ -59,12 +59,14 @@ fn resize_to_exact_size() {
 }
 
 #[test]
-fn shrinking_mixes_light_like_an_eye_does() {
+fn shrinking_keeps_the_black_beside_a_white_shape_clean() {
     setup();
-    // Fine black and white stripes, seen from afar, are half as bright as white: 188 in sRGB numbers, not 128.
-    paint(&file("stripes.png"), 200, 40, |x, _| if x % 2 == 0 { WHITE } else { BLACK });
-    ok(&["picture", "resize", &file("stripes.png"), &file("stripes-small.png"), "--width", "50"]);
-    near(channels(&pixel(&file("stripes-small.png"), 25, 5))[0], 188.0, 4.0);
+    paint(&file("bar.png"), 300, 40, |x, _| if (120..180).contains(&x) { WHITE } else { BLACK });
+    ok(&["picture", "resize", &file("bar.png"), &file("bar-small.png"), "--width", "200"]);
+    for x in 0..78 {
+        let black = channels(&pixel(&file("bar-small.png"), x, 10))[0];
+        assert!(black <= 3.0, "{black} at {x}, {} pixels from the white", 80 - x);
+    }
 }
 
 #[test]
