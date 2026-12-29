@@ -106,6 +106,12 @@ fn speed_2x_halves_duration() {
     setup();
     ok(&["video", "speed", &file("in.mp4"), &file("fast.mp4"), "--factor", "2"]);
     near(info(&file("fast.mp4")).duration, 1.5, 0.15);
+    // The picture comes before the sound in the file, at every speed.
+    ok(&["video", "speed", &file("in.mp4"), &file("slowest.mp4"), "--factor", "0.25"]);
+    for made in ["fast.mp4", "slowest.mp4"] {
+        let tracks = joedit::core::shared::run("ffprobe", &["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", &file(made)]).unwrap();
+        assert_eq!(tracks.split_whitespace().collect::<Vec<_>>(), ["video", "audio"], "{made}");
+    }
 }
 
 #[test]
@@ -597,7 +603,7 @@ fn clips_made_alike_are_joined_without_encoding() {
     all_near(&seen, &[0.4, 1.4, 2.4, 3.4], 0.011, "flashes");
     all_near(&heard, &[0.4, 1.4, 2.4, 3.4], 0.02, "beeps");
     // An old codec that an .mp4 cannot hold is encoded.
-    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-t", "1", "-c:v", "libtheora", &file("old.mkv")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-t", "1", "-c:v", "wmv2", &file("old.mkv")]);
     ok(&["video", "concat", &file("old.mkv"), &file("old.mkv"), &file("old-twice.mkv")]);
     near(info(&file("old-twice.mkv")).duration, 2.0, 0.05);
 }

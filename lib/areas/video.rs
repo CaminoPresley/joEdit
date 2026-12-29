@@ -438,7 +438,7 @@ fn parts_together(source: &VideoInfo, [input, output]: [&str; 2], filters: &str,
         args.extend(encoder_args(output));
         args.extend(sound_args(source, output, false));
         args.push(output.to_string());
-        encode_from_pipe(&args, |mut pipe| {
+        encode_from_pipe(&args, None, |mut pipe| {
             std::thread::scope(|scope| {
                 let mut running = std::collections::VecDeque::new();
                 for part in 0..parts + workers {
@@ -460,9 +460,9 @@ fn parts_together(source: &VideoInfo, [input, output]: [&str; 2], filters: &str,
 }
 
 // Run ffmpeg on a picture that comes through a pipe (its input "-"): `feed` writes it there and answers how many frames it
-// is. Fails unless every one of them is in the result.
-fn encode_from_pipe(args: &[String], feed: impl FnOnce(fs::File) -> Result<u64>) -> Result<()> {
-    let args = best_encoder(bt709(&[&counted_ffmpeg(), args].concat()));
+// is. Fails unless every one of them is in the result. raw: see best_encoder.
+fn encode_from_pipe(args: &[String], raw: Option<([u32; 2], u64)>, feed: impl FnOnce(fs::File) -> Result<u64>) -> Result<()> {
+    let args = best_encoder(bt709(&[&counted_ffmpeg(), args].concat()), raw);
     let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
     let mut command = Process::new(FFMPEG.as_str());
     command.args(&args).stdout(stdout).stderr(stderr);
@@ -569,16 +569,17 @@ fn speed_at([picture, sound]: [&str; 2], output: &str, factor: f64, rate: &str) 
     let mut encode = strings!["-map", "0:v:0", "-vf", picture_chain(&source, &filters, output)];
     encode.extend(picture_encoder(&source, output));
     encode.extend(sound_args(&heard, output, true));
-    encode.push(output.to_string());
     // Only change the sound's speed when there is sound (a silent video has none); it ends with the picture. From the start
     // of the video on, so that a sound which begins later begins at the right moment.
     if !heard.has_audio || !takes_audio(output) {
+        encode.push(output.to_string());
         return ffmpeg(&[args, encode].concat());
     }
     let from_start = "aresample=async=1:first_pts=0";
     if factor >= 0.5 {
         let filters = format!("{from_start},{},atrim=end={}", tempo_filter(factor), round_to(heard.duration / factor, 4));
-        args.extend(strings!["-i", sound, "-map", "1:a:0", "-filter:a", filters.replace(",,", ",")]);
+        args.extend(strings!["-i", sound]);
+        encode.extend(strings!["-map", "1:a:0", "-filter:a", filters.replace(",,", ","), output]);
         return ffmpeg(&[args, encode].concat());
     }
     // Slower than atempo goes in one step.
@@ -590,7 +591,8 @@ fn speed_at([picture, sound]: [&str; 2], output: &str, factor: f64, rate: &str) 
         let mut file = std::io::BufWriter::new(fs::File::create(&slow)?);
         slow_sound(&samples, channels as usize, factor, |sample| file.write_all(&sample.to_le_bytes()))?;
         file.flush()?;
-        args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", channels, "-i", slow, "-map", "1:a:0"]);
+        args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", channels, "-i", slow]);
+        encode.extend(strings!["-map", "1:a:0", output]);
         ffmpeg(&[args, encode].concat())
     })
 }
@@ -1032,7 +1034,7 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
         args.extend(strings!["-vf", picture_chain(&ready_made, "", output)]);
         args.extend(picture_encoder(&ready_made, output));
         args.push(output.to_string());
-        encode_from_pipe(&args, |mut into| {
+        encode_from_pipe(&args, Some(([width, height], frames + again)), |mut into| {
             // While a piece is encoded, the one before it is decoded.
             let last = (frames - 1) / together;
             let mut ready = Some(decode(last)?);
@@ -3802,7 +3804,7 @@ fn frames_by_ai(
     encode.push(output.to_string());
     with_temp_dir(|folder| {
         let timed = with_times(input, &held, folder)?;
-        encode_from_pipe(&encode, |mut into| std::thread::scope(|scope| {
+        encode_from_pipe(&encode, None, |mut into| std::thread::scope(|scope| {
             let (send, receive) = std::sync::mpsc::sync_channel::<(Vec<String>, [String; 2])>(0);
             let sender = scope.spawn(move || -> Result<()> {
                 for (pictures, folders) in receive {
