@@ -180,7 +180,7 @@ fn fade_reverse_stabilize() {
 
 #[test]
 fn reverse_of_a_long_video_goes_piece_by_piece() {
-    // Longer than 10 seconds: reversed 5 seconds at a time, then joined last piece first.
+    // Longer than what is decoded at once (see REVERSE_BYTES), with a last piece of a few frames.
     setup();
     run_ffmpeg(&[
         "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30", "-f", "lavfi", "-i", "sine=frequency=440",
@@ -193,6 +193,97 @@ fn reverse_of_a_long_video_goes_piece_by_piece() {
     frame_at(&file("long.mp4"), 11.95, &file("long-end.png"));
     frame_at(&file("long-back.mp4"), 0.0, &file("long-back-start.png"));
     assert!(region_diff(&file("long-end.png"), &file("long-back-start.png"), "160x120+0+0") < 0.05);
+}
+
+#[test]
+fn reverse_shows_every_frame_backwards_across_its_pieces() {
+    // 4K frames of one grey each: only 32 of them are decoded at a time.
+    setup();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:size=3840x2160:rate=25,format=gray,geq=lum='40+N*4'", "-frames:v", "40", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", &file("steps.mp4")]);
+    ok(&["video", "reverse", &file("steps.mp4"), &file("steps-back.mp4")]);
+    let greys = |path: &str| -> Vec<i32> {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-i", path, "-vf", "scale=16:16,format=gray", "-f", "rawvideo", &file("steps.raw")]);
+        fs::read(file("steps.raw")).unwrap().chunks(256).map(|frame| i32::from(frame[100])).collect()
+    };
+    let (there, back) = (greys(&file("steps.mp4")), greys(&file("steps-back.mp4")));
+    assert_eq!((there.len(), back.len()), (40, 40));
+    assert!(there.iter().rev().zip(&back).all(|(a, b)| (a - b).abs() <= 2), "{there:?} {back:?}");
+}
+
+#[test]
+fn stabilize_calms_a_shaking_camera_and_leaves_a_still_one_alone() {
+    setup();
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    // A picture full of detail, looked at through a window that shakes by up to 12 pixels; then another, held still.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "mandelbrot=size=720x480:rate=1:start_scale=0.02:end_pts=1", "-frames:v", "1", &file("scene.png")]);
+    let shaking = "loop=-1:1,fps=30,trim=end_frame=60,crop=640:400:'40+12*sin(n*1.9)':'40+12*sin(n*2.7)':exact=1,format=yuv420p,setsar=1[a];[1]loop=-1:1,fps=30,trim=end_frame=30,crop=640:400:40:40,negate,format=yuv420p,setsar=1[b];[a][b]concat";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("scene.png"), "-i", &file("scene.png"), "-filter_complex", &format!("[0]{shaking}"), "-c:v", "libx264", "-crf", "12", &file("shaken.mp4")]);
+    let result = ok_json(&["video", "stabilize", &file("shaken.mp4"), &file("calm.mp4")]);
+    assert_eq!(result["shots"], 2, "{result}");
+    assert!(result["zoom"].as_f64().unwrap() > 0.02, "{result}");
+    // How much changes from a frame to the next, in the shaking shot.
+    let changes = |path: &str| {
+        frame_at(path, 0.99, &file("calm-1.png"));
+        frame_at(path, 1.09, &file("calm-2.png"));
+        region_diff(&file("calm-1.png"), &file("calm-2.png"), "560x320+40+40")
+    };
+    let (before, after) = (changes(&file("shaken.mp4")), changes(&file("calm.mp4")));
+    assert!(after < before * 0.35, "it still shakes: {after} of {before}");
+    // The shot that stood still is the same picture.
+    frame_at(&file("shaken.mp4"), 2.5, &file("calm-3.png"));
+    frame_at(&file("calm.mp4"), 2.5, &file("calm-4.png"));
+    assert!(region_diff(&file("calm-3.png"), &file("calm-4.png"), "640x400+0+0") < 0.02);
+}
+
+#[test]
+fn clips_made_alike_are_joined_without_encoding() {
+    setup();
+    ok(&["video", "trim", &file("in.mp4"), &file("part-1.mp4"), "--start", "0", "--end", "1"]);
+    // From between two frames: the one on screen comes first, at 0.
+    ok(&["video", "trim", &file("in.mp4"), &file("part-2.mp4"), "--start", "1.02", "--end", "2.5"]);
+    ok(&["video", "concat", &file("part-1.mp4"), &file("part-2.mp4"), &file("parts.mp4")]);
+    let pictures = |path: &str| joedit::core::shared::run_bytes("ffmpeg", &["-loglevel", "error", "-i", path, "-map", "0:v", "-f", "rawvideo", "-"]).unwrap();
+    assert!(pictures(&file("parts.mp4")) == [pictures(&file("part-1.mp4")), pictures(&file("part-2.mp4"))].concat(), "the same frames, to the bit");
+    let times = joedit::core::shared::run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time", "-of", "csv=p=0", &file("parts.mp4")]).unwrap();
+    let times: Vec<f64> = times.lines().map(|time| time.trim_end_matches(',').parse().unwrap()).collect();
+    assert!(times.iter().enumerate().all(|(n, time)| (time - n as f64 / 30.0).abs() < 0.001), "{times:?}");
+    let made = info(&file("parts.mp4"));
+    assert!(made.has_audio);
+    near(made.duration, 2.5, 0.05);
+}
+
+#[test]
+fn see_through_clips_stay_see_through() {
+    setup();
+    // A white square on a clear ground whose hidden colour is red.
+    let square = "color=red:size=160x120:rate=25,format=gbrap,geq=r=255:g='if(between(X,40,79)*between(Y,40,79),255,0)':b='if(between(X,40,79)*between(Y,40,79),255,0)':a='if(between(X,40,79)*between(Y,40,79),255,0)'";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", square, "-t", "1", "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", &file("square.mov")]);
+    ok(&["video", "trim", &file("square.mov"), &file("square-cut.mov"), "--start", "0.2", "--end", "0.8"]);
+    ok(&["video", "reverse", &file("square-cut.mov"), &file("square-back.mov")]);
+    ok(&["video", "frame", &file("square-back.mov"), &file("square.png"), "--time", "0.2"]);
+    assert_eq!(rgba(&file("square.png"), Some("1x1+10+10"))[3], 0, "the ground is clear");
+    assert_eq!(rgba(&file("square.png"), Some("1x1+60+60"))[3], 255, "the square is not");
+    // Where a file cannot be see-through, the ground is black, not the colour hidden in it.
+    ok(&["video", "convert", &file("square.mov"), &file("square.mp4")]);
+    frame_at(&file("square.mp4"), 0.2, &file("square-flat.png"));
+    assert!(mean(&file("square-flat.png"), Some("20x20+5+5")) < 0.03);
+    assert!(mean(&file("square-flat.png"), Some("20x20+50+50")) > 0.9);
+}
+
+#[test]
+fn a_recording_that_does_not_say_how_long_it_is_can_be_edited() {
+    setup();
+    // Written to a pipe, a file cannot go back to note its length.
+    let piped = joedit::core::shared::run_bytes("ffmpeg", &["-loglevel", "error", "-i", &file("in.mp4"), "-c", "copy", "-f", "matroska", "-"]).unwrap();
+    fs::write(file("live.mkv"), piped).unwrap();
+    near(info(&file("live.mkv")).duration, 3.0, 0.1);
+    ok(&["video", "fade", &file("live.mkv"), &file("live-faded.mp4"), "--out", "1"]);
+    ok(&["video", "speed", &file("live.mkv"), &file("live-fast.mp4"), "--factor", "2"]);
+    let fast = info(&file("live-fast.mp4"));
+    assert!(fast.has_audio);
+    near(fast.duration, 1.5, 0.1);
 }
 
 #[test]

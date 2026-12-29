@@ -953,9 +953,9 @@ fn good_points(picture: &Grey) -> Vec<[f32; 2]> {
 
 // Where a point of one picture is in the next (Lucas and Kanade: from the smallest copy of the pictures to the biggest),
 // or None when it cannot be followed. sizes: the pictures from big to small, each half the one before.
-fn follow_point(before: &[Grey], after: &[Grey], [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+fn follow_point(before: &[Grey], after: &[Grey], [x, y]: [f32; 2], start: [f32; 2]) -> Option<[f32; 2]> {
     const REACH: i32 = 7;
-    let mut moved = [0.0f32; 2];
+    let mut moved = start.map(|v| v / 2.0);
     let mut seen = Vec::with_capacity(225);
     for level in (0..before.len()).rev() {
         moved = moved.map(|v| v * 2.0);
@@ -1014,13 +1014,13 @@ fn follow_point(before: &[Grey], after: &[Grey], [x, y]: [f32; 2]) -> Option<[f3
 // How the camera moved the picture from one frame to the next: x and y (parts of its width and height), its turn
 // (radians) and its growth (a part); None when there is no telling. Things that move on their own are left out: it is
 // the one movement most points agree on.
-fn camera_move(before: &[Grey], after: &[Grey]) -> Option<[f64; 4]> {
+fn camera_move(before: &[Grey], after: &[Grey], start: [f32; 2]) -> Option<[f64; 4]> {
     let (width, height) = (before[0].width as f64, before[0].height as f64);
     let points = good_points(&before[0]);
     // Each point from the middle of the picture, and how it moved.
     let moved: Vec<[f64; 4]> = points
         .iter()
-        .filter_map(|p| follow_point(before, after, *p).map(|m| [f64::from(p[0]) + 0.5 - width / 2.0, f64::from(p[1]) + 0.5 - height / 2.0, f64::from(m[0]), f64::from(m[1])]))
+        .filter_map(|p| follow_point(before, after, *p, start).map(|m| [f64::from(p[0]) + 0.5 - width / 2.0, f64::from(p[1]) + 0.5 - height / 2.0, f64::from(m[0]), f64::from(m[1])]))
         .collect();
     if moved.len() < 12 || moved.len() * 4 < points.len() {
         return None;
@@ -1071,6 +1071,22 @@ fn camera_move(before: &[Grey], after: &[Grey]) -> Option<[f64; 4]> {
     Some([found[0] / width, found[1] / height, found[2], found[3]])
 }
 
+// How far a small copy moved as a whole, in its pixels: the shift, up to an eighth of it, at which it is most like the
+// next one.
+fn jolt(before: &Grey, after: &Grey) -> [f32; 2] {
+    let (width, height) = (before.width as i32, before.height as i32);
+    let (across, down) = (width / 8, height / 8);
+    let unlike = |x: i32, y: i32| -> f32 {
+        let rows = (y.max(0)..height + y.min(0)).step_by(2);
+        let off = rows.flat_map(|v| (x.max(0)..width + x.min(0)).step_by(2).map(move |u| (u, v)));
+        let (sum, count) = off.fold((0.0, 0), |(sum, count), (u, v)| (sum + (after.light[(v * width + u) as usize] - before.light[((v - y) * width + u - x) as usize]).abs(), count + 1));
+        sum / count.max(1) as f32
+    };
+    let shifts = (-down..=down).flat_map(|y| (-across..=across).map(move |x| (x, y)));
+    let best = shifts.map(|(x, y)| (unlike(x, y), x, y)).min_by(|a, b| a.0.total_cmp(&b.0));
+    best.map_or([0.0; 2], |(_, x, y)| [x as f32, y as f32])
+}
+
 // How the camera moved up to each frame of a video (see camera_move), None where a new shot begins.
 fn camera_moves(input: &str, source: &VideoInfo, fps: f64, range: Option<[f64; 2]>) -> Result<Vec<Option<[f64; 4]>>> {
     let small = (640.0 / f64::from(source.width.max(source.height))).min(1.0);
@@ -1097,7 +1113,8 @@ fn camera_moves(input: &str, source: &VideoInfo, fps: f64, range: Option<[f64; 2
         }
         moves.par_extend(sizes.par_windows(2).map(|pair| {
             // Nothing to hold on to: another shot when the picture is another one, else a plain wall or a blur.
-            camera_move(&pair[0], &pair[1]).or_else(|| {
+            // (After a jolt the points are too far away to be found, unless it is known about where to look.)
+            camera_move(&pair[0], &pair[1], [0.0; 2]).or_else(|| camera_move(&pair[0], &pair[1], jolt(&pair[0][2], &pair[1][2]))).or_else(|| {
                 let (a, b) = (&pair[0][2].light, &pair[1][2].light);
                 let change = a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.len() as f32;
                 (change < 0.06).then_some([0.0; 4])
