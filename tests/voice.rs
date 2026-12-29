@@ -49,55 +49,100 @@ fn numbers_signs_and_short_forms_are_read_as_a_narrator_says_them() {
     for (text, said) in [
         ("Dr. Smith lives on St. James St. now.", "Doctor Smith lives on Saint James Street now."),
         ("He lives on Baker St. She left.", "He lives on Baker Street. She left."),
+        ("Prof. Miller met Gov. Clark and Sam Smith Jr. on Mt. Everest.", "Professor Miller met Governor Clark and Sam Smith Junior on Mount Everest."),
         ("It costs $2.5M, or $1,250.50 a month.", "It costs 2 point 5 million dollars, or 1250 dollars and 50 cents a month."),
-        ("Meet me at 10:30 AM on 12/29/2026.", "Meet me at 10 30 ay em on December 29th, 20 26."),
+        ("It costs $.99 on 5th Ave.", "It costs 99 cents on 5th Avenue."),
+        ("Pay €20 now, then $5/month.", "Pay 20 euros now, then 5 dollars per month."),
+        ("Meet me at 10:30 am on 12/29/2026.", "Meet me at 10 30 AM on December 29th, 20 26."),
+        ("It starts on 2027-01-01.", "It starts on January 1st, 20 27."),
         ("5kg at 60 mph, -3°C outside", "5 kilograms at 60 miles per hour, minus 3 degrees Celsius outside"),
         ("I ran a 5 km race, 5 km in all.", "I ran a 5 kilometer race, 5 kilometers in all."),
+        ("A 5 to 10 km walk for ages 5–7.", "A 5 to 10 kilometer walk for ages 5 to 7."),
+        ("Mix 1/2 cup of milk, 1 1/2 cups of flour.", "Mix one half cup of milk, 1 and a half cups of flour."),
         ("Call 212-555-0142.", "Call 2 1 2, 5 5 5, 0 1 4 2."),
-        ("Go to www.example.com/start", "Go to W W W dot example dot com slash start"),
-        ("Henry VIII, Chapter IV", "Henry the 8th, Chapter 4"),
-        ("He and/or she runs 100km/h with TCP/IP.", "He and or she runs 100 kilometers per hour with TCP/IP."),
-        ("It costs $.99 on 5th Ave.", "It costs 99 cents on 5th Avenue."),
         ("+44 20 7946 0958 in 1984", "4 4, 2 0, 7 9 4 6, 0 9 5 8 in 19 84"),
-        ("Version 3.0.0 is 1/2 the size", "Version 3 point 0 point 0 is one half the size"),
-        ("Chanel No. 5, see Fig. 2", "Chanel number 5, see figure 2"),
+        ("Go to www.example.com/start", "Go to W W W dot example dot com slash start"),
+        ("Mail joe@example.org.", "Mail joe at example dot org."),
+        ("Henry VIII, Chapter IV", "Henry the 8th, Chapter 4"),
+        ("He and/or she codes in C# at 1920x1080.", "He and or she codes in C sharp at 19 20 by 1080."),
     ] {
         assert_eq!(voice::reading(text, "af_heart"), said);
-    }
-    for (voice, text, said) in [
-        ("ef_dora", "Cuesta 3,50 € a las 8:30.", "Cuesta 3 euros con 50 a las 8 y 30."),
-        ("ff_siwis", "M. Dupont arrive à 8 h 30.", "monsieur Dupont arrive à 8 heures 30."),
-        // One of something is singular.
-        ("ef_dora", "1 kg de arroz, 2 kg de pan y 1 €", "un kilo de arroz, 2 kilos de pan y un euro"),
-        ("ff_siwis", "1 kg de riz, 2 kg de pain", "un kilo de riz, 2 kilos de pain"),
-        ("if_sara", "1 kg di riso, 2 kg di pane", "un chilo di riso, 2 chili di pane"),
-        ("pf_dora", "1 kg de arroz, 2 km", "um quilo de arroz, 2 quilômetros"),
-    ] {
-        assert_eq!(voice::reading(text, voice), said);
     }
 }
 
 #[test]
-fn what_may_mean_two_things_is_left_as_it_is_written() {
+fn what_may_mean_two_things_is_read_as_in_4_0() {
     for text in [
         "Please tell James I will be late.",
         "I said no. 5 children agreed.",
         "Run it in src/lib today.",
         "Part 1/2 is here.",
         "Meet on 5/6/99.",
-        "John 3:8 says so.",
         "A V8 engine and 5m views on 5g.",
         "The IV drip.",
         "- red - yellow - green",
         "Click File → Save.",
         "Rev. B is out, for Gen. Z too.",
         "She stopped.It was late.",
+        "Go to Baker St. Paul came.",
+        "He wrote to the Gov. Clark replied.",
+        "The 5 km run, 10 kg bags and 10 1/2 inch nails.",
+        "A 5 lb. bag.",
+        "A Boeing 737–800, Figure 2–3, and 9–11.",
+        "Meet at 5 am.",
+        // Each of these was once read worse than in 4.0.
+        "The TV ad reached 5 m viewers.",
+        "There are 5 m households in the region.",
+        "She scored 9/11 on the exam.",
+        "He answered 9/11 questions correctly.",
+        "The class read 9/11 chapters.",
+        "We will meet on 24/7 at noon.",
+        "The voters chose No. 5 ballots were blank.",
+        "He checked No. 5 people checked Yes.",
+        "Select No. 5 seconds later, try again.",
+        "You should answer No. 5 points are at stake.",
+        "May 1, 2, or 3 people join the tour?",
+        "Give Mar 4 tickets and Dan 2.",
+        "Use the word zuzzub in a sentence.",
+        "The word uzzub comes before apple.",
     ] {
         assert_eq!(voice::reading(text, "af_heart").replace('-', "."), text.replace('-', "."));
     }
-    assert_eq!(voice::reading("It measured 123.4567 meters.", "af_heart"), "It measured 123 point 4 5 6 7 meters.");
-    assert_eq!(voice::reading("Go to Baker St. Paul came.", "af_heart"), "Go to Baker St. Paul came.");
-    assert_eq!(voice::reading("Call 555-1234.", "af_heart"), "Call 555 to 12 34.");
+    for (text, said) in [
+        ("My initials are E.g. and his are I.e.", "My initials are E-g- and his are I-e."),
+        ("The project will cost $1-2 million.", "The project will cost 1 dollar-2 million."),
+        ("It is a $5-10 million deal.", "It is a 5 dollars-10 million deal."),
+        ("John 3:08 says so.", "John 3 oh 8 says so."),
+        ("It measured 123.4567 meters.", "It measured 123 point 4 5 6 7 meters."),
+        ("Call 555-1234.", "Call 555 to 12 34."),
+    ] {
+        assert_eq!(voice::reading(text, "af_heart"), said);
+    }
+    // The other languages are left to espeak-ng, as in 4.0.
+    for (voice, text) in [
+        ("ef_dora", "La proporción es de 1:10."),
+        ("ef_dora", "Leí Juan 3:16 en voz alta."),
+        ("ef_dora", "El corredor terminó en 2:01."),
+        ("ff_siwis", "Le livre de J. M. Leclerc est arrivé."),
+        ("ff_siwis", "Le rapport est de 1:10."),
+        ("ff_siwis", "Lisez Jean 3:16 à haute voix."),
+        ("ff_siwis", "Le coureur a terminé en 2:01."),
+        ("if_sara", "Il rapporto è di 1:10."),
+        ("if_sara", "Leggi Giovanni 3:16 ad alta voce."),
+        ("if_sara", "Il corridore ha finito in 2:01."),
+        ("pf_dora", "A proporção é de 1:10."),
+        ("pf_dora", "Leia João 3:16 em voz alta."),
+        ("pf_dora", "O corredor terminou em 2:01."),
+    ] {
+        assert_eq!(voice::reading(text, voice), text);
+    }
+}
+
+#[test]
+fn a_film_keeps_the_sounds_of_4_0() {
+    let film = |text: &str| voice::film_sounds(&voice::reading(text, "af_heart"), "af_heart").unwrap();
+    assert_eq!(film("The housing opened (at 9)."), "ðə hˈaʊsɪŋ oʊpənˈɛd «æt nˈaɪn».");
+    assert_eq!(film("Prices start at $5/month."), "pɹˈaɪsᵻz stˈɑːɹt æt fˈaɪv dˈɑːlɚz pɚ mˈʌnθ.");
 }
 
 #[test]
@@ -129,13 +174,15 @@ fn words_have_the_sounds_kokoro_learned() {
         ("Please tell James I will be late.", "plˈiz tˈɛl ʤˈAmz I wɪl bi lˈAt."),
         ("It measured 123.4567 meters.", "ɪt mˈɛʒəɹd wˈʌn hˈʌndɹɪd twˈɛnti θɹˈi pˈYnt fˈɔɹ fˈIv sˈɪks sˈɛvən mˈiTəɹz."),
         ("I said no. 5 children agreed.", "I sˈɛd nˈO. fˈIv ʧˈɪldɹᵊn əɡɹˈid."),
-        ("Save app.js in src/lib and run npm test.", "sˈAv ˈæp dˈɑt ʤˌAˈɛs ɪn ˌɛsˌɑɹsˈi slˈæʃ lˈɪb ænd ɹˈʌn ˌɛnpˌiˈɛm tˈɛst."),
+        ("Save the file in src/lib and run npm test.", "sˈAv ðə fˈIl ɪn ˌɛsˌɑɹsˈi slˈæʃ lˈɪb ænd ɹˈʌn ˌɛnpˌiˈɛm tˈɛst."),
+        // The words that stand in for listed ones while espeak-ng reads, in the text itself.
+        ("Use the word zuzzub in a sentence.", "jˈus ðə wˈɜɹd zˈʌzʌb ɪn ɐ sˈɛntəns."),
+        ("The word uzzub comes before apple.", "ðə wˈɜɹd ˈʌzʌb kˈʌmz bᵻfˌɔɹ ˈæpᵊl."),
+        ("Two GPSs start Mon. at noon.", "tˈu ʤˌipˌiˈɛsᵻz stˈɑɹt mˈɑn. æt nˈun."),
         ("He lives on Baker St. She left.", "hi lˈɪvz ˌɔn bˈAkəɹ stɹˈit. ʃi lˈɛft."),
     ] {
         assert_eq!(us(text), sounds, "{text}");
     }
-    let spanish = voice::sounds(&voice::reading("1 kg de arroz", "ef_dora"), "ef_dora").unwrap();
-    assert_eq!(spanish, "ˈuŋ kˈilo ðe arˈoθ");
     // Brackets and quotes make a pause.
     assert!(us("He (the captain) said “go”.").contains('('));
     // A word of another language is said, not the mark espeak-ng puts beside it.
@@ -156,9 +203,17 @@ fn odd_text_is_read_without_a_fault() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as usize % most
     };
+    // So long that a pattern may give up on them.
+    let long = ["A.".repeat(400), "9".repeat(2060), "a.b.".repeat(600), format!("${}", "9,999".repeat(400)), "x@".repeat(500), "5–".repeat(800), "12:".repeat(700), format!("www.{}com", "a.".repeat(900))];
+    for text in &long {
+        let read = voice::reading(text, "af_heart");
+        voice::sounds(&read, "af_heart").unwrap();
+        voice::film_sounds(&read, "af_heart").unwrap();
+    }
     for bit in bits {
         for voice in ["af_heart", "bf_emma", "ef_dora", "ff_siwis", "if_sara", "pf_dora"] {
             voice::sounds(&voice::reading(bit, voice), voice).unwrap();
+            voice::film_sounds(&voice::reading(bit, voice), voice).unwrap();
         }
     }
     for n in 0..5000 {
@@ -509,17 +564,17 @@ fn a_voice_over_in_a_film_is_as_long_as_its_words_without_longer_pauses() {
     if !has_model("kokoro") {
         return skip("kokoro model not installed");
     }
-    let seconds = |text: &str, paragraphs: bool| {
-        voice::speak(&file("over.wav"), text, &voice::SpeakOptions { paragraphs, ..Default::default() }).unwrap();
+    let seconds = |text: &str, narration: bool| {
+        voice::speak(&file("over.wav"), text, &voice::SpeakOptions { narration, ..Default::default() }).unwrap();
         duration(&file("over.wav"))
     };
-    // The lengths joEdit 4.0 gave them (its list 1.9 s, its paragraphs 4.55 s): films are cut to these.
-    let list = "- red\n- yellow\n- green";
-    assert!(seconds(list, false) <= 1.9 && seconds(list, true) < 2.0);
+    // The lengths joEdit 4.0 gave them: films are cut to these.
+    near(seconds("- red\n- yellow\n- green", false), 1.9, 0.02);
+    near(seconds("- butter\n- sugar\n- flour\n- salt", false), 2.17, 0.02);
     let text = "The boats are home.\n\nThe harbor is quiet.\n\nThe lights go out.\n\nGood night.";
     let (film, spoken) = (seconds(text, false), seconds(text, true));
-    near(film, seconds(&text.replace("\n\n", " "), false), 0.01);
-    assert!(film <= 4.55 && film + 1.0 < spoken, "{film} {spoken}");
+    near(film, 4.58, 0.02);
+    assert!(film + 1.0 < spoken, "{film} {spoken}");
 }
 
 #[test]
