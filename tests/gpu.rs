@@ -70,7 +70,7 @@ fn float_frames_hold_the_colour_their_format_asks_for() {
     let wide = [Gamut::Bt709, Gamut::P3, Gamut::Bt2020];
     for (curve, gamut) in [Curve::Srgb, Curve::Pq, Curve::Hlg, Curve::Linear].into_iter().flat_map(|curve| wide.map(|gamut| (curve, gamut))) {
         for premultiplied in [true, false] {
-            let format = Format { packing: Packing::RgbaFloat, premultiplied, colour: Colour { curve, gamut, ..Colour::SRGB }, dither: false };
+            let format = Format { packing: Packing::RgbaFloat, premultiplied, colour: Colour { curve, gamut, ..Colour::SRGB }, dither: false, even: false };
             let values = [0.25, 0.2, 0.15, 0.5];
             let back = floats(Picture::from_frame(&bytes(values), 4, 4, &format).unwrap().to_frame(&format).unwrap());
             assert!(back.iter().zip(values).all(|(a, b)| (a - b).abs() < 0.004), "{curve:?} {gamut:?} premultiplied {premultiplied}: {back:?}");
@@ -78,7 +78,7 @@ fn float_frames_hold_the_colour_their_format_asks_for() {
     }
     // Light inside, sRGB out: half the light of white at half alpha is 0.735 x 0.5.
     let half_light = Picture::filled(4, 4, [0.25, 0.25, 0.25, 0.5]).unwrap();
-    let srgb = Format { packing: Packing::RgbaFloat, premultiplied: true, colour: Colour::SRGB, dither: false };
+    let srgb = Format { packing: Packing::RgbaFloat, premultiplied: true, colour: Colour::SRGB, dither: false, even: false };
     close(floats(half_light.to_frame(&srgb).unwrap()), [0.3677, 0.3677, 0.3677, 0.5], 0.002);
     // Light that covers nothing (a glow on see-through) and light above white stay in linear floats.
     let glow = [2.0, 0.5, 0.1, 0.0];
@@ -249,6 +249,59 @@ fn shaders_take_numbers_by_name_and_name_the_line_of_a_mistake() {
     let lit = sprites.draw(Picture::filled(16, 16, [0.0; 4]).unwrap(), 2, &[], &[]).unwrap().to_numbers().unwrap();
     close(pixel_at(&lit, 16, 8, 8), [0.5, 0.5, 0.5, 0.4375], 0.001);
     close(pixel_at(&lit, 16, 1, 1), [0.0; 4], 0.0);
+}
+
+// How far two planes of values are apart, in dB.
+fn planes_apart(a: &[u16], b: &[u16], top: f64) -> f64 {
+    let off: f64 = a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2)).sum::<f64>() / a.len() as f64;
+    if off == 0.0 { 99.0 } else { 10.0 * (top * top / off).log10() }
+}
+
+#[test]
+fn footage_nobody_touches_keeps_its_colour_planes() {
+    if !has_gpu() {
+        return;
+    }
+    let (width, height) = (240u32, 136u32);
+    // Hard edges between strong colours, which is where the colour of 4:2:0 frames gets lost.
+    let lines = |x: u32, y: u32| if (x + y) % 5 < 2 { [230, 60, 40] } else { [40, 120, 230] };
+    let ramps = |x: u32, y: u32| [(x * 255 / width) as u8, (y * 255 / height) as u8, 255 - (x * 255 / width) as u8];
+    let squares = |x: u32, y: u32| [0, 1, 2].map(|bit| if (x / 7 + y / 5 * 3) >> bit & 1 == 1 { 255 } else { 0 });
+    type Card<'a> = (&'a str, &'a dyn Fn(u32, u32) -> [u8; 3], f64);
+    let cards: [Card; 3] = [("diagonal lines", &lines, 60.0), ("ramps", &ramps, 60.0), ("squares of full colours", &squares, 40.0)];
+    for (name, card, least) in cards {
+        let pixels: Vec<u8> = (0..width * height).flat_map(|n| { let [r, g, b] = card(n % width, n / width); [r, g, b, 255] }).collect();
+        let picture = Picture::from_frame(&pixels, width, height, &Format::RGBA).unwrap();
+        for packing in [Packing::Yuv420p, Packing::Nv12, Packing::Yuv420p10] {
+            let format = Format::video(packing, Colour::VIDEO);
+            let footage = picture.to_frame(&format).unwrap();
+            let back = Picture::from_frame(&footage, width, height, &format).unwrap().to_frame(&format).unwrap();
+            let values = |bytes: &[u8]| -> Vec<u16> {
+                if packing == Packing::Yuv420p10 { bytes.chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect() } else { bytes.iter().map(|b| u16::from(*b)).collect() }
+            };
+            let (before, after, top) = (values(&footage), values(&back), if packing == Packing::Yuv420p10 { 1023.0 } else { 255.0 });
+            let luma = (width * height) as usize;
+            for (plane, part) in [("brightness", 0..luma), ("colour", luma..before.len())] {
+                let apart = planes_apart(&before[part.clone()], &after[part], top);
+                assert!(apart >= least, "{name}, {packing:?}: {plane} came back at {apart:.1} dB");
+            }
+        }
+    }
+    // Taken evenly it comes back too, also colour as fine as such frames hold: another one in every column, row or both.
+    for pattern in [|x: u32, _: u32| x % 2, |_, y| y % 2, |x, y| (x + y) % 2] {
+        let plane = |values: [u8; 2]| (0..width / 2 * height / 2).map(move |n| values[pattern(n % (width / 2), n / (width / 2)) as usize]);
+        let footage: Vec<u8> = std::iter::repeat_n(110, (width * height) as usize).chain(plane([81, 175])).chain(plane([171, 85])).collect();
+        let format = Format { even: true, ..Format::video(Packing::Yuv420p, Colour::VIDEO) };
+        let back = Picture::from_frame(&footage, width, height, &format).unwrap().to_frame(&format).unwrap();
+        let worst = footage.iter().zip(&back).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 1, "fine colour came back {worst} levels off");
+    }
+    // A coloured light, brighter than a screen shows, does not colour the dark beside it much.
+    let numbers: Vec<f32> = (0..64 * 64).flat_map(|n| if (n % 64 - 31i32).abs() < 3 { [4.0, 0.5, 0.2, 1.0] } else { [0.0, 0.0, 0.0, 1.0] }).collect();
+    let (light, format) = (Picture::from_numbers(&numbers, 64, 64).unwrap(), Format::video(Packing::Yuv420p, Colour::VIDEO));
+    let seen = Picture::from_frame(&light.to_frame(&format).unwrap(), 64, 64, &format).unwrap().to_frame(&Format::RGBA).unwrap();
+    let worst = seen.iter().zip(light.to_frame(&Format::RGBA).unwrap()).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+    assert!(worst < 80, "a light shines {worst} levels beside itself");
 }
 
 // How fast frames go through (not a check): cargo test --release --test gpu speed -- --ignored --nocapture

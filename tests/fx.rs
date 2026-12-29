@@ -350,21 +350,76 @@ fn an_agents_whole_shader_reads_and_writes_plain_values() {
     assert_eq!(run("finalColor = texture(photo, gl_FragCoord.xy / resolution);", &hidden), hidden[..4]);
 }
 
+// How near a video's first 20 frames are to what it was made from (seen as `format`), in dB: brightness, blue and red.
+fn likeness(source: &str, before: &str, made: &str, format: &str) -> [f64; 3] {
+    let graph = format!("[0]{before}format={format},trim=end_frame=20,settb=1/1000,setpts=N*40[a];[1]format={format},trim=end_frame=20,settb=1/1000,setpts=N*40[b];[a][b]psnr");
+    let compared = std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-hide_banner", "-i", source, "-i", made, "-lavfi", &graph, "-f", "null", "-"]).output().unwrap();
+    let text = String::from_utf8_lossy(&compared.stderr).into_owned();
+    let said = text.split("PSNR y:").nth(1).unwrap_or_else(|| panic!("{text}")).replace("u:", "").replace("v:", "");
+    let planes: Vec<f64> = said.split_whitespace().take(3).map(|number| number.parse().unwrap()).collect();
+    planes.try_into().unwrap()
+}
+
 #[test]
-fn a_video_keeps_its_colours_and_frames_whatever_its_yuv_is() {
-    // The same picture as BT.709 yuv420p (which the graphics chip takes as it is) and as kinds ffmpeg converts first.
-    // Changed by nothing (--amount 0), it comes out as it went in, frame by frame.
-    for (name, encoder) in [("plain", ["libx264", "yuv420p"]), ("deep", ["libx264", "yuv420p10le"]), ("whole", ["prores_ks", "yuv444p10le"])] {
-        let (clip, result) = (file(&format!("yuv-{name}.mov")), file(&format!("yuv-{name}-fx.mp4")));
-        run_ffmpeg(&[
-            "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=2", "-vf", "scale=out_color_matrix=bt709:out_range=tv", "-c:v", encoder[0], "-pix_fmt", encoder[1],
-            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", &clip,
-        ]);
-        ok(&["fx", "apply", &clip, &result, "--effect", "vignette", "--amount", "0"]);
-        let compared = std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-hide_banner", "-i", &clip, "-i", &result, "-lavfi", "[0]format=yuv420p,setpts=N[a];[1]setpts=N[b];[a][b]psnr", "-f", "null", "-"]).output().unwrap();
-        let text = String::from_utf8_lossy(&compared.stderr).into_owned();
-        let worst: f64 = text.split("min:").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|number| number.parse().ok()).unwrap_or(0.0);
-        assert!(worst > 34.0, "{name}: {worst} dB\n{text}");
-        assert_eq!(joedit::areas::video::info(&result).unwrap().duration, 2.0, "{name}");
+fn an_effect_that_changes_nothing_gives_the_colours_back() {
+    // Cards that are hard on the colour of 4:2:0 frames, and footage-like noise, changed by nothing (--amount 0). The limits
+    // are what joEdit 4.0 made of the same clips, which gathered a colour from the same 2x2 pixels it had spread it over.
+    let card = "testsrc2=s=640x360:r=24:d=1,format=gbrp";
+    let lines = "color=black:s=640x360:r=24:d=1,format=gbrp,geq=r='if(lt(mod(X+Y,5),2),230,40)':g='if(lt(mod(X+Y,5),2),60,120)':b='if(lt(mod(X+Y,5),2),40,230)'";
+    let ramps = "color=black:s=640x360:r=24:d=1,format=gbrp,geq=r='X*255/W':g='Y*255/H':b='255-X*255/W'";
+    let plasma = "mandelbrot=s=640x360:r=24:end_pts=24,trim=end_frame=24,noise=alls=8:allf=t,format=gbrp";
+    // Colour as fine as 4:2:0 holds it.
+    let stripes = "nullsrc=s=640x360:r=24:d=1,format=yuv420p,geq=lum=110:cb='if(mod(X,2),175,81)':cr='if(mod(X,2),85,171)'";
+    let words = file("words.png");
+    ok(&["graphics", "title", &words, "--text", "Red words on blue", "--subtitle", "and some smaller ones below them", "--color", "#FF3020", "--width", "640", "--height", "360", "--transparent"]);
+    let text = format!("color=0x1040A0:s=640x360:r=24:d=1,format=gbrp[blue];movie='{}'[words];[blue][words]overlay=format=gbrp", words.replace('\\', "/").replace(':', "\\:"));
+    let clips = [
+        ("card", card, "yuv420p", [44.7, 41.4, 42.1]),
+        ("card-10", card, "yuv420p10le", [42.9, 40.0, 39.2]),
+        ("lines", lines, "yuv420p", [46.6, 32.2, 28.6]),
+        ("lines-10", lines, "yuv420p10le", [40.6, 28.1, 25.3]),
+        ("text", &text, "yuv420p", [57.3, 52.4, 49.7]),
+        ("text-10", &text, "yuv420p10le", [41.1, 50.3, 47.3]),
+        ("ramps", ramps, "yuv420p", [52.7, 53.9, 53.9]),
+        ("ramps-10", ramps, "yuv420p10le", [43.9, 54.8, 54.1]),
+        ("stripes", stripes, "yuv420p", [46.6, 49.4, 50.9]),
+        ("plasma", plasma, "yuv420p", [39.7, 39.5, 39.4]),
+        ("plasma-10", plasma, "yuv420p10le", [38.6, 38.5, 38.4]),
+        ("card-444", card, "yuv444p10le", [48.0, 43.3, 41.3]),
+        ("lines-444", lines, "yuv444p10le", [45.9, 38.2, 35.6]),
+        ("lines-hdr", lines, "hdr", [49.0, 46.5, 46.2]),
+    ];
+    let mut worse = Vec::new();
+    for (name, source, format, least) in clips {
+        let (clip, made, joined) = (file(&format!("same-{name}.{}", if format == "hdr" { "mp4" } else { "mkv" })), file(&format!("same-{name}-fx.mp4")), file(&format!("same-{name}-joined.mp4")));
+        let (to_yuv, tags) = if format == "hdr" {
+            ("scale=out_color_matrix=bt709:out_range=tv,format=yuv444p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt2020:t=smpte2084:m=bt2020nc:r=tv:npl=203,format=yuv420p10le".to_string(), ["bt2020nc", "bt2020", "smpte2084"])
+        } else {
+            (format!("scale=out_color_matrix=bt709:out_range=tv:flags=area+accurate_rnd,format={format}"), ["bt709"; 3])
+        };
+        let encoder: &[&str] = if format == "hdr" { &["-c:v", "libx265", "-x265-params", "log-level=error", "-crf", "4"] } else { &["-c:v", "ffv1"] };
+        let source = format!("{source},{to_yuv}");
+        run_ffmpeg(&[&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source], encoder, &["-colorspace", tags[0], "-color_primaries", tags[1], "-color_trc", tags[2],
+            "-color_range", "tv", &clip,
+        ]].concat());
+        let before = if format == "hdr" { format!("{},", joedit::core::shared::HDR_TO_SDR) } else { "scale=flags=area+accurate_rnd,".to_string() };
+        let seen = if format == "yuv420p10le" { format } else { "yuv420p" };
+        let mut check = |what: &str, args: &[&str], made: &str| {
+            // (x264 everywhere, so the numbers are the same on every computer.)
+            let run = cli_with(args, &[("JOEDIT_VIDEO_CPU", "1")]);
+            assert_eq!(run.code, 0, "{name}: {}", run.stderr);
+            let like = likeness(&clip, &before, made, seen);
+            if like.iter().zip(least).any(|(like, least)| *like < least - 0.5) {
+                worse.push(format!("{name}, {what}: {like:.1?} dB, not {least:?}"));
+            }
+        };
+        if has_gpu() {
+            check("fx apply", &["fx", "apply", &clip, &made, "--effect", "vignette", "--amount", "0"], &made);
+            assert_eq!(frame_count(&made), 24, "{name}");
+            check("fx sharpen", &["fx", "apply", &clip, &made, "--effect", "sharpen", "--amount", "0"], &made);
+        }
+        // Frames that go out of a video and into another as RGBA.
+        check("fx transition", &["fx", "transition", &clip, &clip, &joined, "--name", "fade", "--duration", "0.1"], &joined);
     }
+    assert!(worse.is_empty(), "less like the source than 4.0 made them:\n{}", worse.join("\n"));
 }

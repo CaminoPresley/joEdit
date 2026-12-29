@@ -524,8 +524,8 @@ pub fn frame(input: &str, output: &str, time: f64) -> Result<()> {
     if time < 0.0 || time > duration + 0.001 {
         bail!("--time {time} is outside the video (0 to {}s).", round(duration));
     }
-    // JPEG wants full-range colours; PNG and the rest take the picture as it is.
-    let filters = if has_extension(output, &["jpg", "jpeg"]) { "scale=out_range=pc,format=yuvj420p" } else { "" };
+    // JPEG wants full-range BT.601 colours; PNG and the rest take the picture as it is.
+    let filters = if has_extension(output, &["jpg", "jpeg"]) { "scale=out_range=pc:out_color_matrix=bt601,format=yuvj420p" } else { "" };
     let chain = picture_chain(&source, filters, output);
     let _ = fs::remove_file(output); // so a missing frame is noticed below
     let frame_length = 1.0 / if source.fps > 0.0 { source.fps } else { 30.0 };
@@ -700,7 +700,7 @@ pub fn overlay(input: &str, layer: &str, output: &str, options: &OverlayOptions)
         strings!["-itsoffset", at, "-i", layer]
     };
     let scale = if width == 0.0 { "scale=iw:ih".to_string() } else { format!("scale={}:-2", even(f64::from(main.width) * width)) };
-    let mut look = vec![format!("{layer_sdr}{scale}"), "format=rgba".to_string()];
+    let mut look = vec![format!("{layer_sdr}{scale}:flags=bicubic{EXACT_COLOURS}"), "format=rgba".to_string()];
     if opacity < 1.0 {
         look.push(format!("colorchannelmixer=aa={opacity}"));
     }
@@ -735,7 +735,7 @@ pub fn gif(input: &str, output: &str, fps: f64, width: f64) -> Result<()> {
     if fps <= 0.0 || width < 2.0 {
         bail!("--fps must be more than 0 and --width at least 2.");
     }
-    let base = format!("{}fps={fps},scale={width}:-1:flags=lanczos", first_filters(&source));
+    let base = format!("{}fps={fps},scale={width}:-1:flags=lanczos{EXACT_COLOURS}", first_filters(&source));
     // Build a color palette first so the GIF looks good.
     let filter = format!("{base},split[a][b];[a]palettegen[p];[b][p]paletteuse");
     ffmpeg(&strings!["-i", input, "-filter_complex", filter, "-an", output])
@@ -1300,7 +1300,7 @@ pub fn effects(input: &str, output: &str, chosen: &Effects) -> Result<()> {
 // Every frame of a video (or one picture) through a look.
 fn run_look(input: &str, output: &str, look: &Look, letterbox: Option<f64>) -> Result<()> {
     let painter = look.prepare(1.0)?;
-    fx::on_every_frame(input, output, None, look.grain > 0.0, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
+    fx::on_every_frame(input, output, None, look.grain, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
     Ok(())
 }
 
@@ -1794,7 +1794,7 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     let audio = details.has_audio.then(|| input.to_string());
     // Decoding and encoding run on their own threads, so decoding, blurring and encoding overlap.
     // (read_frames tone-maps HDR footage itself.)
-    let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, ..Default::default() })?.behind(3);
+    let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, seconds: details.duration, ..Default::default() })?.behind(3);
     let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), whole: true, ..Default::default() })?.ahead(3);
     let mut blurred = 0;
     for frame in frames {
