@@ -967,21 +967,322 @@ fn denoise_keeps_the_sound_where_it_was() {
     near(duration(&file("click-denoised.wav")), 3.0, 0.001);
 }
 
+// A video with its sound track beginning 0.978 s after the picture (as phones and screen recorders make them).
+static LATE_SOUND: LazyLock<String> = LazyLock::new(|| {
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=160x120:r=25:d=4", "-itsoffset", "0.978", "-f", "lavfi", "-i", "sine=frequency=500:duration=2:sample_rate=48000",
+        "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("late-sound.mp4"),
+    ]);
+    file("late-sound.mp4")
+});
+
+// When a video's sound is first heard, in the picture's time.
+fn heard_at(path: &str) -> f64 {
+    let raw = format!("{path}.f32");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", path, "-vn", "-af", "aresample=48000:async=1:first_pts=0", "-ac", "1", "-f", "f32le", &raw]);
+    let bytes = fs::read(&raw).unwrap();
+    let samples: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    samples.iter().position(|v| v.abs() > 0.01).expect("silent") as f64 / 48000.0
+}
+
 #[test]
-fn denoise_voice_takes_away_everything_but_the_voice() {
+fn a_sound_that_starts_after_the_picture_stays_where_it_is() {
+    near(heard_at(&LATE_SOUND), 0.978, 0.03);
+    let mut edits = vec![
+        vec!["normalize"], vec!["pitch", "--semitones", "0"], vec!["pitch", "--semitones", "2"], vec!["speed", "--factor", "1.2"], vec!["denoise"], vec!["volume", "--factor", "3"],
+        vec!["eq", "--bass", "2"], vec!["fx", "--width", "1.2"], vec!["fx", "--voice", "radio"], vec!["match", "--reference", &TONE],
+    ];
+    if has_model("denoise") {
+        edits.push(vec!["denoise", "--voice", "--amount", "1"]);
+    }
+    for (n, edit) in edits.iter().enumerate() {
+        let output = file(&format!("late-{n}.mp4"));
+        ok(&[&["sound", edit[0], &LATE_SOUND, &output], &edit[1..]].concat());
+        let at = heard_at(&output);
+        assert!((at - 0.978).abs() < 0.03, "{edit:?} moved the sound to {at}");
+    }
+    // In a mix a video's sound is at the picture's time too.
+    let clips = file("late-clips.json");
+    fs::write(&clips, serde_json::json!([{ "file": *LATE_SOUND }]).to_string()).unwrap();
+    ok(&["sound", "timeline", &clips, &file("late-mix.wav")]);
+    near(heard_at(&file("late-mix.wav")), 0.978, 0.03);
+}
+
+#[test]
+fn a_recording_without_a_length_keeps_its_sound() {
+    // A live recording's file does not say how long it is.
+    let live = file("live.mkv");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=160x120:r=25:d=3", "-f", "lavfi", "-i", "sine=frequency=500:duration=3", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-live", "1", &live,
+    ]);
+    assert_eq!(probe(&live).unwrap().format.duration, None);
+    ok(&["sound", "fx", &live, &file("live-room.mkv"), "--reverb", "room"]);
+    ok(&["sound", "fade", &live, &file("live-fade.mkv"), "--out", "1"]);
+    for output in ["live-room.mkv", "live-fade.mkv"] {
+        let (before, after) = (level(&live, 0.5, 1.0, "anull"), level(&file(output), 0.5, 1.0, "anull"));
+        assert!((before - after).abs() < 2.0, "{output}: {before} dB became {after} dB");
+        assert!(level(&file(output), 2.95, 0.04, "anull") < before - 10.0, "{output} does not fade at its end");
+    }
+}
+
+// The level of every speaker of a sound, in dB.
+fn speakers(path: &str) -> Vec<f64> {
+    let count = probe(path).unwrap().audio().unwrap().channels.unwrap();
+    (0..count).map(|c| level(path, 0.2, 1.0, &format!("pan=mono|c0=c{c}"))).collect()
+}
+
+#[test]
+fn surround_sound_keeps_every_speaker_and_its_loudness() {
+    // One tone, in one speaker (or two) of each layout.
+    for (layout, sounding) in [("quad", "BR"), ("3.0", "FC"), ("5.0", "BL"), ("5.1(side)", "SR"), ("7.1", "SL"), ("4.0", "BC")] {
+        let input = file(&format!("{layout}.wav"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=1000:duration=2:sample_rate=48000", "-af", &format!("pan={layout}|{sounding}=0.8*c0"), &input]);
+        let before = speakers(&input);
+        for (command, extra) in [("normalize", vec!["--lufs", "-20"]), ("speed", vec!["--factor", "1.2"]), ("volume", vec!["--factor", "2"])] {
+            let output = file(&format!("{layout}-{command}.wav"));
+            ok(&[&["sound", command, &input, &output][..], &extra].concat());
+            let after = speakers(&output);
+            let sounds = |levels: &[f64]| levels.iter().map(|level| *level > -60.0).collect::<Vec<_>>();
+            assert_eq!(sounds(&before), sounds(&after), "{layout} {command}: {before:?} became {after:?}");
+        }
+        let loudness = lufs_and_peak(&file(&format!("{layout}-normalize.wav"))).0;
+        near(loudness, -20.0, 0.2);
+    }
+}
+
+#[test]
+fn speed_keeps_the_end_the_timing_and_the_peaks() {
+    // A 2 ms beep that ends the sound, and one in the middle.
+    let input = file("beeps.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.8*sin(2*PI*1000*t)*(between(t\\,0.5\\,0.502)+gte(t\\,0.998)):s=48000:d=1", "-c:a", "pcm_s24le", &input]);
+    for factor in [0.75, 1.5, 2.0] {
+        let output = file("beeps-fast.wav");
+        ok(&["sound", "speed", &input, &output, "--factor", &factor.to_string()]);
+        let sound = sound::mono_of(&output).unwrap();
+        near(sound.len() as f64 / 48000.0, 1.0 / factor, 0.0001);
+        let loudest = |part: &[f32]| (0..part.len()).max_by(|a, b| part[*a].abs().total_cmp(&part[*b].abs())).map(|n| (n, part[n].abs())).unwrap();
+        let end = sound.len() - 480;
+        assert!(loudest(&sound[end..]).1 > 0.6, "x{factor}: the beep at the end is at {}", loudest(&sound[end..]).1);
+        let (at, peak) = loudest(&sound[..end]);
+        assert!(peak > 0.6, "x{factor}: the beep in the middle is at {peak}");
+        near(at as f64 / 48000.0, 0.5 / factor, 0.003);
+    }
+    // Also when most of the sound is passed over.
+    ok(&["sound", "speed", &file("sound.mp3"), &file("fastest.wav"), "--factor", "100"]);
+    // A square wave near the top: turning its overtones must not make it clip.
+    let square = file("square.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.93*sgn(sin(2*PI*450*t)):s=48000:d=3", &square]);
+    ok(&["sound", "speed", &square, &file("square-fast.wav"), "--factor", "1.5"]);
+    let clipped = sound::mono_of(&file("square-fast.wav")).unwrap().iter().filter(|v| v.abs() > 0.99).count();
+    assert_eq!(clipped, 0);
+}
+
+#[test]
+fn speed_and_pitch_keep_the_sample_rate() {
+    for rate in [8000, 22050, 44100, 96000] {
+        let input = file(&format!("stretch-{rate}.wav"));
+        // (at 96000 a tone no other rate can hold)
+        let tone = if rate == 96000 { 30000 } else { 1000 };
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("sine=frequency={tone}:duration=2:sample_rate={rate}"), &input]);
+        for (command, flag, value) in [("speed", "--factor", "1.25"), ("pitch", "--semitones", "-2"), ("pitch", "--semitones", "0"), ("speed", "--factor", "1")] {
+            let output = file(&format!("stretch-{rate}-{command}{value}.wav"));
+            ok(&["sound", command, &input, &output, flag, value]);
+            assert_eq!(sound::info(&output).unwrap().sample_rate, rate, "{command} {value}");
+            let (before, after) = (level(&input, 0.5, 0.8, "anull"), level(&output, 0.5, 0.8, "anull"));
+            assert!((before - after).abs() < 1.0, "{rate} {command} {value}: {before} dB became {after} dB");
+            // No change asked: nothing changes.
+            if ["0", "1"].contains(&value) {
+                assert_eq!(fs::read(&output).unwrap(), fs::read(&input).unwrap(), "{rate} {command} {value}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mix_is_held_under_the_top_to_its_last_sample() {
+    // Two sounds that are only loud in their last four samples.
+    for name in ["last-a.wav", "last-b.wav"] {
+        let mut channel = vec![0.01f32; 48000];
+        channel[47996..].fill(0.7);
+        sound::write_wav(&file(name), &[channel.clone(), channel], 48000).unwrap();
+    }
+    ok(&["sound", "mix", &file("last-a.wav"), &file("last-b.wav"), &file("last-mix.wav")]);
+    let peak = sound::mono_of(&file("last-mix.wav")).unwrap().iter().fold(0.0f32, |most, v| most.max(v.abs()));
+    assert!(peak <= 0.971, "{peak}");
+}
+
+#[test]
+fn a_voice_style_has_no_jumps() {
+    // A steady tone stays steady: every period is like the one before (500 Hz: 96 samples).
+    let input = file("steady.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*500*t):s=48000:d=4", "-c:a", "pcm_s24le", &input]);
+    for style in ["radio", "telephone", "megaphone"] {
+        ok(&["sound", "fx", &input, &file("steady-radio.wav"), "--voice", style]);
+        let sound = sound::mono_of(&file("steady-radio.wav")).unwrap();
+        let jump = (96000..sound.len() - 9600).map(|n| (sound[n] - sound[n - 96]).abs()).fold(0.0f32, f32::max);
+        assert!(jump < 0.002, "{style}: {jump}");
+    }
+}
+
+#[test]
+fn normalize_leaves_a_sound_too_short_to_measure_as_it_is() {
+    for (ms, measured) in [(399, false), (401, true)] {
+        let (input, output) = (file(&format!("short-{ms}.wav")), file(&format!("short-{ms}-norm.wav")));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc=0.02*sin(2*PI*1000*t):s=48000:d={}", f64::from(ms) / 1000.0), &input]);
+        let result = ok_json(&["sound", "normalize", &input, &output]);
+        assert_eq!(result["reached"], measured, "{ms} ms: {result}");
+        assert_eq!((level(&input, 0.0, 0.4, "anull") - level(&output, 0.0, 0.4, "anull")).abs() < 0.5, !measured, "{ms} ms: {result}");
+    }
+}
+
+#[test]
+fn a_loop_in_a_room_stops_and_rings_out() {
+    let clips = file("loop-room.json");
+    let short = file("loop-short.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=0.5:c=pink:a=0.3:r=48000", &short]);
+    fs::write(&clips, serde_json::json!([{ "file": *TONE, "volume": 0.01 }, { "file": short, "loop": true, "reverb": "hall" }]).to_string()).unwrap();
+    ok(&["sound", "timeline", &clips, &file("loop-room.wav")]);
+    // The tone lasts 2 s: there the loop stops, and the hall (2.4 s) rings out.
+    let sound = file("loop-room.wav");
+    near(duration(&sound), 2.0 + 2.425, 0.02);
+    let (playing, ringing, last) = (level(&sound, 1.5, 0.4, "anull"), level(&sound, 2.1, 0.2, "anull"), level(&sound, 4.35, 0.07, "anull"));
+    assert!(ringing < playing - 6.0 && ringing > playing - 40.0, "playing {playing}, ringing {ringing}");
+    assert!(last < playing - 45.0, "it ends abruptly: playing {playing}, last {last}");
+}
+
+// The most a folder held while joEdit ran with it as its folder for temporary files, in MB.
+fn most_temporary(args: &[&str]) -> f64 {
+    let folder = file("temporary");
+    fs::create_dir_all(&folder).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_joedit")).args(args).env("JOEDIT_HOME", lib()).env("TMPDIR", &folder).env("TEMP", &folder).env("TMP", &folder).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let mut most = 0;
+    while child.try_wait().unwrap().is_none() {
+        let files = |path: &str| fs::read_dir(path).into_iter().flatten().flatten().map(|entry| entry.path()).collect::<Vec<_>>();
+        let inside: Vec<_> = files(&folder).iter().flat_map(|sub| files(&sub.to_string_lossy())).collect();
+        most = most.max(inside.iter().filter_map(|path| fs::metadata(path).ok()).map(|data| data.len()).sum::<u64>());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(child.wait().unwrap().success());
+    most as f64 / 1e6
+}
+
+#[test]
+fn a_mix_writes_no_more_to_the_disk_than_it_must() {
+    // Three minutes of sound one after another, that can never go over the top together: 23 MB of samples a minute.
+    let clips: Vec<_> = (0..3)
+        .map(|n| {
+            let part = file(&format!("disk-{n}.flac"));
+            run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("anoisesrc=d=60:c=pink:a=0.2:r=48000:seed={n}"), "-ac", "2", &part]);
+            serde_json::json!({ "file": part, "at": n * 60, "volume": 0.5 })
+        })
+        .collect();
+    fs::write(file("disk.json"), serde_json::json!(clips).to_string()).unwrap();
+    let most = most_temporary(&["sound", "timeline", &file("disk.json"), &file("disk.flac")]);
+    assert!(most < 80.0, "{most} MB");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn denoise_does_not_hold_the_whole_recording() {
+    let input = file("long-hiss.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=1800:c=pink:a=0.05:r=16000", &input]);
+    let output = Command::new("/usr/bin/time").env("JOEDIT_HOME", lib()).args(["-l", env!("CARGO_BIN_EXE_joedit"), "sound", "denoise", &input, &file("long-clean.wav")]).output().unwrap();
+    assert!(output.status.success());
+    let log = String::from_utf8_lossy(&output.stderr);
+    let most: f64 = regex::Regex::new(r"(\d+)\s+maximum resident").unwrap().captures(&log).unwrap()[1].parse().unwrap();
+    assert!(most / 1e6 < 60.0, "{} MB for half an hour", most / 1e6);
+}
+
+#[test]
+fn joined_and_mixed_sounds_are_written_as_well_as_the_others() {
+    let deep = file("deep-part.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "pcm_s24le", &deep]);
+    for (command, inputs, extra) in [("loop", vec![&deep], vec!["--times", "2"]), ("concat", vec![&*TONE, &deep], vec![]), ("mix", vec![&*TONE, &deep], vec![])] {
+        for kind in ["wav", "aiff"] {
+            let output = file(&format!("deep-{command}.{kind}"));
+            let inputs: Vec<&str> = inputs.iter().map(|input| input.as_str()).collect();
+            ok(&[&["sound", command], &inputs[..], &[output.as_str()], &extra].concat());
+            assert_eq!(probe(&output).unwrap().audio().unwrap().bits, Some(24), "{command} {kind}");
+        }
+    }
+    // An MP3 is as good from every command: as big as `convert` makes it from the same sound.
+    ok(&["sound", "tone", &file("codec-tone.mp3"), "--duration", "5"]);
+    ok(&["sound", "tone", &file("codec-tone.wav"), "--duration", "5"]);
+    ok(&["sound", "concat", &file("sound.mp3"), &TONE, &file("codec-concat.mp3")]);
+    ok(&["sound", "concat", &file("sound.mp3"), &TONE, &file("codec-concat.wav")]);
+    for name in ["codec-tone", "codec-concat"] {
+        ok(&["sound", "convert", &file(&format!("{name}.wav")), &file(&format!("{name}-converted.mp3"))]);
+        let size = |path: &str| fs::metadata(file(path)).unwrap().len() as f64;
+        let (made, converted) = (size(&format!("{name}.mp3")), size(&format!("{name}-converted.mp3")));
+        assert!((made / converted - 1.0).abs() < 0.15, "{name}: {made} bytes, convert makes {converted}");
+    }
+}
+
+#[test]
+fn volume_changes_nothing_but_the_volume_when_nothing_can_clip() {
+    let input = file("volume-low.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=2:c=pink:a=0.1:r=44100", "-ac", "2", "-c:a", "pcm_f32le", &input]);
+    ok(&["sound", "volume", &input, &file("volume-up.wav"), "--factor", "2"]);
+    let numbers = |path: &str, gain: &str| {
+        let raw = format!("{path}.f32");
+        run_ffmpeg(&["-loglevel", "error", "-y", "-i", path, "-af", &format!("volume={gain}:precision=float"), "-f", "f32le", &raw]);
+        fs::read(raw).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<f32>>()
+    };
+    let (wanted, made) = (numbers(&input, "2"), numbers(&file("volume-up.wav"), "1"));
+    assert_eq!(wanted.len(), made.len());
+    let off = wanted.iter().zip(&made).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(off < 1e-6, "{off}");
+}
+
+// The level of every 50 ms of a sound, in dB.
+fn moments(path: &str) -> Vec<f64> {
+    let sound = sound::mono_of(path).unwrap();
+    sound.chunks(2400).map(|part| 10.0 * (part.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / part.len() as f64).max(1e-10).log10()).collect()
+}
+
+#[test]
+fn denoise_voice_keeps_the_voice_and_takes_the_rest_away() {
     if !has_model("denoise") {
         let refused = cli(&["sound", "denoise", &TONE, &file("x.wav"), "--voice"]);
         assert_eq!(refused.code, 1);
         assert!(refused.stderr.contains("install denoise"), "{}", refused.stderr);
         return;
     }
-    // No voice at all: a tone and hiss, with 25 s of it so that two parts meet.
-    let input = file("no-voice.wav");
+    if !has_model("kokoro") {
+        return;
+    }
+    // Speech at 4 s, and at 17 s: over the 20 s where two parts of the work meet. 30 s in all, in rain-like noise.
+    ok(&["voice", "speak", &file("clean-line.wav"), "--text", "The old bridge was closed for the winter, so we walked along the river until we found another way across.", "--voice", "af_heart"]);
+    let (clean, noisy, cleaned) = (file("clean-speech.wav"), file("noisy-speech.wav"), file("cleaned-speech.wav"));
     run_ffmpeg(&[
-        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=d=25:c=pink:a=0.1:r=48000", "-f", "lavfi", "-i", "anoisesrc=d=25:c=white:a=0.01:r=48000",
-        "-filter_complex", "[0][1]amix=inputs=2:normalize=0", "-ac", "2", &input,
+        "-loglevel", "error", "-y", "-i", &file("clean-line.wav"), "-filter_complex",
+        "[0]aresample=48000,asplit[a][b];[a]adelay=4000:all=1[c];[b]adelay=17000:all=1[d];[c][d]amix=inputs=2:normalize=0,apad=whole_dur=30,atrim=end=30", "-ac", "1", "-c:a", "pcm_f32le", &clean,
     ]);
-    ok(&["sound", "denoise", &input, &file("no-voice-clean.wav"), "--voice", "--amount", "20"]);
-    near(duration(&file("no-voice-clean.wav")), 25.0, 0.001);
-    near(level(&input, 5.0, 18.0, "anull") - level(&file("no-voice-clean.wav"), 5.0, 18.0, "anull"), 20.0, 3.0);
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-i", &clean, "-f", "lavfi", "-i", "anoisesrc=d=30:c=pink:a=0.05:r=48000:seed=7", "-filter_complex", "[0][1]amix=inputs=2:normalize=0", "-c:a", "pcm_f32le", &noisy,
+    ]);
+    ok(&["sound", "denoise", &noisy, &cleaned, "--voice", "--amount", "20"]);
+    near(duration(&cleaned), 30.0, 0.001);
+    let (wanted, before, after) = (moments(&clean), moments(&noisy), moments(&cleaned));
+    let loud = wanted.iter().copied().fold(-100.0, f64::max);
+    let speaks = |n: usize| wanted[n] > loud - 15.0;
+    let average = |numbers: &[f64]| numbers.iter().sum::<f64>() / numbers.len() as f64;
+    for (name, part) in [("the first line", 80..200), ("the line over the seam", 340..460), ("the seam", 396..404)] {
+        // The speech is kept: as loud as it was, everywhere.
+        let change: Vec<f64> = part.clone().filter(|n| speaks(*n)).map(|n| after[n] - wanted[n]).collect();
+        assert!(!change.is_empty(), "nobody speaks in {name}");
+        assert!(average(&change).abs() < 1.5, "{name}: {} dB on average", average(&change));
+        // And without gaps.
+        let worst = change.iter().copied().fold(0.0, f64::min);
+        assert!(worst > -6.0, "{name}: a gap, {worst} dB");
+    }
+    // It is the same speech, not only as loud.
+    let (a, b) = (sound::mono_of(&clean).unwrap(), sound::mono_of(&cleaned).unwrap());
+    let sum = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum::<f64>();
+    let alike = sum(&a, &b) / (sum(&a, &a) * sum(&b, &b)).sqrt();
+    assert!(alike > 0.95, "alike: {alike}");
+    // The noise is gone where nobody speaks.
+    let quiet: Vec<f64> = (20..70).chain(260..330).chain(520..590).map(|n| before[n] - after[n]).collect();
+    assert!(average(&quiet) > 15.0, "the noise is only {} dB down", average(&quiet));
 }

@@ -1420,3 +1420,22 @@ fn a_change_to_only_the_sound_needs_no_graphics_chip() {
     let other = without(&film);
     assert!(other.code == 1 && other.stderr.contains("No graphics chip"), "{}{}", other.stdout, other.stderr);
 }
+
+#[test]
+fn a_clips_sound_that_starts_after_its_picture_stays_there() {
+    let dir = folder("movie-late-sound", &[]);
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=160x120:r=25:d=4", "-itsoffset", "0.978", "-f", "lavfi", "-i", "sine=frequency=500:duration=2:sample_rate=48000",
+        "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &at(&dir, "late.mp4"),
+    ]);
+    // As a scene, and as a sound track.
+    for (name, film) in [
+        ("scene", json!({ "size": "160x120", "fps": 25, "scenes": [{ "video": "late.mp4", "duration": 3 }] })),
+        ("track", json!({ "size": "160x120", "fps": 25, "scenes": [{ "color": "navy", "duration": 3 }], "audio": [{ "file": "late.mp4" }] })),
+    ] {
+        let output = at(&dir, &format!("{name}.wav"));
+        ok(&["movie", "render", &write(&dir, "movie.json", &film), &output]);
+        let sound = joedit::areas::sound::mono_of(&output).unwrap();
+        near(sound.iter().position(|v| v.abs() > 0.01).unwrap() as f64 / 48000.0, 0.978, 0.03);
+    }
+}

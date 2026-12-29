@@ -2805,8 +2805,9 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                 let speed = scene.speed.unwrap_or(1.0);
                 let (from, volume) = (scene.from.unwrap_or(0.0), scene.volume.unwrap_or(1.0));
                 let reads = footage_read(scene, *long);
-                recipe.push(json!([file_stamp("", &clip)?, from, reads, speed, volume]));
-                let filters = format!("{}{AUDIO_FORMAT},volume={},apad,{}", tempo_filter(speed), num(volume), trimmed(*long));
+                recipe.push(json!([file_stamp("", &clip)?, from, reads, speed, volume, sound::FROM_THE_START]));
+                // (A clip's sound can start after its picture: silence comes first then.)
+                let filters = format!("{},{}{AUDIO_FORMAT},volume={},apad,{}", sound::FROM_THE_START, tempo_filter(speed), num(volume), trimmed(*long));
                 stretches.push(Stretch { input: strings!["-ss", num(from), "-t", num(round_to(reads, 4)), "-i", clip], filters, cut: *cut, length: *long });
                 silent = false;
             }
