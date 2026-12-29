@@ -174,6 +174,11 @@ fn an_ffmpeg_that_stops_early_but_exits_well_is_never_taken_for_a_success() {
             assert_eq!(frame_count(&output(what)), frames, "{command:?}, {what}");
         }
     }
+    // Slow filters in parts: one run makes the video when a part has too few frames.
+    let (nine, steady) = (file("nine.mp4"), file("nine-steady.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=9", "-pix_fmt", "yuv420p", &nine]);
+    let made = bad.cli("parts", &["video", "stabilize", &nine, &steady]);
+    assert_eq!((made.code, frame_count(&steady)), (0, 225), "{}", made.stderr);
     // Commands that are one ffmpeg command: long enough for NVIDIA's encoder.
     let (long, small) = (file("long.mp4"), file("long-small.mp4"));
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=6", "-preset", "ultrafast", "-pix_fmt", "yuv420p", &long]);

@@ -482,6 +482,42 @@ fn slow_filters_in_parts_make_what_one_run_makes() {
 }
 
 #[test]
+fn slow_filters_keep_every_frame_of_unusual_files() {
+    // A picture that begins after the sound, one frame, no length in the file, and a stream that cannot be sought to the frame.
+    let clip = "testsrc2=s=160x96:r=25";
+    let make = |name: &str, source: &[&str]| {
+        let path = file(name);
+        run_ffmpeg(&[&["-loglevel", "error", "-y"][..], source, &["-pix_fmt", "yuv420p", "-preset", "ultrafast", &path]].concat());
+    };
+    make("three.mp4", &["-f", "lavfi", "-i", &format!("{clip}:d=3")]);
+    for (name, late, long) in [("late80.mp4", "0.08", "3"), ("late1.mp4", "1", "3"), ("late-long.mp4", "0.08", "12")] {
+        make(name, &["-f", "lavfi", "-i", &format!("{clip}:d={long}"), "-f", "lavfi", "-i", "sine=d=13", "-vf", &format!("setpts=PTS+{late}/TB"), "-fps_mode", "passthrough", "-t", &format!("{}", late.parse::<f64>().unwrap() + long.parse::<f64>().unwrap())]);
+    }
+    make("one.mp4", &["-f", "lavfi", "-i", clip, "-frames:v", "1", "-c:v", "libx265", "-tag:v", "hvc1"]);
+    make("raw.h264", &["-f", "lavfi", "-i", &format!("{clip}:d=3")]);
+    make("stream.ts", &["-f", "lavfi", "-i", &format!("{clip}:d=20")]);
+    // (interpolated to 60 frames a second, stabilized, when the picture begins)
+    let cases = [("three.mp4", 180, 75, 0.0), ("late80.mp4", 180, 75, 0.08), ("late1.mp4", 180, 75, 1.0), ("late-long.mp4", 720, 300, 0.08), ("one.mp4", 2, 1, 0.0), ("raw.h264", 180, 0, 0.0), ("stream.ts", 1200, 500, 0.0)];
+    for (name, interpolated, stabilized, begins) in cases {
+        for (command, flags, frames) in [("interpolate", vec!["--fps", "60", "--method", "motion"], interpolated), ("stabilize", vec![], stabilized)] {
+            let made = file(&format!("{command}-{name}.mp4"));
+            ok(&[&["video", command, &file(name), &made], flags.as_slice()].concat());
+            if frames > 0 {
+                assert_eq!(frame_count(&made), frames, "{command} {name}");
+            }
+            near(joedit::core::shared::probe(&made).unwrap().video().unwrap().start_time.unwrap(), begins, 0.01);
+        }
+    }
+}
+
+#[test]
+fn a_video_without_a_frame_is_an_error() {
+    let output = file("nothing.mp4");
+    let error = joedit::core::shared::ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=320x180:d=1", "-vf", "trim=start=5", &output]).unwrap_err();
+    assert!(error.to_string().contains("no frame"), "{error}");
+}
+
+#[test]
 fn interpolate_keeps_the_whole_clip_to_its_last_frame() {
     // As the 14B video model makes them: 81 frames at 16 a second, here grey with a white last one.
     run_ffmpeg(&[

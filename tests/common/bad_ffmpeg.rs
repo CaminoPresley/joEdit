@@ -1,6 +1,7 @@
 //! An ffmpeg that stops after 12 frames, logs an error and still exits 0, for the tests (see common's `BadFfmpeg`).
 //! GOOD_FFMPEG: the real one, which does the work. BAD_FFMPEG: what goes wrong: "encoder" (frames through a pipe into a
-//! video), "nvenc" (only NVIDIA's encoder, in every command) or "decoder" (frames of a video out through a pipe).
+//! video), "nvenc" (only NVIDIA's encoder, in every command), "decoder" (frames of a video out through a pipe) or "parts"
+//! (the parts that video interpolate and stabilize make).
 use std::process::{Command, exit};
 
 fn main() {
@@ -11,6 +12,7 @@ fn main() {
         "encoder" => has(["-i", "-"]),
         "nvenc" => nvenc,
         "decoder" => has(["-f", "rawvideo"]) && args.last().is_some_and(|last| last == "-"),
+        "parts" => args.last().is_some_and(|last| last.ends_with(".h264")),
         _ => false,
     };
     if bad {

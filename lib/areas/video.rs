@@ -235,11 +235,16 @@ fn edit_picture(input: &str, output: &str, filters: &str) -> Result<()> {
 }
 
 // edit_picture for a slow filter that works on one thread: parts of the video are made at the same time, and encoded as
-// one video at `rate`. Every part begins `before` seconds early, so the filter is in its stride by the part's own first
-// frame, and the result is that of one run (nearly every frame bit for bit).
-fn edit_in_parts(input: &str, output: &str, filters: &str, rate: &str, before: f64) -> Result<()> {
+// one video at `rate`, `frames` frames in all. Every part begins `before` seconds early, so the filter is in its stride by
+// the part's own first frame, and the result is that of one run (nearly every frame bit for bit).
+// cut: what follows the filters when it is one run after all. That is so for short videos, and for all where the frames
+// of a part are not certain: a file that does not say how many it has, a changing frame rate, a picture that begins later
+// than the file or has gaps.
+fn edit_in_parts(input: &str, output: &str, filters: &str, cut: &str, rate: &str, frames: f64, before: f64) -> Result<()> {
     let source = require_picture(input)?;
-    let (length, fps) = (source.picture_duration, fraction(rate));
+    let probed = probe(input)?;
+    let picture = probed.video().context("The video has no picture.")?;
+    let (length, own) = (source.picture_duration, fraction(&source.rate));
     // Half as many as the processor has threads (more gained nothing), in at most a quarter of the memory: at 1080p
     // each takes about 600 MB.
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get()) / 2;
@@ -247,35 +252,61 @@ fn edit_in_parts(input: &str, output: &str, filters: &str, rate: &str, before: f
     let workers = cores.min((hardware().ram_gb / 4.0 / memory) as usize).min(8);
     // At most 8 seconds each (they wait on the disk without loss), and never shorter than the early start.
     let parts = (length / before.max(1.0)).min((length / 8.0).max(workers as f64)).floor() as usize;
-    // A changing frame rate, or a picture that is not there from the sound's start to its end: in one go.
-    if workers < 2 || parts < 2 || source.vfr || (source.duration - length).abs() > 0.1 || has_extension(output, PICTURE_TYPES) {
-        return edit_picture(input, output, filters);
+    let steady = !source.vfr && picture.start_time == Some(0.0) && picture.frames.is_some_and(|count| (count as f64 - length * own).abs() < 0.5);
+    if workers >= 2 && parts >= 2 && steady && !has_extension(output, PICTURE_TYPES) {
+        match parts_together(input, output, filters, rate, frames, before, (parts, workers)) {
+            // The parts did not give the frames they should have: one run does.
+            Err(error) if error.is::<OtherFrames>() => {}
+            result => return result,
+        }
     }
-    // The first frame of a part (0 = the first part).
-    let first_frame = |part: usize| (length * fps * part as f64 / parts as f64).round();
+    edit_picture(input, output, &format!("{filters}{cut}"))
+}
+
+// A part of a video that has more or fewer frames than it should.
+#[derive(Debug)]
+struct OtherFrames;
+
+impl std::fmt::Display for OtherFrames {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "a part of the video has other frames than it should")
+    }
+}
+
+impl std::error::Error for OtherFrames {}
+
+fn parts_together(input: &str, output: &str, filters: &str, rate: &str, frames: f64, before: f64, (parts, workers): (usize, usize)) -> Result<()> {
+    let source = require_picture(input)?;
+    let (fps, own) = (fraction(rate), fraction(&source.rate));
+    // The first frame of a part (0 = the first part; after the last one: the end).
+    let first_frame = |part: usize| (frames * part as f64 / parts as f64).round();
     with_temp_dir(|folder| {
         let make = |part: usize| -> Result<String> {
-            let start = (first_frame(part) / fps - before).max(0.0);
-            let mut chain = format!("setpts=PTS+{start}/TB,{}{filters},trim=start={}", first_filters(&source), if part > 0 { (first_frame(part) - 0.5) / fps } else { 0.0 });
-            if part + 1 < parts {
-                chain += &format!(":end={}", (first_frame(part + 1) - 0.5) / fps);
-            }
-            chain += ",crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
+            // Read from halfway before a frame, so it is certain which one is the first; its number gives every frame its
+            // exact time. (settb: minterpolate counts time in frames, too coarse for the half ones where a part ends.)
+            let read = ((first_frame(part) / fps - before) * own - 0.001).ceil().max(0.0);
+            let start = (read - 0.5).max(0.0) / own;
+            let (from, to) = ((first_frame(part) - 0.5).max(0.0) / fps, (first_frame(part + 1) - 0.5) / fps);
+            let chain = format!("setpts=round((N+{read})/({}*TB)),{}{filters},settb=AVTB,trim=start={from}:end={to},crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", source.rate, first_filters(&source));
             let file = file_in(folder, &format!("{part}.h264"));
-            let mut args = strings!["-threads", "2", "-ss", start, "-i", input, "-map", "0:v:0", "-vf", chain, "-fps_mode", "passthrough"];
+            let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
+            args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-ss", start, "-i", input, "-map", "0:v:0", "-vf", chain, "-fps_mode", "passthrough"]);
             args.extend(strings!["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "2", "-f", "h264", file]);
-            ffmpeg(&args)?;
+            let said = run("ffmpeg", &args)?;
+            check_encoded(&args, true, &said, "", (first_frame(part + 1) - first_frame(part)) as u64).map_err(|_| OtherFrames)?;
             Ok(file)
         };
-        let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "h264", "-framerate", rate, "-i", "-", "-i", input, "-map", "0:v"];
+        let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
+        args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "h264", "-framerate", rate, "-i", "-", "-i", input, "-map", "0:v"]);
         args.extend(if takes_audio(output) { strings!["-map", "1:a:0?"] } else { strings!["-an"] });
         args.extend(strings!["-vf", last_filters(output)]);
         args.extend(encoder_args(output));
         args.extend(sound_args(&source, output, false));
         args.push(output.to_string());
-        let (messages, stderr) = Messages::new()?;
+        let args = bt709(&args);
+        let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
         let mut command = Process::new(FFMPEG.as_str());
-        command.args(bt709(&args)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(stderr);
+        command.args(&args).stdin(Stdio::piped()).stdout(stdout).stderr(stderr);
         let mut encoder = spawn_safely(&mut command)?;
         let mut pipe = encoder.stdin.take().context("ffmpeg takes no input")?;
         let fed = std::thread::scope(|scope| -> Result<()> {
@@ -295,9 +326,11 @@ fn edit_in_parts(input: &str, output: &str, filters: &str, rate: &str, before: f
             Ok(())
         });
         drop(pipe);
-        if !encoder.wait()?.success() {
-            bail!("ffmpeg failed: {}", messages.read().trim());
+        let succeeded = encoder.wait()?.success();
+        if fed.as_ref().is_err_and(|error| error.is::<OtherFrames>()) {
+            return fed;
         }
+        check_encoded(&args, succeeded, &said.read(), &messages.read(), frames as u64)?;
         fed
     })
 }
@@ -606,7 +639,8 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: f64) -> Result<
     let crop = if zoom > 0.0 { format!(",crop=iw/{0}:ih/{0},scale={1}:{2}", 1.0 + zoom, even(f64::from(width)), even(f64::from(height))) } else { String::new() };
     // It smooths the camera's path over the frames before: after 120 of them a part follows the same path.
     let source = require_picture(input)?;
-    edit_in_parts(input, output, &format!("deshake=rx={search}:ry={search}:edge=mirror{crop},setsar=1"), &source.rate, 120.0 / source.fps.max(1.0))
+    let frames = js_round(source.picture_duration * fraction(&source.rate));
+    edit_in_parts(input, output, &format!("deshake=rx={search}:ry={search}:edge=mirror{crop},setsar=1"), "", &source.rate, frames, 120.0 / source.fps.max(1.0))
 }
 
 /// Where and when a layer shows in `overlay` (x, y: its centre as fractions of the frame; width: fraction of the frame width).
@@ -2565,10 +2599,15 @@ pub fn interpolate(input: &str, output: &str, fps: f64, method: &str) -> Result<
     if !ai {
         // The filter never shows the last frames of a clip (it waits for the ones after them): 4 copies of the last frame
         // follow, and the result is cut to the clip's own length.
-        let length = if source.picture_duration > 0.0 { source.picture_duration } else { source.duration };
+        let mut length = if source.picture_duration > 0.0 { source.picture_duration } else { source.duration };
+        if length <= 0.0 {
+            // A file that does not say (raw H.264): its frames are counted.
+            let counted = run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "default=nk=1:nw=1", input])?;
+            length = counted.lines().next().map_or(0.0, js_number) / source.avg_fps.max(1.0);
+        }
         let frames = js_round(length * fps).max(1.0);
-        let filter = format!("tpad=stop_mode=clone:stop=4,minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,trim=end={}", (frames - 0.5) / fps);
-        edit_in_parts(input, output, &filter, &fps.to_string(), 6.0 / source.fps.max(1.0))?;
+        let filter = format!("tpad=stop_mode=clone:stop=4,minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1");
+        edit_in_parts(input, output, &filter, &format!(",trim=end_frame={frames}"), &fps.to_string(), frames, 6.0 / source.fps.max(1.0))?;
         return answer(json!({ "method": "motion", "fps": fps }));
     }
     let program = asset_program("interpolator", "rife-ncnn-vulkan", "AI interpolation")?;

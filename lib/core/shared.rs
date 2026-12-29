@@ -441,7 +441,8 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 
 /// `ffmpeg` run in a folder (see `run_with`).
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
-    let mut all = strings!["-hide_banner", "-loglevel", "error", "-y"];
+    let mut all = COUNT_FRAMES.map(str::to_string).to_vec();
+    all.extend(strings!["-hide_banner", "-loglevel", "error", "-y"]);
     all.extend(bt709(args));
     // NVIDIA's encoder takes 0.2 s longer to start than x264: too long for a few seconds of video.
     let pixels: f64 = all.windows(2).filter(|pair| pair[0] == "-i").map(|pair| video_facts(&pair[1]).pixels).sum();
@@ -451,14 +452,24 @@ pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
     let result = run_and_listen("ffmpeg", &reading_alpha(&all), &[], cwd);
     // NVIDIA's encoder is busy, or takes no video of this size (under 145x49, over 4096), or something else went wrong in
     // it, whether ffmpeg then failed or not: x264 does it.
-    if result.as_ref().map_or(true, |(_, messages)| messages.contains("_nvenc")) && let Some(args) = without_nvenc(&all) {
-        return run_with("ffmpeg", &reading_alpha(&args), &[], cwd).map(|_| ());
+    let (said, messages) = match without_nvenc(&all) {
+        Some(args) if result.as_ref().map_or(true, |(_, messages)| messages.contains("_nvenc")) => run_and_listen("ffmpeg", &reading_alpha(&args), &[], cwd)?,
+        _ => result?,
+    };
+    // A video with a picture track and nothing in it.
+    if all.last().is_some_and(|output| has_extension(output, VIDEO_FILES)) && written_frames(&String::from_utf8_lossy(&said)) == Some(0) {
+        bail!("ffmpeg failed: no frame of the video came out. {messages}");
     }
-    result.map(|_| ())
+    Ok(())
 }
 
 /// ffmpeg's settings to say on its standard output how many frames it has written (see `check_encoded`).
 pub const COUNT_FRAMES: [&str; 4] = ["-progress", "pipe:1", "-stats_period", "100000"];
+
+// How many frames ffmpeg says it wrote (COUNT_FRAMES). None: it wrote no picture track.
+fn written_frames(said: &str) -> Option<u64> {
+    said.lines().rev().find_map(|line| line.strip_prefix("frame="))?.trim().parse().ok()
+}
 
 /// ffmpeg has ended after encoding `frames` frames with these settings: fails unless every one of them is in the file.
 /// Its exit code is not enough: an encoder can stop early, say why and still end as if all went well.
@@ -468,7 +479,7 @@ pub fn check_encoded(args: &[String], succeeded: bool, said: &str, messages: &st
     if !succeeded {
         bail!("ffmpeg failed: {messages}");
     }
-    let written = said.lines().rev().find_map(|line| line.strip_prefix("frame=")).and_then(|count| count.trim().parse::<u64>().ok()).unwrap_or(0);
+    let written = written_frames(said).unwrap_or(0);
     if written != frames || messages.contains("_nvenc") {
         let encoder = args.windows(2).find(|pair| pair[0] == "-c:v").map_or("the encoder", |pair| pair[1].as_str());
         bail!("ffmpeg failed: {encoder} wrote {written} of {frames} frames. {messages}");
