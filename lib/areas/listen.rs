@@ -944,7 +944,14 @@ fn align_words(words: &[Word], audio: &[f32]) -> Vec<Word> {
         };
     }
     // A spoken word lasts at most 2 s (a longer one is the model stretching it over a pause or music).
-    aligned.into_iter().map(|w| Word { start: round(w.start), end: round(w.end.max(w.start + 0.03).min(w.start + 2.0)), ..w }).collect()
+    let latest = (audio.len() as f64 / 16000.0 - 0.03).max(0.0); // every word starts before the sound ends
+    aligned
+        .into_iter()
+        .map(|w| {
+            let start = w.start.min(latest);
+            Word { start: round(start), end: round(w.end.max(start + 0.03).min(start + 2.0)), ..w }
+        })
+        .collect()
 }
 
 // True if the text ends a sentence (. ? or !).
@@ -2791,8 +2798,10 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
     let mut out = json!({ "file": input, "folder": folder, "duration": round(duration), "wave": wave_file, "loudness": level, "silences": quiet });
     // The beat: every beat time only while the list stays short. The beat tracker carries the pulse on through
     // silence: beats there are left out.
-    // (Where the sounds model hears no music, the beat model is not needed: a pulse in the loudness is found without.)
-    let music = !clap || heard.iter().any(|piece| piece.kind == "music");
+    // The beat model takes a while on a long sound, so it is asked when a fifth or more is music; else a pulse in the
+    // loudness is found without it.
+    let musical: f64 = heard.iter().filter(|piece| piece.kind == "music").map(|piece| piece.end - piece.start).sum();
+    let music = !clap || musical >= 0.2 * duration;
     let beat = if music { beats(input, 0) } else { pulse_beats(input, 4) };
     out["beats"] = match beat {
         Err(error) => json!({ "note": error.to_string() }),

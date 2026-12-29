@@ -590,3 +590,18 @@ fn words_start_and_end_where_the_voice_does_around_a_pause() {
     near(words[bring - 1]["end"].as_f64().unwrap(), length, 0.12);
     near(words[bring]["start"].as_f64().unwrap(), length + 1.5, 0.08);
 }
+
+#[test]
+fn a_word_in_a_very_short_sound_starts_inside_it() {
+    if !has_whisper() || !cfg!(target_os = "macos") {
+        return skip("whisper model not installed (or not macOS)");
+    }
+    let status = std::process::Command::new("say").args(["-o", &file("yes.aiff"), "Yes."]).status().unwrap();
+    assert!(status.success());
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("yes.aiff"), "-t", "0.35", &file("yes.wav")]);
+    ok(&["listen", "transcribe", &file("yes.wav"), &file("yes.json")]);
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("yes.json")).unwrap()).unwrap();
+    for word in saved["words"].as_array().unwrap() {
+        assert!(word["start"].as_f64().unwrap() < 0.34 && word["end"].as_f64().unwrap() <= 0.36, "{word}");
+    }
+}
