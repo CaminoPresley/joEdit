@@ -1253,7 +1253,7 @@ pub struct FrameOptions {
 /// quarter of a second of the video is missing (`seconds` came, `wanted` were expected).
 pub fn check_decoded(seconds: f64, wanted: f64, messages: &str) -> Result<()> {
     if !messages.trim().is_empty() && seconds + 0.25 < wanted {
-        bail!("ffmpeg failed: it read {} of {} seconds of the video. {}", round(seconds), round(wanted), messages.trim());
+        bail!("ffmpeg failed: it read {} of {} seconds of the video. If the file is damaged, {CLI} video convert <file> <new.mp4> keeps what can be read. {}", round(seconds), round(wanted), messages.trim());
     }
     Ok(())
 }
