@@ -48,12 +48,20 @@ pub fn gpu() -> Result<&'static Gpu> {
 
 fn start() -> Result<Gpu> {
     // WGPU_BACKEND=vulkan|metal|dx12 chooses one by hand.
-    let mut options = wgpu::InstanceDescriptor::new_without_display_handle();
-    options.flags = wgpu::InstanceFlags::empty();
-    let instance = wgpu::Instance::new(options.with_env());
+    let find = |backends: wgpu::Backends| {
+        let mut options = wgpu::InstanceDescriptor::new_without_display_handle();
+        options.flags = wgpu::InstanceFlags::empty();
+        options = options.with_env();
+        options.backends &= backends;
+        pollster::block_on(wgpu::Instance::new(options).enumerate_adapters(wgpu::Backends::all()))
+    };
     // The fastest chip that is there: a graphics card before the processor's own graphics, before software. Windows:
     // Vulkan before DirectX for the same chip (its shader compiler ships with the driver and takes any GLSL).
-    let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    // So with a card that has Vulkan, DirectX is not even started: that takes as long as all the rest here.
+    let mut adapters = if cfg!(windows) { find(wgpu::Backends::VULKAN) } else { Vec::new() };
+    if !adapters.iter().any(|adapter| adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu) {
+        adapters = find(wgpu::Backends::all());
+    }
     adapters.retain(|adapter| {
         let use_ = adapter.get_texture_format_features(LIGHT).allowed_usages;
         use_.contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
