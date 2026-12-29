@@ -2275,7 +2275,7 @@ impl Project {
             return None;
         }
         let stats = fs::metadata(file).ok()?;
-        let kept = self.path(&format!(".joedit-cache/words-{}.json", fingerprint(&json!([file, stats.len(), modified_ms(&stats)]))));
+        let kept = self.path(&format!(".joedit-cache/words-{}.json", fingerprint(&json!([file, stats.len(), modified_ms(&stats), listen::hearing_model("")]))));
         if !Path::new(&kept).is_file() {
             make_folder(&kept).ok()?;
             listen::transcribe(file, &kept, "", "").ok()?;

@@ -2988,7 +2988,7 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
     }
     let tracks = speech_tracks(movie);
     let stamps = tracks.iter().map(|t| Ok(json!({ "track": t, "file": file_stamp(&ctx.base, &t.file)? }))).collect::<Result<Vec<Value>>>()?;
-    let recipe = json!({ "sound": fingerprint(fs::read(scene_sound)?), "tracks": stamps, "length": length, "model": options.model, "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
+    let recipe = json!({ "sound": fingerprint(fs::read(scene_sound)?), "tracks": stamps, "length": length, "model": listen::hearing_model(options.model.as_deref().unwrap_or("")), "speakers": options.speakers, "CACHE_VERSION": CACHE_VERSION });
     let transcript = ctx.cache_file(&format!("words-{}.json", fingerprint(json_text(&recipe))));
     if !Path::new(&transcript).exists() {
         let speech = ctx.temp_file("speech.wav");

@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use joedit::areas::listen::hearing_model;
 use joedit::core::shared::{json, probe};
 use regex::Regex;
 use std::fs;
@@ -345,7 +346,7 @@ fn transcribe_finds_the_language_from_the_speech_not_a_noisy_intro() {
     assert!(result["text"].as_str().unwrap().to_lowercase().contains("broken motor"), "{result}");
     // The note says where there was no speech (not "a stretch of 30 s").
     let note = result["note"].as_str().unwrap_or_default();
-    assert!(note.starts_with("No speech in 0-"), "{result}");
+    assert!(note.starts_with("No speech in 0-") || !has_model("speaker-turns"), "{result}"); // (that model tells speech from noise)
 }
 
 #[test]
@@ -601,7 +602,165 @@ fn a_word_in_a_very_short_sound_starts_inside_it() {
     run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("yes.aiff"), "-t", "0.35", &file("yes.wav")]);
     ok(&["listen", "transcribe", &file("yes.wav"), &file("yes.json")]);
     let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("yes.json")).unwrap()).unwrap();
-    for word in saved["words"].as_array().unwrap() {
+    let words = saved["words"].as_array().unwrap();
+    assert!(!words.is_empty(), "{saved}");
+    for word in words {
         assert!(word["start"].as_f64().unwrap() < 0.34 && word["end"].as_f64().unwrap() <= 0.36, "{word}");
     }
+}
+
+// Clicks that die away in 30 ms, at a steady tempo.
+fn clicks(name: &str, bpm: f64, seconds: f64) -> String {
+    let every = 60.0 / bpm;
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc='0.7*sin(2*PI*1400*mod(t,{every}))*exp(-mod(t,{every})*100)*lt(mod(t,{every}),0.03)':s=16000:d={seconds}"), &file(name)]);
+    file(name)
+}
+
+#[test]
+fn beats_of_bare_clicks_are_the_clicks_themselves() {
+    for (bpm, count) in [(60.0, 20), (90.0, 30), (180.0, 60)] {
+        let result = ok_json(&["listen", "beats", &clicks(&format!("clicks{bpm}.wav"), bpm, 20.0)]);
+        near(result["bpm"].as_f64().unwrap(), bpm, 0.3);
+        let beats: Vec<f64> = result["beats"].as_array().unwrap().iter().map(|t| t.as_f64().unwrap()).collect();
+        assert!((count - 1..=count).contains(&beats.len()), "{result}"); // (the last click may be too near the end to be heard as a beat)
+        assert!(beats.iter().all(|t| *t < 20.0 && (t - (t * bpm / 60.0).round() * 60.0 / bpm).abs() < 0.05), "{result}");
+    }
+}
+
+#[test]
+fn beats_follows_a_waltz_with_drums() {
+    if !has_asset("instruments") {
+        return skip("instruments asset not installed");
+    }
+    // 132 BPM: bass and chords, with a kick on one and a snare on two and three.
+    let mut notes = Vec::new();
+    for bar in 0..12 {
+        let (at, root) = (bar * 3, [48, 45, 41, 43][bar % 4]);
+        notes.extend([serde_json::json!([root - 12, at, 1, 105]), serde_json::json!([root + 28, at, 2, 95]), serde_json::json!([root + 26, at + 2, 1, 80])]);
+        for beat in [1, 2] {
+            notes.extend([12, 16, 19].map(|step| serde_json::json!([root + step, at + beat, 0.5, 70])));
+        }
+    }
+    let drums: Vec<_> = (0..36).map(|beat| serde_json::json!([if beat % 3 == 0 { 36 } else { 38 }, beat, 0.25, 105])).collect();
+    let score = serde_json::json!({ "tempo": 132, "beatsPerBar": 3, "tracks": [{ "instrument": "piano", "notes": notes }, { "instrument": "drums", "notes": drums }] });
+    fs::write(file("drum-waltz.json"), score.to_string()).unwrap();
+    ok(&["music", "compose", &file("drum-waltz.json"), &file("drum-waltz.wav")]);
+    let result = ok_json(&["listen", "beats", &file("drum-waltz.wav")]);
+    near(result["bpm"].as_f64().unwrap(), 132.0, 1.0);
+    let beats = result["beats"].as_array().unwrap();
+    near(beats[1].as_f64().unwrap() - beats[0].as_f64().unwrap(), 60.0 / 132.0, 0.03);
+}
+
+#[test]
+fn of_several_sound_tracks_the_one_a_player_takes_is_heard() {
+    // A silent first track, and a tone in the second, which is the default one.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:d=4", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=4", "-f", "lavfi", "-i", "sine=f=440:d=4",
+        "-map", "0", "-map", "1", "-map", "2", "-disposition:a:0", "0", "-disposition:a:1", "default", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", &file("two-tracks.mp4"),
+    ]);
+    let energy = ok_json(&["listen", "energy", &file("two-tracks.mp4"), "--every", "1"]);
+    assert!(energy["full"][1].as_f64().unwrap() > -40.0, "{energy}");
+    assert_eq!(ok_json(&["listen", "silences", &file("two-tracks.mp4")])["count"], 0);
+    let heard = ok_json(&["listen", "hear", &file("two-tracks.mp4"), "--output", &file("heard-two-tracks")]);
+    assert_eq!(heard["shares"]["silence"], 0, "{heard}");
+    // The picture of the wave shows the tone too: it is blue away from the middle line.
+    let wave = image::open(heard["wave"].as_str().unwrap()).unwrap().to_rgb8();
+    let [_, _, blue] = wave.get_pixel(wave.width() / 2, 120 + 6).0;
+    assert!(blue > 150, "{blue}");
+}
+
+#[test]
+fn hear_takes_a_healthy_sound_of_a_twentieth_of_a_second() {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:r=16000:d=0.05", &file("twentieth.wav")]);
+    let heard = ok_json(&["listen", "hear", &file("twentieth.wav"), "--output", &file("heard-twentieth")]);
+    near(heard["duration"].as_f64().unwrap(), 0.05, 0.001);
+}
+
+#[test]
+fn loud_noise_with_a_gap_at_any_sample_is_heard() {
+    if !has_model("speech") {
+        return skip("speech model not installed");
+    }
+    // The parts it is heard in meet at a sample that is no round number of seconds.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=c=pink:a=0.1:d=32:r=16000:seed=343", "-af", "aeval='if(between(n,255360,258559),0,val(0))'", &file("noise-gap.wav"),
+    ]);
+    let result = ok_json(&["listen", "transcribe", &file("noise-gap.wav"), &file("noise-gap.json"), "--language", "en"]);
+    assert_eq!(result["words"], 0, "{result}");
+}
+
+#[test]
+fn languages_without_spaces_get_short_timed_phrases_and_the_right_model() {
+    if !has_whisper() || !cfg!(target_os = "macos") {
+        return skip("whisper model not installed (or not macOS)");
+    }
+    let text = "今日はいい天気ですね。明日は友達と一緒に電車で京都に行きます。駅で待っています。";
+    let status = std::process::Command::new("say").args(["-v", "Kyoko", "-o", &file("kyoko.aiff"), text]).status().unwrap();
+    if !status.success() {
+        return skip("no Japanese voice");
+    }
+    let length = probe(&file("kyoko.aiff")).unwrap().duration();
+    ok(&["listen", "transcribe", &file("kyoko.aiff"), &file("kyoko.json"), "--language", "ja"]);
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("kyoko.json")).unwrap()).unwrap();
+    let words = saved["words"].as_array().unwrap();
+    assert!(words.len() >= 6, "{saved}");
+    assert!(words.iter().all(|w| w["word"].as_str().unwrap().chars().count() <= 10), "{saved}");
+    assert!(words.last().unwrap()["end"].as_f64().unwrap() > length - 1.5, "{saved}");
+    assert!(!saved["text"].as_str().unwrap().contains(' '), "{saved}");
+    assert!(saved["segments"].as_array().unwrap().len() >= 2, "{saved}"); // (it may write "、" between the first two)
+    // Subtitles go to the end too.
+    ok(&["listen", "transcribe", &file("kyoko.aiff"), &file("kyoko.srt"), "--language", "ja"]);
+    assert!(fs::read_to_string(file("kyoko.srt")).unwrap().contains("駅"));
+    if has_model("speech") {
+        let refused = cli(&["listen", "transcribe", &file("kyoko.aiff"), &file("kyoko2.json"), "--language", "ja", "--model", "speech"]);
+        assert_eq!(refused.code, 1);
+        assert!(refused.stderr.contains("japanese") && refused.stderr.contains("--model turbo"), "{}", refused.stderr);
+    }
+}
+
+#[test]
+fn the_caches_of_heard_words_know_which_model_hears() {
+    // Films and movies put this name into the key of the words they keep.
+    let usual = hearing_model("");
+    assert_eq!(usual, if has_model("speech") { "speech" } else { "base" });
+    assert_eq!(hearing_model("auto"), usual);
+    assert_eq!(hearing_model("turbo"), "turbo");
+}
+
+#[test]
+fn the_times_of_fast_short_words_only_rise() {
+    if !has_model("speech") || !cfg!(target_os = "macos") {
+        return skip("speech model not installed (or not macOS)");
+    }
+    let text = "Wait. No, I did. It was, oh, a long time ago. He said so. She did it. I, um, saw it. We go. You know it. It is. So be it. To be or not to be, that is it.";
+    let status = std::process::Command::new("say").args(["-v", "Moira", "-r", "260", "-o", &file("moira.aiff"), text]).status().unwrap();
+    if !status.success() {
+        return skip("no voice Moira");
+    }
+    ok(&["listen", "transcribe", &file("moira.aiff"), &file("moira.json"), "--language", "en"]);
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("moira.json")).unwrap()).unwrap();
+    let times: Vec<[f64; 2]> = saved["words"].as_array().unwrap().iter().map(|w| [w["start"].as_f64().unwrap(), w["end"].as_f64().unwrap()]).collect();
+    assert!(times.len() > 30, "{saved}");
+    assert!(times.iter().all(|[start, end]| start < end) && times.windows(2).all(|w| w[0][1] <= w[1][0]), "{saved}");
+}
+
+#[test]
+fn speech_that_the_speech_model_writes_nothing_for_is_heard_again() {
+    if !has_model("speech") || !has_model("speaker-turns") || !has_whisper() || !cfg!(target_os = "macos") {
+        return skip("speech, speaker-turns or whisper model not installed (or not macOS)");
+    }
+    // English, then six seconds of Korean, which the speech model leaves out, then English.
+    let speak = |voice: &str, text: &str, name: &str| std::process::Command::new("say").args(["-v", voice, "-o", &file(name), text]).status().unwrap().success();
+    let english = "Okay, welcome back to the channel. Today we are going to fix a broken motor.";
+    if !speak("Samantha", english, "lost-a.aiff") || !speak("Yuna", "오늘은 날씨가 좋네요. 내일은 친구와 함께 기차로 부산에 갑니다. 역에서 기다리고 있어요.", "lost-b.aiff") {
+        return skip("no Korean voice");
+    }
+    let join = "[0]aresample=16000[a];[1]aresample=16000[b];[2]aresample=16000[c];[a][b][c]concat=n=3:v=0:a=1";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("lost-a.aiff"), "-i", &file("lost-b.aiff"), "-i", &file("lost-a.aiff"), "-filter_complex", join, "-ac", "1", &file("lost.wav")]);
+    let [from, to] = [0.0, probe(&file("lost-b.aiff")).unwrap().duration()].map(|t| t + probe(&file("lost-a.aiff")).unwrap().duration());
+    let result = ok_json(&["listen", "transcribe", &file("lost.wav"), &file("lost.json"), "--language", "en"]);
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("lost.json")).unwrap()).unwrap();
+    // It is written down, or the answer says that somebody speaks there.
+    let written = saved["words"].as_array().unwrap().iter().any(|w| (from + 1.0..to - 1.0).contains(&w["start"].as_f64().unwrap()));
+    assert!(written || result["note"].as_str().unwrap_or("").contains("Somebody speaks"), "{result}");
 }

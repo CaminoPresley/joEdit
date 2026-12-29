@@ -18,13 +18,23 @@ use tokenizers::Tokenizer;
 
 // ---------- Pictures of sound ----------
 
+// The sound track of a file that ffmpeg takes by itself, as every measurement here does: the one the file plays by
+// default, else the one with the most channels (the first of equals).
+fn heard_track(input: &str) -> Result<u32> {
+    let data = probe(input)?;
+    let tracks = data.streams.iter().filter(|stream| stream.codec_type == "audio").rev();
+    Ok(tracks.max_by_key(|stream| (stream.disposition.default, stream.channels)).map_or(0, |stream| stream.index))
+}
+
 /// Waveform picture with a time ruler underneath. Loud parts are tall, silence is flat.
 pub fn wave(input: &str, output: &str, width: u32, height: u32) -> Result<()> {
     sound::info(input)?; // a clear message when there is no sound
     let duration = length_of(input)?;
     with_temp_dir(|folder| {
         let plain = file_in(folder, "wave.png");
-        let filter = format!("aformat=channel_layouts=mono,showwavespic=s={width}x{height}:colors=0x4FC3F7");
+        // From the start of the file to its end. (The picture needs more samples than columns: a very short sound gets them.)
+        let finer = if duration > 0.0 && duration < 1.0 { format!("aresample={},", (f64::from(width) * 4.0 / duration).ceil()) } else { String::new() };
+        let filter = format!("[0:{}]{FROM_THE_START},{finer}apad=whole_dur={duration},aformat=channel_layouts=mono,showwavespic=s={width}x{height}:colors=0x4FC3F7", heard_track(input)?);
         ffmpeg(&strings!["-i", input, "-filter_complex", filter, "-frames:v", "1", plain])?;
         // The wave on a dark background, with time labels at the start, 1/4, 1/2, 3/4 and end.
         let mut surface = new_surface(width, height + 24)?;
@@ -54,7 +64,8 @@ pub fn wave(input: &str, output: &str, width: u32, height: u32) -> Result<()> {
 /// instead of the bottom few rows.
 pub fn spectrum(input: &str, output: &str) -> Result<()> {
     sound::info(input)?; // fails early with a clear message if there is no sound
-    ffmpeg(&strings!["-i", input, "-lavfi", "showspectrumpic=s=1200x400:legend=1:fscale=log:mode=combined:color=intensity", "-frames:v", "1", output])
+    let filter = format!("[0:{}]{FROM_THE_START},showspectrumpic=s=1200x400:legend=1:fscale=log:mode=combined:color=intensity", heard_track(input)?);
+    ffmpeg(&strings!["-i", input, "-lavfi", filter, "-frames:v", "1", output])
 }
 
 // ---------- Numbers about sound ----------
@@ -394,6 +405,7 @@ fn heard_beats(input: &str) -> Result<HeardBeats> {
     let window = hann_window(1024);
     let mut reader = MonoReader::open(input, 22050, 0.0, None)?;
     let (mut sound, mut first) = (Vec::new(), 0); // the sound from frame `first` on
+    let length; // seconds
     let (mut beat, mut down) = (Vec::new(), Vec::new()); // for every frame: is there a beat, the first of a bar (over 0 = yes)
     loop {
         let wanted = PART * FRAME - sound.len();
@@ -407,6 +419,7 @@ fn heard_beats(input: &str) -> Result<HeardBeats> {
         beat.extend_from_slice(&output_numbers(&heard[0])?.1[from.min(to)..to]);
         down.extend_from_slice(&output_numbers(&heard[1])?.1[from.min(to)..to]);
         if !more {
+            length = (first * FRAME + sound.len()) as f64 / 22050.0;
             break;
         }
         sound.drain(..(PART - 2 * EDGE) * FRAME);
@@ -423,7 +436,7 @@ fn heard_beats(input: &str) -> Result<HeardBeats> {
                 found.push(f);
             }
         }
-        found.into_iter().map(|f| f as f64 / 50.0).collect()
+        found.into_iter().map(|f| f as f64 / 50.0).filter(|time| *time < length).collect()
     };
     let sure = |beats: &[f64]| beats.iter().map(|t| 1.0 / (1.0 + f64::from(-beat[(t * 50.0).round() as usize]).exp())).sum::<f64>() / beats.len().max(1) as f64;
     // Only where beats follow each other and are clear: in speech and noise it hears one now and then, and is unsure.
@@ -461,10 +474,26 @@ fn steady_grid(beats: &[f64]) -> Option<(Vec<f64>, f64)> {
 /// Find the beat. beats_per_bar: 0 to hear it (needs the beats model, else 4), or 4 for most music, 3 for a waltz.
 /// Use the times to cut video on the beat, and the downbeats (the first beat of every bar) for the big cuts.
 pub fn beats(input: &str, beats_per_bar: u32) -> Result<Beats> {
+    let pulse = pulse_beats(input, if beats_per_bar == 0 { 4 } else { beats_per_bar });
     if is_model_installed("beats") {
         let HeardBeats { beats: heard, bars, down, sure } = heard_beats(input)?;
         if !heard.is_empty() {
-            let steady = steady_grid(&heard);
+            let mut steady = steady_grid(&heard);
+            if let Ok(pulse) = &pulse {
+                // The model knows music. In bare clicks it hears half or twice the tempo, while the loudness, which is all
+                // there is to them, repeats very clearly (0.58 to 0.92; of 80 songs one was over 0.55, and there both agreed).
+                let agrees = steady.as_ref().is_some_and(|(_, length)| (60.0 / length / pulse.bpm - 1.0).abs() < 0.03);
+                if pulse.confidence >= 0.55 && !agrees {
+                    return Ok(pulse.clone());
+                }
+                // It can also lose its way: beats that come and go while the loudness keeps a steady pulse.
+                let steps: Vec<f64> = heard.windows(2).map(|pair| pair[1] - pair[0]).collect();
+                let mean = steps.iter().sum::<f64>() / steps.len() as f64;
+                let uneven = (steps.iter().map(|step| (step - mean).powi(2)).sum::<f64>() / steps.len() as f64).sqrt() / mean;
+                if uneven > 0.4 && pulse.confidence >= 0.2 && pulse.tempo.is_empty() {
+                    steady = Some((pulse.beats.clone(), 60.0 / pulse.bpm));
+                }
+            }
             let (times, length) = steady.clone().unwrap_or_else(|| (heard.clone(), beat_length(&heard)));
             let mut downbeats: Vec<f64> = if beats_per_bar == 0 {
                 let nearby = |bar: &&f64| times.iter().any(|t| (t - **bar).abs() <= 0.1);
@@ -504,7 +533,7 @@ pub fn beats(input: &str, beats_per_bar: u32) -> Result<Beats> {
         }
     }
     // Not music the model knows, such as a click track: a steady pulse in the loudness is a beat too.
-    pulse_beats(input, if beats_per_bar == 0 { 4 } else { beats_per_bar })
+    pulse
 }
 
 // The beat from how the loudness repeats.
@@ -720,7 +749,8 @@ pub struct Transcript {
     pub segments: Vec<Segment>,
 }
 
-/// The sound of a file as mono numbers, read a part at a time, so an hour of it never has to sit in memory whole.
+/// The sound of a file as mono numbers, read a part at a time, so an hour of it never has to sit in memory whole. Of
+/// several sound tracks it is the one ffmpeg takes by itself (see `heard_track`).
 /// Time 0 is where the file starts: a sound track that begins later than the picture has silence before it, and so do
 /// holes in the track. Times found in these numbers are times in the file.
 pub struct MonoReader {
@@ -742,7 +772,7 @@ impl MonoReader {
         if let Some(to) = to {
             args.extend(strings!["-t", (to - from).max(0.01)]);
         }
-        args.extend(strings!["-map", "0:a:0", "-af", FROM_THE_START, "-ac", "1", "-ar", rate, "-f", "f32le", "-"]);
+        args.extend(strings!["-vn", "-af", FROM_THE_START, "-ac", "1", "-ar", rate, "-f", "f32le", "-"]);
         let (messages, stderr) = Messages::new()?;
         let mut command = std::process::Command::new(FFMPEG.as_str());
         command.args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(stderr);
@@ -943,33 +973,65 @@ fn align_words(words: &[Word], audio: &[f32]) -> Vec<Word> {
             _ => words[k].end,
         };
     }
-    // A spoken word lasts at most 2 s (a longer one is the model stretching it over a pause or music).
-    let latest = (audio.len() as f64 / 16000.0 - 0.03).max(0.0); // every word starts before the sound ends
-    aligned
-        .into_iter()
-        .map(|w| {
-            let start = w.start.min(latest);
-            Word { start: round(start), end: round(w.end.max(start + 0.03).min(start + 2.0)), ..w }
-        })
-        .collect()
+    in_order(aligned, audio.len() as f64 / 16000.0)
+}
+
+// Words whose times only go forward: each starts after the one before it and ends by the start of the next, the last
+// before the sound ends (`length` seconds).
+fn in_order(mut words: Vec<Word>, length: f64) -> Vec<Word> {
+    const LEAST: f64 = 0.03; // seconds a word takes at least
+    let mut before = f64::NEG_INFINITY;
+    for word in &mut words {
+        word.start = word.start.max(before + LEAST);
+        before = word.start;
+    }
+    let mut after = length;
+    for word in words.iter_mut().rev() {
+        word.start = word.start.min(after - LEAST).max(0.0);
+        // A spoken word lasts at most 2 s (a longer one is the model stretching it over a pause or music).
+        word.end = word.end.max(word.start + LEAST).min(word.start + 2.0).min(after);
+        after = word.start;
+        (word.start, word.end) = (round(word.start), round(word.end));
+    }
+    words
 }
 
 // True if the text ends a sentence (. ? or !).
 fn ends_sentence(text: &str) -> bool {
-    text.ends_with(['.', '?', '!'])
+    text.ends_with(['.', '?', '!', '。', '？', '！', '।'])
+}
+
+// Chinese and Japanese characters: as wide as two letters.
+fn is_wide(letter: char) -> bool {
+    matches!(letter, '\u{3000}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
+}
+
+// Letters of languages that write no spaces between words: Chinese, Japanese, Thai, Lao and Burmese.
+fn is_spaceless(letter: char) -> bool {
+    is_wide(letter) || matches!(letter, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}')
+}
+
+/// Words as text: a space between them, but none inside Chinese, Japanese, Thai, Lao and Burmese.
+pub fn joined(words: &[Word]) -> String {
+    let mut text = String::new();
+    for word in words {
+        if !text.is_empty() && !(text.ends_with(is_spaceless) && word.word.starts_with(is_spaceless)) {
+            text.push(' ');
+        }
+        text += &word.word;
+    }
+    text
 }
 
 /// Group words into sentences (a transcript's segments): a new one after . ? ! or a pause longer than 0.8 s.
 pub fn sentences(words: &[Word]) -> Vec<Segment> {
     let mut segments = Vec::new();
-    let mut current: Vec<&Word> = Vec::new();
+    let mut first = 0;
     for (n, word) in words.iter().enumerate() {
-        current.push(word);
         let next = words.get(n + 1);
-        if next.is_none_or(|next| ends_sentence(&word.word) || next.start - word.end > 0.8 || current.len() >= 30) {
-            let text = current.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ");
-            segments.push(Segment { start: current[0].start, end: word.end, text });
-            current.clear();
+        if next.is_none_or(|next| ends_sentence(&word.word) || next.start - word.end > 0.8 || n + 1 - first >= 30) {
+            segments.push(Segment { start: words[first].start, end: word.end, text: joined(&words[first..=n]) });
+            first = n + 1;
         }
     }
     segments
@@ -995,13 +1057,9 @@ pub struct Cue {
     pub lines: Vec<String>,
 }
 
-// Words joined with spaces, and their length like JavaScript's .length (an emoji counts 2).
-fn joined(words: &[Word]) -> String {
-    words.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ")
-}
-
+// How long a text is on screen, in letters (an emoji and a Chinese character count 2).
 fn text_length(text: &str) -> usize {
-    text.encode_utf16().count()
+    text.chars().map(|letter| if is_wide(letter) { 2 } else { letter.len_utf16() }).sum()
 }
 
 /// Subtitles the way broadcasters make them: up to two lines of `max_chars`, at most 7 s each, broken at sentence
@@ -1012,7 +1070,7 @@ pub fn subtitle_cues(words: &[Word], max_chars: usize) -> Vec<Cue> {
     let max_chars = max_chars.max(8);
     let limit = max_chars * 2;
     let pause = |a: &Word, b: &Word| b.start - a.end;
-    let soft_end = |w: &Word| w.word.ends_with([',', ';', ':', '—', '–']);
+    let soft_end = |w: &Word| w.word.ends_with([',', ';', ':', '—', '–', '、', '，']);
     // 1. Groups: a new one after a sentence end or a pause over 0.6 s; a full one breaks at its best point.
     let mut groups: Vec<Vec<Word>> = Vec::new();
     let mut current: Vec<Word> = Vec::new();
@@ -1168,10 +1226,9 @@ pub struct Transcribed {
 /// Speech to text with the time of every word. output: words.json, a .srt/.vtt subtitle file or plain .txt.
 /// model: "" or "auto" for the best one here (the speech model for its 25 languages, else Whisper base), "speech", or a
 /// Whisper size: tiny, base, small or turbo (bigger = better but slower). language: a code or name ("fr", "french"), or
-/// "" to find it. Music, tones and noise give no words.
+/// "" to find it. Music, tones and noise give no words. Speech that no model could write down is named in the note.
 pub fn transcribe(input: &str, output: &str, model: &str, language: &str) -> Result<Transcribed> {
-    let audio = mono_samples(input, 16000, 0.0, None)?;
-    let transcript = words_in(&audio, model, language)?;
+    let Heard { transcript, unwritten, wordless } = words_of(input, model, language)?;
     // A .srt or .vtt output is a subtitle file, .txt is the plain text; anything else gets the full transcript as JSON,
     // with the length of what was heard (`duration`), so a transcript of another (or an uncut) version is noticed.
     let format = subtitle_format(output);
@@ -1184,15 +1241,19 @@ pub fn transcribe(input: &str, output: &str, model: &str, language: &str) -> Res
     };
     std::fs::write(output, contents)?;
     let preview = if transcript.text.chars().count() > 200 { format!("{}...", transcript.text.chars().take(200).collect::<String>()) } else { transcript.text.clone() };
-    let wordless = wordless_stretches(&transcript.words, &audio);
-    let note = if transcript.words.is_empty() {
-        Some("No speech was found (music, tones, noise or silence).".to_string())
+    let list = |stretches: &[[f64; 2]]| stretches.iter().map(|[from, to]| format!("{}-{} s", round_to(*from, 1), round_to(*to, 1))).collect::<Vec<_>>().join(", ");
+    let mut notes = Vec::new();
+    if !unwritten.is_empty() {
+        notes.push(format!("Somebody speaks in {}, but no words could be made out: listen there yourself, or try --model turbo.", list(&unwritten)));
+    }
+    if transcript.words.is_empty() && unwritten.is_empty() {
+        notes.push("No speech was found (music, tones, noise or silence).".to_string());
     } else if !wordless.is_empty() {
-        let stretches: Vec<String> = wordless.iter().map(|[from, to]| format!("{}-{} s", round_to(*from, 1), round_to(*to, 1))).collect();
-        Some(format!("No speech in {} (music or noise there was left out).", stretches.join(", ")))
-    } else {
-        None
-    };
+        // (Only the model that hears voices can say that it was no speech.)
+        let checked = is_model_installed("speaker-turns");
+        notes.push(if checked { format!("No speech in {} (music or noise there was left out).", list(&wordless)) } else { format!("No words in {} (music or noise, or speech that was missed).", list(&wordless)) });
+    }
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
     Ok(Transcribed { language: transcript.language, words: transcript.words.len(), text: preview, note })
 }
 
@@ -1215,8 +1276,27 @@ fn sound_end(input: &str) -> Result<f64> {
     }
 }
 
-// The words in a sound (16 kHz), by the best model for it (see `transcribe`).
-fn words_in(audio: &[f32], model: &str, language: &str) -> Result<Transcript> {
+/// The model `transcribe` hears with when it is asked for this one: part of the key wherever words are kept in a cache.
+pub fn hearing_model(model: &str) -> &str {
+    match model {
+        "" | "auto" if is_model_installed("speech") => "speech",
+        "" | "auto" => "base",
+        model => model,
+    }
+}
+
+// What the speech models hear in a sound.
+struct Heard {
+    transcript: Transcript,
+    unwritten: Vec<[f64; 2]>, // where somebody speaks without a word written down: [start, end] in seconds
+    wordless: Vec<[f64; 2]>,  // 10 seconds or more of sound that is no speech
+}
+
+// The words in a sound, by the best model for it (see `transcribe`). It is heard in sections of up to 10 minutes, each
+// cut where it is quietest, so a long recording never sits in memory whole.
+fn words_of(input: &str, model: &str, language: &str) -> Result<Heard> {
+    const SECTION: usize = 600 * 16000;
+    const SEARCH: usize = 60 * 16000; // the cut is in the last half of this
     let best = matches!(model, "" | "auto");
     if model == "speech" || (best && !is_model_installed("whisper")) {
         require_model("speech")?; // Whisper comes with it
@@ -1224,31 +1304,88 @@ fn words_in(audio: &[f32], model: &str, language: &str) -> Result<Transcript> {
     let speech = model == "speech" || (best && is_model_installed("speech"));
     let size = if best || speech { "base" } else { model };
     let given = if language.is_empty() { None } else { Some(whisper_language_code(language)?) };
-    // Whisper says which language it is (Parakeet does not); it is not needed when that is known.
-    let (spoken, sure) = match given {
-        Some(code) => (code, 1.0),
-        None => whisper(size)?.detect_language(audio)?,
-    };
-    // A language nobody is sure of is mostly no speech at all: there the speech model stays quiet and Whisper invents.
-    let words = if speech && (SPEECH_LANGUAGES.contains(&spoken.as_str()) || sure < 0.3 || model == "speech") {
-        // Whisper takes as much memory as the speech model, and its work is done.
-        forget_model("whisper:base", "whisper");
-        speech_model()?.words(audio)?
-    } else {
-        whisper(size)?.words(audio, &spoken)?
-    };
-    let words = align_words(&words, audio);
-    let text = words.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ");
-    Ok(Transcript { language: spoken, text, segments: sentences(&words), words })
+    let (mut spoken, mut sure) = (given.clone().unwrap_or_default(), if given.is_some() { 1.0 } else { -1.0 });
+    let mut reader = MonoReader::open(input, 16000, 0.0, None)?;
+    let (mut sound, mut from) = (Vec::new(), 0); // the section, and its first sample
+    let mut words: Vec<Word> = Vec::new();
+    let (mut again, mut wordless) = (Vec::new(), Vec::new()); // stretches of speech without words, with their sound
+    loop {
+        let wanted = SECTION - sound.len();
+        let more = reader.read(&mut sound, wanted)? == wanted;
+        let end = if more { SECTION - SEARCH + quietest_cut(&sound[SECTION - SEARCH..]) } else { sound.len() };
+        let part = &sound[..end];
+        // Whisper says which language it is (Parakeet does not). A language nobody is sure of is mostly no speech at
+        // all: there the speech model stays quiet and Whisper invents, and the next section is asked again.
+        if sure < 0.3 {
+            let (language, how_sure) = whisper(size)?.detect_language(part)?;
+            if how_sure > sure {
+                (spoken, sure) = (language, how_sure);
+            }
+        }
+        let known = SPEECH_LANGUAGES.contains(&spoken.as_str());
+        if model == "speech" && !known && sure >= 0.3 {
+            bail!("The speech model does not know {}: it would write nonsense. Leave --model out (Whisper hears it then), or take the best Whisper: --model turbo", language_name(&spoken).unwrap_or(&spoken));
+        }
+        let heard = if speech && (known || sure < 0.3) {
+            // Whisper takes as much memory as the speech model, and its work is done.
+            forget_model("whisper:base", "whisper");
+            speech_model()?.words(part)?
+        } else {
+            whisper(size)?.words(part, &spoken)?
+        };
+        let heard = align_words(&heard, part);
+        let start = from as f64 / 16000.0;
+        for (first, last) in wordless_stretches(&heard, part) {
+            let stretch = [start + first as f64 / 16000.0, start + last as f64 / 16000.0];
+            match speech_in(&part[first..last])? {
+                Some(seconds) if seconds >= 1.0 => again.push((stretch, seconds, part[first..last].to_vec())),
+                _ if last - first >= 10 * 16000 => wordless.push(stretch),
+                _ => {}
+            }
+        }
+        words.extend(heard.into_iter().map(|word| Word { start: round(word.start + start), end: round(word.end + start), ..word }));
+        if !more {
+            break;
+        }
+        sound.drain(..end);
+        from += end;
+    }
+    // Now and then a model writes nothing for seconds of clear speech. Whisper hears those once more by themselves.
+    if speech && !again.is_empty() {
+        forget_model("speech", "speech");
+    }
+    let mut unwritten = Vec::new();
+    for ([start, end], seconds, sound) in again {
+        let heard = align_words(&whisper(size)?.words(&sound, &spoken)?, &sound);
+        if heard.is_empty() && seconds >= 2.0 {
+            unwritten.push([start, end]);
+        }
+        words.extend(heard.into_iter().map(|word| Word { start: round(word.start + start), end: round(word.end + start), ..word }));
+    }
+    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    Ok(Heard { transcript: Transcript { language: spoken, text: joined(&words), segments: sentences(&words), words }, unwritten, wordless })
 }
 
-// Stretches of 10 seconds or more with sound but without words (music, noise): [start, end] in seconds.
-fn wordless_stretches(words: &[Word], audio: &[f32]) -> Vec<[f64; 2]> {
-    let length = audio.len() as f64 / 16000.0;
-    let starts = std::iter::once(0.0).chain(words.iter().map(|w| w.end));
-    let ends = words.iter().map(|w| w.start).chain(std::iter::once(length));
-    let at = |seconds: f64| ((seconds * 16000.0) as usize).min(audio.len());
-    starts.zip(ends).filter(|(from, to)| to - from >= 10.0 && loudest(&audio[at(*from)..at(*to)]) >= SILENT).map(|(from, to)| [from, to]).collect()
+// Stretches of 2 seconds or more with sound but without words: (first, last) sample of a sound at 16 kHz.
+fn wordless_stretches(words: &[Word], audio: &[f32]) -> Vec<(usize, usize)> {
+    let sample = |seconds: f64| ((seconds * 16000.0).round() as usize).min(audio.len());
+    let edges: Vec<usize> = std::iter::once(0).chain(words.iter().flat_map(|w| [sample(w.start), sample(w.end)])).chain(std::iter::once(audio.len())).collect();
+    edges.chunks(2).map(|gap| (gap[0], gap[1])).filter(|(first, last)| *last >= first + 32000 && loudest(&audio[*first..*last]) >= SILENT).collect()
+}
+
+// How many seconds somebody speaks in a sound (16 kHz). None without the model that hears that.
+fn speech_in(audio: &[f32]) -> Result<Option<f64>> {
+    if !is_model_installed("speaker-turns") {
+        return Ok(None);
+    }
+    let model = onnx_model("speaker-turns", "onnx/model.onnx")?;
+    let mut seconds = 0.0;
+    for part in audio.chunks(VOICE_WINDOW) {
+        let turns = voices_in(&model, part)?;
+        let spoken = turns.iter().take(turns.len() * part.len() / VOICE_WINDOW).filter(|voices| voices.contains(&true)).count();
+        seconds += spoken as f64 / turns.len() as f64 * 10.0;
+    }
+    Ok(Some(seconds))
 }
 
 // ---------- The speech model (NVIDIA Parakeet) ----------
@@ -1338,7 +1475,16 @@ impl SpeechModel {
             let (piece, forward, sure) = {
                 let (_, scores) = output_numbers(&outputs["outputs"])?;
                 let best = |scores: &[f32]| (0..scores.len()).fold(0, |best, n| if scores[n] > scores[best] { n } else { best });
-                let piece = best(&scores[..=nothing]);
+                let mut piece = best(&scores[..=nothing]);
+                // A quick "a", "the" or "are" sounds like "uh": where a word has a chance of one in ten, it is the word.
+                // ("uh" is what gets cut, and a word cut is worse than an "uh" left in.)
+                if self.vocabulary[piece] == "▁uh" {
+                    let is_word = |n: &usize| self.vocabulary[*n].starts_with('▁') && !["▁uh", "▁um", "▁ah", "▁er", "▁em", "▁oh", "▁u"].contains(&self.vocabulary[*n].to_lowercase().as_str());
+                    let word = (0..nothing).filter(is_word).max_by(|a, b| scores[*a].total_cmp(&scores[*b])).unwrap_or(piece);
+                    if f64::from(scores[word] - scores[piece]).exp() >= 0.12 {
+                        piece = word;
+                    }
+                }
                 let sure = if piece == nothing { 0.0 } else { 1.0 / scores[..=nothing].iter().map(|v| f64::from(v - scores[piece]).exp()).sum::<f64>() };
                 (piece, best(&scores[nothing + 1..]), sure) // forward: how many rows to go on, 0 to 4
             };
@@ -1367,9 +1513,8 @@ impl SpeechModel {
 
     // The words between two samples of a sound, heard at most `longest` samples at a time, and how sure each is. Now and
     // then the model writes nothing for seconds of clear speech, and hears it when it gets that stretch by itself: so
-    // every stretch that is loud but wordless is heard again, in parts of half the length.
+    // every stretch where somebody speaks but no words came out is heard again, in parts of half the length, down to 5 s.
     fn words_between(&self, audio: &[f32], start: usize, end: usize, longest: usize) -> Result<Vec<(Word, f64)>> {
-        const WORDLESS: f64 = 2.5; // seconds
         const SURE: f64 = 0.6; // what is heard the second time: speech is about 0.9 on average, words made up from noise under 0.5
         let seconds = |sample: usize| sample as f64 / 16000.0;
         let mut found = Vec::new();
@@ -1400,16 +1545,12 @@ impl SpeechModel {
                 }
             }
             words.retain(|(word, _)| !word.word.is_empty());
-            // (A stretch that stays wordless when heard again is music or noise: once more would not help.)
-            if longest > 5 * 16000 && (longest == 20 * 16000 || !words.is_empty()) {
-                let levels: Vec<f64> = part.chunks(1600).map(loudest).collect();
-                let loud = (0.1 * levels.iter().copied().fold(0.0, f64::max)).max(SILENT);
-                let edges: Vec<f64> = std::iter::once(seconds(from)).chain(words.iter().flat_map(|(word, _)| [word.start, word.end])).chain(std::iter::once(seconds(to))).collect();
-                for gap in edges.chunks(2).filter(|gap| gap[1] - gap[0] >= WORDLESS) {
-                    let (first, last) = ((gap[0] * 16000.0) as usize, ((gap[1] * 16000.0) as usize).min(to));
-                    let inside = &levels[(first - from) / 1600..((last - from) / 1600).min(levels.len())];
-                    if (inside.iter().filter(|level| **level > loud).count() as f64) < 0.4 * inside.len() as f64 {
-                        continue; // a pause
+            if longest > 5 * 16000 {
+                let own: Vec<Word> = words.iter().map(|(word, _)| Word { start: word.start - seconds(from), end: word.end - seconds(from), ..word.clone() }).collect();
+                for (first, last) in wordless_stretches(&own, part) {
+                    let (first, last) = (from + first, from + last);
+                    if speech_in(&audio[first..last])?.is_some_and(|seconds| seconds < 1.0) {
+                        continue; // music, noise or a breath
                     }
                     let again = self.words_between(audio, first, last, longest / 2)?;
                     if again.iter().map(|(_, sure)| sure).sum::<f64>() >= SURE * again.len() as f64 {
@@ -2112,7 +2253,7 @@ impl Whisper {
             if !hallucinated && keep > 0 {
                 let piece = HeardPiece { tokens: generated[..keep].to_vec(), times: token_times[..keep].iter().map(|t| round(*t)).collect(), stride: [(end - seek) as f64 / 100.0, 0.0, 0.0] };
                 let offset = seek as f64 * self.hop as f64 / 16000.0;
-                for mut word in self.decode_asr(&[piece], 30.0 / self.positions as f64) {
+                for mut word in self.decode_asr(&[piece], 30.0 / self.positions as f64, language) {
                     word.start = round(word.start + offset);
                     word.end = word.end.map(|e| round(e + offset));
                     // Never back in time (a word heard twice at a window's edge is kept once).
@@ -2124,11 +2265,28 @@ impl Whisper {
             }
             seek += advance;
         }
-        // A piece without a space in front continues the word before it ("word" + "-level", "aujourd" + "'hui").
+        // A piece without a space in front continues the word before it ("word" + "-level", "aujourd" + "'hui"). Where
+        // nobody writes spaces, a "word" is a short run of characters: up to a comma, a pause, or (Japanese) the next
+        // character after hiragana, where a phrase mostly starts.
+        let longest = match language {
+            "zh" => 4,
+            "ja" => 8,
+            "th" | "lo" | "my" => 12,
+            _ => usize::MAX,
+        };
+        let is_hiragana = |letter: char| matches!(letter, '\u{3041}'..='\u{309F}');
+        let continues = |last: &Word, text: &str, start: f64| {
+            longest == usize::MAX
+                || !text.chars().any(char::is_alphanumeric)
+                || !(last.word.ends_with(['。', '、', '！', '？', '，', '.', ',', '!', '?'])
+                    || start - last.end > 0.2
+                    || last.word.chars().count() + text.chars().count() > longest
+                    || (last.word.ends_with(is_hiragana) && !text.starts_with(is_hiragana)))
+        };
         let mut whole: Vec<Word> = Vec::new();
         for piece in words.iter().filter(|piece| !piece.text.trim().is_empty()) {
             let (text, end) = (piece.text.trim(), piece.end.unwrap_or(piece.start));
-            match whole.last_mut().filter(|_| !piece.text.starts_with(char::is_whitespace)) {
+            match whole.last_mut().filter(|last| !piece.text.starts_with(char::is_whitespace) && continues(last, text, piece.start)) {
                 Some(last) => {
                     last.word += text;
                     last.end = end;
@@ -2141,11 +2299,11 @@ impl Whisper {
 
     // Transformers.js WhisperTokenizer._decode_asr for word timestamps: walk the tokens of every piece, cut text at
     // timestamp pairs, join overlapping pieces where they agree, and group tokens into words with times.
-    fn decode_asr(&self, pieces: &[HeardPiece], time_precision: f64) -> Vec<HeardWord> {
+    fn decode_asr(&self, pieces: &[HeardPiece], time_precision: f64, language: &str) -> Vec<HeardWord> {
         let mut punctuation = Punctuation::new();
         let timestamp_begin = self.timestamp_begin();
         let timestamp_end = timestamp_begin + 1500; // 30.00 s
-        let mut last_language: Option<&str> = None;
+        let mut last_language = language_name(language);
         let mut words = Vec::new();
         let mut chunk_start: Option<f64> = None;
         let mut time_offset = 0.0;
@@ -2955,17 +3113,12 @@ impl VoiceModels {
     fn window(&self, audio: &[f32], from: usize) -> Result<VoiceWindow> {
         let mut sound = audio[from..(from + VOICE_WINDOW).min(audio.len())].to_vec();
         sound.resize(VOICE_WINDOW, 0.0);
-        let input = tensor(&[1, 1, VOICE_WINDOW], sound.clone())?;
-        let heard = run_model(&self.turns, vec![("input_values".into(), input.into())], &["logits"])?.remove(0);
-        let (shape, scores) = output_numbers(&heard)?;
-        // Each moment is one of seven: nobody, one of the three voices, or two of them together.
-        const WHO: [[bool; 3]; 7] = [[false; 3], [true, false, false], [false, true, false], [false, false, true], [true, true, false], [true, false, true], [false, true, true]];
-        let speaks: Vec<[bool; 3]> = scores.chunks(shape[2]).map(|moment| WHO[(0..7).fold(0, |best, k| if moment[k] > moment[best] { k } else { best })]).collect();
+        let speaks = voices_in(&self.turns, &sound)?;
         let features = self.features(&sound);
         let mut prints = [None, None, None];
         for (voice, print) in prints.iter_mut().enumerate() {
             // Only where this voice speaks alone.
-            let alone: Vec<&[f32]> = features.chunks(80).enumerate().filter(|(f, _)| speaks[voice_moment(*f, speaks.len())] == WHO[voice + 1]).map(|(_, row)| row).collect();
+            let alone: Vec<&[f32]> = features.chunks(80).enumerate().filter(|(f, _)| speaks[voice_moment(*f, speaks.len())] == std::array::from_fn(|k| k == voice)).map(|(_, row)| row).collect();
             if alone.len() >= 40 {
                 *print = Some(Print { vector: self.print(&alone)?, seconds: alone.len() as f64 / 100.0 });
             }
@@ -3004,6 +3157,31 @@ impl VoiceModels {
         let output = run_model(&self.prints, vec![("input_features".into(), input.into())], &["last_hidden_state"])?.remove(0);
         Ok(unit(output_numbers(&output)?.1))
     }
+}
+
+/// True when two people speak at once for a fifth or more of [start, end] seconds of a sound (16 kHz). False without the
+/// model that hears that.
+pub fn is_talked_over(audio: &[f32], [start, end]: [f64; 2]) -> Result<bool> {
+    if !is_model_installed("speaker-turns") {
+        return Ok(false);
+    }
+    // The 10 seconds around it.
+    let from = (((start + end) * 8000.0) as usize).min(audio.len()).saturating_sub(VOICE_WINDOW / 2);
+    let turns = voices_in(&*onnx_model("speaker-turns", "onnx/model.onnx")?, &audio[from..(from + VOICE_WINDOW).min(audio.len())])?;
+    let moment = |seconds: f64| voice_moment(((seconds * 100.0) as usize).saturating_sub(from / 160), turns.len());
+    let there = &turns[moment(start)..=moment(end)];
+    Ok(there.iter().filter(|voices| voices.iter().filter(|speaks| **speaks).count() > 1).count() * 5 >= there.len())
+}
+
+// Which of up to three voices speaks at every moment (16.9 ms) of 10 seconds of sound; a shorter sound gets silence after it.
+fn voices_in(turns: &Mutex<Session>, sound: &[f32]) -> Result<Vec<[bool; 3]>> {
+    let mut sound = sound.to_vec();
+    sound.resize(VOICE_WINDOW, 0.0);
+    let heard = run_model(turns, vec![("input_values".into(), tensor(&[1, 1, VOICE_WINDOW], sound)?.into())], &["logits"])?.remove(0);
+    let (shape, scores) = output_numbers(&heard)?;
+    // Each moment is one of seven: nobody, one of the three voices, or two of them together.
+    const WHO: [[bool; 3]; 7] = [[false; 3], [true, false, false], [false, true, false], [false, false, true], [true, true, false], [true, false, true], [false, true, true]];
+    Ok(scores.chunks(shape[2]).map(|moment| WHO[(0..7).fold(0, |best, k| if moment[k] > moment[best] { k } else { best })]).collect())
 }
 
 // The segmentation model's moment (16.9 ms each, the first in the middle of its first 62 ms) at 10 ms frame `f`.
@@ -3156,11 +3334,13 @@ pub struct SpeakersOptions {
 /// given) keeps every field its words have. Answers a summary.
 pub fn speakers(input: &str, output: &str, options: &SpeakersOptions) -> Result<Answer> {
     require_model("speakers")?;
-    let audio = mono_samples(input, 16000, 0.0, None)?;
     let (mut transcript, file) = match &options.transcript {
         Some(file) => (read_json(file)?, file.as_str()),
         None => {
-            let heard = words_in(&audio, options.model.as_deref().unwrap_or(""), "")?;
+            let heard = words_of(input, options.model.as_deref().unwrap_or(""), "")?.transcript;
+            // Their memory is for the voices.
+            forget_model("speech", "speech");
+            forget_model("whisper:base", "whisper");
             (transcript_json(&heard, length_of(input)?), output)
         }
     };
@@ -3168,6 +3348,7 @@ pub fn speakers(input: &str, output: &str, options: &SpeakersOptions) -> Result<
     if words.is_empty() {
         bail!("No speech was found.");
     }
+    let audio = mono_samples(input, 16000, 0.0, None)?;
     // Named in the order they first speak.
     let mut names: Vec<usize> = Vec::new();
     let who: Vec<usize> = speakers_of(&words, &who_speaks(&audio, options.count.filter(|count| *count > 0))?)
