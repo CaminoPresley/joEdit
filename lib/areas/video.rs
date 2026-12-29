@@ -291,15 +291,15 @@ fn parts_together(input: &str, output: &str, filters: &str, rate: &str, frames: 
             let rate = &source.rate;
             let chain = format!("setpts=round(round((T+{start})*{rate})/({rate}*TB)),{front}{filters},settb=AVTB,trim=start={from}:end={to},crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p");
             let file = file_in(folder, &format!("{part}.h264"));
-            let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
-            args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-ss", start, "-i", input, "-map", "0:v:0", "-vf", chain, "-fps_mode", "passthrough"]);
+            let mut args = counted_ffmpeg();
+            args.extend(strings!["-threads", "2", "-ss", start, "-i", input, "-map", "0:v:0", "-vf", chain, "-fps_mode", "passthrough"]);
             args.extend(strings!["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "2", "-f", "h264", file]);
             let said = run("ffmpeg", &args)?;
             check_encoded(&args, true, &said, "", (first_frame(part + 1) - first_frame(part)) as u64).map_err(|_| OtherFrames)?;
             Ok(file)
         };
-        let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
-        args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "h264", "-framerate", rate, "-i", "-", "-i", input, "-map", "0:v"]);
+        let mut args = counted_ffmpeg();
+        args.extend(strings!["-f", "h264", "-framerate", rate, "-i", "-", "-i", input, "-map", "0:v"]);
         args.extend(if takes_audio(output) { strings!["-map", "1:a:0?"] } else { strings!["-an"] });
         args.extend(strings!["-vf", last_filters(output)]);
         args.extend(encoder_args(output));
@@ -2605,8 +2605,8 @@ pub fn interpolate(input: &str, output: &str, fps: f64, method: &str) -> Result<
         if length <= 0.0 {
             // A file that does not say (raw H.264, whose frame rate ffprobe gets wrong too): where its last frame ends when it
             // is decoded.
-            let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
-            args.extend(strings!["-hide_banner", "-loglevel", "error", "-i", input, "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "null", "-"]);
+            let mut args = counted_ffmpeg();
+            args.extend(strings!["-i", input, "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "null", "-"]);
             let said = run("ffmpeg", &args)?;
             length = said.lines().rev().find_map(|line| line.strip_prefix("out_time_us=")).map_or(0.0, js_number) / 1e6;
         }

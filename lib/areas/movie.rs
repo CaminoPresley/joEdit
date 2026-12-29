@@ -1552,7 +1552,7 @@ impl Running {
         let mut said = None;
         if feed {
             let (file, stdout) = Messages::new()?;
-            command.args(COUNT_FRAMES).stdout(stdout);
+            command.stdout(stdout);
             said = Some(file);
         } else {
             command.stdin(Stdio::null());
@@ -1640,7 +1640,8 @@ fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, sp
 
 // ffmpeg's arguments to encode `count` composed frames from its input pipe.
 fn writer_args(output: &str, count: i64, ctx: &Ctx) -> Vec<String> {
-    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", packing(ctx).ffmpeg()];
+    let mut args = counted_ffmpeg();
+    args.extend(strings!["-f", "rawvideo", "-pix_fmt", packing(ctx).ffmpeg()]);
     args.extend(strings!["-s", format!("{}x{}", ctx.width, ctx.height), "-r", num(ctx.fps), "-color_range", "tv", "-colorspace", "bt709", "-i", "-"]);
     let mut rest = strings!["-an"];
     rest.extend(encoder(ctx));
@@ -2776,8 +2777,8 @@ fn join_parts(files: &[String], output: &str, frames: i64, ctx: &Ctx) -> Result<
     }
     let list = ctx.temp_file("parts.txt");
     fs::write(&list, files.iter().map(|file| concat_line(file)).collect::<Vec<_>>().join("\n"))?;
-    let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
-    args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output]);
+    let mut args = counted_ffmpeg();
+    args.extend(strings!["-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output]);
     let said = run("ffmpeg", &args)?;
     check_encoded(&args, true, &said, "", frames as u64)
 }

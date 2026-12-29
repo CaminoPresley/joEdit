@@ -451,8 +451,7 @@ pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
 
 /// `ffmpeg_in`, answering how many frames it wrote (None: no picture track), which may be none.
 pub fn ffmpeg_counted<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<Option<u64>> {
-    let mut all = COUNT_FRAMES.map(str::to_string).to_vec();
-    all.extend(strings!["-hide_banner", "-loglevel", "error", "-y"]);
+    let mut all = counted_ffmpeg();
     all.extend(reading_alpha(&bt709(args)));
     let encoder = hardware_encoder(&all, &picture_of(&all));
     let by_hardware = encoder.as_ref().and_then(|args| ffmpeg_on_hardware(args, cwd).ok());
@@ -519,17 +518,20 @@ fn packet_times(file: &str, stream: u32) -> (f64, f64, f64, f64) {
     ((from - start).max(0.0), to - start, end, says)
 }
 
-/// ffmpeg's settings to say on its standard output how many frames it has written (see `check_encoded`).
-pub const COUNT_FRAMES: [&str; 4] = ["-progress", "pipe:1", "-stats_period", "100000"];
+/// The settings an ffmpeg command starts with that says only errors, and on its standard output how many frames it has
+/// written (see `check_encoded`).
+pub fn counted_ffmpeg() -> Vec<String> {
+    strings!["-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1", "-stats_period", "100000"]
+}
 
-// How many frames ffmpeg says it wrote (COUNT_FRAMES). None: it wrote no picture track.
+// How many frames ffmpeg says it wrote. None: it wrote no picture track.
 fn written_frames(said: &str) -> Option<u64> {
     said.lines().rev().find_map(|line| line.strip_prefix("frame="))?.trim().parse().ok()
 }
 
 /// ffmpeg has ended after encoding `frames` frames with these settings: fails unless every one of them is in the file.
 /// Its exit code is not enough: an encoder can stop early, say why and still end as if all went well.
-/// said: its standard output (COUNT_FRAMES). When it was the video hardware, the processor does all that follows, and
+/// said: its standard output (see `counted_ffmpeg`). When it was the video hardware, the processor does all that follows, and
 /// run_command starts the command again.
 pub fn check_encoded(args: &[String], succeeded: bool, said: &str, messages: &str, frames: u64) -> Result<()> {
     let done = all_encoded(args, succeeded, said, messages, frames);
@@ -699,17 +701,18 @@ fn media_engine() -> Vec<String> {
     [strings!["-c:v", "h264_videotoolbox", "-q:v", "84", "-g", "60"], stream_tags("h264")].concat()
 }
 
-// MEDIA_ENGINE_FROM_NOTE
-const MEDIA_ENGINE_FROM: u32 = 240;
+// Below this width x264 is faster, in files half as big (3,000 frames on an M5 Pro: 320 wide 0.7 against 1.4 s, 480 wide 1.1
+// against 1.4, 640 wide 1.9 against 1.8, 1280 wide 7.7 against 5.2).
+const MEDIA_ENGINE_FROM: u32 = 640;
 
 fn media_engine_takes(picture: &ToEncode) -> bool {
     !picture.drawn && within(picture.width, MEDIA_ENGINE_FROM, 4096) && within(picture.height, 2, 4096)
 }
 
 // ----- NVIDIA's encoder (NVENC)
-// Measured on an RTX 4060 against a lossless 1080p render (clear, dark and grainy footage, gradients, text), these settings at QP = CRF + 1 have a better SSIM than
-// x264 "faster" at 17 and x265 "fast" at 22 on every kind (a film: 0.9914 against 0.9902, HEVC 0.9888 against 0.9867), in
-// files a third and two thirds bigger. What that took: spatial AQ (gradients, without which they fell behind), B-frames 3
+// Measured on an RTX 4060 against a lossless 1080p render (clear, dark and grainy footage, gradients, text), these settings
+// at QP = CRF + 1 have a better SSIM than x264 "faster" at 17 and x265 "fast" at 22 on every kind (a film: 0.9914 against
+// 0.9902, HEVC 0.9888 against 0.9867), in files a third and two thirds bigger. What that took: spatial AQ (gradients, without which they fell behind), B-frames 3
 // steps coarser, not ffmpeg's 5 or so (grain), and for HEVC finer colours and preset p6 (small coloured text).
 
 /// True when NVIDIA's encoder makes this codec ("h264" or "hevc") on this computer: its driver is there and has encoded
@@ -1879,7 +1882,8 @@ pub struct VideoWriter {
 
 /// Start writing a video.
 pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> {
-    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo"];
+    let mut args = counted_ffmpeg();
+    args.extend(strings!["-f", "rawvideo"]);
     args.extend(if options.yuv { strings!["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"] } else { strings!["-pix_fmt", "rgba"] });
     args.extend(strings!["-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"]);
     let mut rest = Vec::new();
@@ -1899,7 +1903,7 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     let args = hardware_encoder(&args, &picture).unwrap_or(args);
     let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
     let mut command = Process::new(FFMPEG.as_str());
-    command.args(COUNT_FRAMES).args(&args).stdout(stdout).stderr(stderr);
+    command.args(&args).stdout(stdout).stderr(stderr);
     let (child, stdin) = spawn_with_frames(command, true).map_err(|error| not_installed("ffmpeg", error))?;
     Ok(VideoWriter { child, stdin: Some(stdin), messages, said, args, frames: 0, one_by_one: !has_extension(output, STILL_FILES) })
 }

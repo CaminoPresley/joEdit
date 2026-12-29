@@ -235,17 +235,28 @@ fn tiny_and_huge_videos_are_edited() {
     assert_eq!(colors_of(&file("wide.mp4")), vec!['r'; 5]);
 }
 
+// 90 frames, big enough for the video hardware (320x240 is x264's).
+fn big_video() -> String {
+    let video = file("big.mp4");
+    if !std::path::Path::new(&video).exists() {
+        let made = file(&format!("big-{:?}.mp4", std::thread::current().id()));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3", "-f", "lavfi", "-i", "sine=d=3", "-pix_fmt", "yuv420p", &made]);
+        fs::rename(&made, &video).unwrap();
+    }
+    video
+}
+
 #[test]
 fn when_the_video_hardware_fails_the_processor_does_the_work() {
-    setup();
-    paint(&file("red.png"), 320, 240, |_, _| [255, 0, 0, 255]);
+    let input = big_video();
+    paint(&file("red.png"), 640, 360, |_, _| [255, 0, 0, 255]);
     let bad = BadFfmpeg::new("bad-hardware", &[]);
     let (apple, asked) = (has_media_engine(), file("asked.txt"));
     let run = |how: &str, args: &[String], more: &[(&str, &str)]| {
         let _ = fs::remove_file(&asked);
         bad.cli_with(how, &args.iter().map(String::as_str).collect::<Vec<_>>(), &[&[("ASKED", asked.as_str())], more].concat())
     };
-    let animate = |output: &str| strings!["picture", "animate", file("red.png"), output, "--duration", "3", "--fps", "10", "--width", "320", "--height", "240"];
+    let animate = |output: &str| strings!["picture", "animate", file("red.png"), output, "--duration", "3", "--fps", "10", "--width", "640", "--height", "360"];
     for how in ["", "start hardware", "middle hardware", "silent hardware", "hardware"] {
         let name = how.replace(' ', "-");
         // frames handed over one by one: NVIDIA's encoder takes these too, but not so short a video from a file.
@@ -262,12 +273,12 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         // One ffmpeg command, also over the file itself; and frames handed over one by one.
         let (edited, animated) = (file(&format!("edited{name}.mp4")), file(&format!("animated{name}.mp4")));
         let flip = |input: &str| strings!["video", "flip", input, edited, "--direction", "horizontal"];
-        check("flip", &flip(&file("in.mp4")), &edited, 90, false);
+        check("flip", &flip(&input), &edited, 90, false);
         check("flip in place", &flip(&edited), &edited, 90, false);
         check("animate", &animate(&animated), &animated, 30, true);
         if has_gpu() {
             let blurred = file(&format!("blurred{name}.mp4"));
-            check("fx apply", &strings!["fx", "apply", file("in.mp4"), blurred, "--effect", "blur"], &blurred, 90, true);
+            check("fx apply", &strings!["fx", "apply", input, blurred, "--effect", "blur"], &blurred, 90, true);
         }
         // In the background too.
         let later = file(&format!("background{name}.mp4"));
@@ -302,13 +313,13 @@ fn a_file_with_fewer_frames_than_were_written_is_an_error() {
 
 #[test]
 fn many_edits_at_once_all_come_out_whole() {
-    setup();
+    let input = &big_video();
     let whole = std::thread::scope(|scope| {
         let runs: Vec<_> = (0..16)
             .map(|n| {
                 scope.spawn(move || {
                     let output = file(&format!("at-once-{n}.mp4"));
-                    ok(&["video", "flip", &file("in.mp4"), &output, "--direction", "horizontal"]);
+                    ok(&["video", "flip", input, &output, "--direction", "horizontal"]);
                     frame_count(&output)
                 })
             })
@@ -320,31 +331,31 @@ fn many_edits_at_once_all_come_out_whole() {
 
 #[test]
 fn finished_videos_look_the_same_whichever_encoder_writes_them() {
-    setup();
-    ok(&["video", "resize", &file("in.mp4"), &file("engine.mp4"), "--width", "280"]);
-    let run = cli_in(&lib(), &DIR, &["video", "resize", &file("in.mp4"), &file("processor-280.mp4"), "--width", "280"], &[("JOEDIT_VIDEO_CPU", "1")]);
+    let input = &big_video();
+    ok(&["video", "resize", input, &file("engine.mp4"), "--width", "640", "--height", "480"]);
+    let run = cli_in(&lib(), &DIR, &["video", "resize", input, &file("processor-640.mp4"), "--width", "640", "--height", "480"], &[("JOEDIT_VIDEO_CPU", "1")]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert_eq!(written_by_x264(&file("engine.mp4")), !has_media_engine());
     let frames = |path: &str| read_frames(path, &FrameOptions::default()).unwrap().map(|frame| frame.unwrap().pixels).collect::<Vec<_>>();
-    let (engine, processor) = (frames(&file("engine.mp4")), frames(&file("processor-280.mp4")));
+    let (engine, processor) = (frames(&file("engine.mp4")), frames(&file("processor-640.mp4")));
     assert_eq!((engine.len(), processor.len()), (90, 90));
     for (a, b) in engine.iter().zip(&processor) {
         let off: u64 = a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
         assert!(off / (a.len() as u64) < 4, "the pictures differ by {} on average", off / a.len() as u64);
     }
-    assert_eq!(stream_facts(&file("engine.mp4")), stream_facts(&file("processor-280.mp4")));
+    assert_eq!(stream_facts(&file("engine.mp4")), stream_facts(&file("processor-640.mp4")));
 }
 
 #[test]
 fn drawings_and_moving_grain_are_written_by_x264() {
-    let mut out = write_video(&file("drawn.mp4"), &VideoOptions { width: 64, height: 32, fps: 10.0, drawn: true, ..Default::default() }).unwrap();
-    out.write(&vec![128; 64 * 32 * 4]).unwrap();
+    let mut out = write_video(&file("drawn.mp4"), &VideoOptions { width: 640, height: 360, fps: 10.0, drawn: true, ..Default::default() }).unwrap();
+    out.write(&vec![128; 640 * 360 * 4]).unwrap();
     out.finish().unwrap();
     assert!(written_by_x264(&file("drawn.mp4")));
     if !has_gpu() {
         return skip("no graphics chip");
     }
-    setup();
+    let input = big_video();
     let hardware = has_media_engine() || has_nvenc("h264");
     for (args, x264) in [
         (vec!["fx", "apply", "--effect", "bloom,grain"], true),
@@ -352,7 +363,7 @@ fn drawings_and_moving_grain_are_written_by_x264() {
         (vec!["video", "effects", "--grain", "0.3"], true),
         (vec!["video", "effects", "--vignette", "0.3"], !hardware),
     ] {
-        let (input, output) = (file("in.mp4"), file("grainy.mp4"));
+        let output = file("grainy.mp4");
         let mut all = vec![args[0], args[1], &input, &output];
         all.extend(&args[2..]);
         ok(&all);
