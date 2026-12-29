@@ -237,13 +237,13 @@ def use_model(models, name):
                          "Use --model turbo or sft, or close other programs.")
     if not ok:
         raise SystemExit(f"ACE-Step music model {name} failed to load: {status}")
-    models["model"] = name
     if models["turns"]:
         turns, dit = models["turns"], models["dit"]
         for part, folder, kind in (("model", MODELS[name], dit.dtype), ("vae", "vae", dit._get_vae_dtype()), ("text_encoder", "Qwen3-Embedding-0.6B", dit.dtype)):
             turns.add(part, getattr(dit, part).to(kind), os.path.join(CHECKPOINTS, folder))
         dit.silence_latent = dit.silence_latent.to("cuda", dit.dtype)
         dit._load_model_context = lambda part: turn(turns, part)
+    models["model"] = name
 
 
 # `joedit install song` runs this once: it downloads the models, then loads them to check; after that every run is offline.

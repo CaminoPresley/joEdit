@@ -117,15 +117,16 @@ class Turns:
             weights.append((weight, "data", key))
             if getattr(weight, "quant_state", None):  # 4-bit weights have their scales beside them
                 weights.append((weight.quant_state, "absmax", f"{key}.absmax"))
-        self.parts[name] = []
+        waiting = []
         for holder, field, key in weights:
             now, kept = getattr(holder, field), files.get(key)
             same = kept is not None and kept.dtype == now.dtype and kept.shape == now.shape
-            self.parts[name].append((holder, field, kept if same else now.cpu()))
+            waiting.append((holder, field, kept if same else now.cpu()))
         for module in model.modules():  # these are small: they stay on the card
             for key, value in module._buffers.items():
                 if value is not None:
                     module._buffers[key] = value.to("cuda")
+        self.parts[name] = waiting
         self._leave(name)
         gc.collect()  # what loading left behind would hold on to the card's memory
         torch.cuda.empty_cache()
@@ -143,9 +144,13 @@ class Turns:
         size = sum(waiting.nbytes for _, _, waiting in self.parts[name])
         if beside is None or torch.cuda.mem_get_info()[0] < size + beside * 1024**3:
             self.clear()
-        for holder, field, waiting in self.parts[name]:
-            setattr(holder, field, waiting.to("cuda"))
         self.there.append(name)
+        try:
+            for holder, field, waiting in self.parts[name]:
+                setattr(holder, field, waiting.to("cuda"))
+        except BaseException:  # the card is full: what is there already must not stay
+            self.clear()
+            raise
 
     def clear(self):
         """Everybody leaves the card."""
@@ -350,6 +355,14 @@ def _free_gpu():
         _gpu_file = None
 
 
+def _tidy_card():
+    """Give back the card's memory that a job which was stopped halfway worked in: PyTorch would keep it for the next one."""
+    torch = sys.modules.get("torch")
+    if torch and torch.cuda.is_available():
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
 # ---------- Progress ----------
 
 
@@ -502,6 +515,8 @@ def _do(make, models, parser, request, base, load_seconds):
         broken = True
     finally:
         os.chdir(home)
+    if outcome is None or not outcome["ok"]:
+        _tidy_card()
     if outcome is not None and not _requester_gone(base):
         _write_json(base + ".result.json", outcome)
     for leftover in (base + ".running", cancel, base + ".progress.json"):

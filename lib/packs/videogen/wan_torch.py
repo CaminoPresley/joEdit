@@ -87,7 +87,7 @@ def by_block(network, device):
                 weight.data = kept
 
         block.register_forward_pre_hook(come)
-        block.register_forward_hook(leave)
+        block.register_forward_hook(leave, always_call=True)  # (also when it fails or is stopped)
     return network
 
 
@@ -164,8 +164,9 @@ class Engine:
         """A 4-bit model, alone on the card. It is loaded once: until its next turn its weights wait in their files."""
         if name not in self.small:
             self.turns.clear()
-            self.small[name] = load()
-            self.turns.add(name, self.small[name], self.small[name].config._name_or_path)
+            model = load()
+            self.turns.add(name, model, model.config._name_or_path)
+            self.small[name] = model
         self.turns.give(name)
         return self.small[name]
 
@@ -175,6 +176,13 @@ class Engine:
         gc.collect()
         if self.device == "cuda":
             torch.cuda.empty_cache()
+
+    def rest(self):
+        """Leave the card between the parts of the work. Only what there is room for beside everything else stays."""
+        self.turns.clear()
+        if self.memory != "full" and self.ram < 48:
+            self._drop("network")
+        self._drop(*(["vae"] if self.memory in ("small", "offload") else []))
 
     def words(self, prompt):
         """The prompt as the numbers the video model reads (umT5): (512, 4096), zeros after the words."""
@@ -289,6 +297,7 @@ class Engine:
 
     def decode(self, model, latents):
         """The finished latents as pictures, one at a time: arrays of (height, width, 3) bytes."""
+        self.rest()
         try:
             if model == "wan-5b" and os.path.exists(self.places["tiny"]):
                 latents = torch.from_numpy(latents.astype(numpy.float32)).permute(3, 0, 1, 2)[None].to(self.device)
@@ -296,13 +305,9 @@ class Engine:
             else:
                 yield from self._decode(model, latents)
         finally:  # (also when not every picture was wanted)
-            self.turns.clear()
-            self._drop()
+            self.rest()
 
     def _decode(self, model, latents):
-        self.turns.clear()
-        if (self.ram < 48 and self.memory != "full") or (self.memory == "small" and model == "wan-5b"):
-            self._drop("network")
         block = 16 if model == "wan-5b" else 8  # pixels a latent covers
         vae, mean, spread = self._vae(model, latents.shape[2] * block, latents.shape[1] * block)
         latents = torch.from_numpy(latents.astype(numpy.float32)).permute(3, 0, 1, 2)[None].to(vae.device)

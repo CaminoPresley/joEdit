@@ -752,6 +752,15 @@ fn a_program_that_got_a_crashed_workers_id_is_left_alone() {
     other.wait().unwrap();
 }
 
+#[test]
+fn stopping_a_program_spares_older_ones_whose_parent_had_its_id() {
+    use joedit::core::shared::{Program, with_descendants};
+    let program = |id, parent, started| Program { id, parent, started };
+    // 7 is a stranger: the program that started it had id 5 before this one, which came later.
+    let programs = [program(5, Some(1), 100), program(6, Some(5), 100), program(7, Some(5), 40), program(8, Some(6), 130), program(9, Some(7), 200)];
+    assert_eq!(with_descendants(5, &programs), [5, 6, 8]);
+}
+
 // Idle workers of these tests leave after 20 seconds anyway.
 const QUICK_IDLE: (&str, &str) = ("JOEDIT_WORKER_IDLE", "20");
 
@@ -1077,7 +1086,61 @@ for places in ({"tiny": __file__}, {"tiny": "nowhere"}):
 print(said)
 "#;
     let Some(said) = pack_helpers("videogen", script) else { return };
-    assert_eq!(said.trim(), "['small decoder', 'card free', 'full decoder', 'card free']");
+    assert_eq!(said.trim(), "['card free', 'small decoder', 'card free', 'card free', 'full decoder', 'card free']");
+}
+
+#[test]
+fn the_videogen_pack_lets_its_models_go_however_a_clip_ends() {
+    let script = r#"from unittest.mock import MagicMock
+import types
+sys.modules["numpy"] = sys.modules["torch"] = MagicMock()
+import wan_torch
+engine = wan_torch.Engine({"tiny": __file__})
+def state():
+    return " ".join([*engine.loaded, *engine.turns.there]) or "nothing"
+class Decoder:
+    def __init__(self, path, device): pass
+    def decode(self, latents): yield state()
+wan_torch.TinyDecoder = Decoder
+def begin(memory, ram):
+    engine.memory, engine.ram, engine.loaded = memory, ram, {"network": ("wan-5b", "14 GB"), "vae": ("wan-5b", "1 GB")}
+    engine.turns.parts, engine.turns.there = {"wan-5b": []}, ["wan-5b"]
+# Before it is turned into pictures, the video model goes, except where there is room for everything.
+for plan in (("gpu", 32), ("gpu", 64), ("full", 32)):
+    begin(*plan)
+    print(*plan, "while decoding:", next(engine.decode("wan-5b", MagicMock())))
+# However the clip ends.
+def ends(error):
+    def clip(*_):
+        begin("small", 32)
+        if error:
+            raise error
+        return {"model": "wan-5b"}
+    return clip
+for error in (None, joedit_pack.Cancelled(), RuntimeError("out of memory")):
+    run.make_clip = ends(error)
+    try:
+        run.make({"engine": engine}, None, None)
+    except BaseException:
+        pass
+    print("after", type(error).__name__, state())
+# Without the small decoder the clip says what to install.
+run.make_clip = ends(None)
+for run.TINY_FILE in (__file__, "nowhere"):
+    print("warned:", "joedit install videogen" in str(run.make({"engine": engine}, None, None).get("warnings")))
+"#;
+    let Some(said) = pack_helpers("videogen", script) else { return };
+    let expected = [
+        "gpu 32 while decoding: vae",
+        "gpu 64 while decoding: network vae",
+        "full 32 while decoding: network vae",
+        "after NoneType nothing",
+        "after Cancelled nothing",
+        "after RuntimeError nothing",
+        "warned: False",
+        "warned: True",
+    ];
+    assert_eq!(said.lines().collect::<Vec<_>>(), expected);
 }
 
 #[test]
@@ -1101,22 +1164,27 @@ class Tensor:
     def __init__(self, dtype="bf16", place="cpu", source="memory"):
         self.dtype, self.shape, self.nbytes, self.place, self.source = dtype, (1,), 2 * GB, place, source
     def to(self, place):
+        global room
+        if place == "cuda":
+            room -= 1
+            if room < 0:
+                raise RuntimeError("out of memory")
         return Tensor(self.dtype, place, self.source)
     def cpu(self):
         return self.to("cpu")
 
 class Model:
     def __init__(self, dtype="bf16"):
-        self.weight = types.SimpleNamespace(data=Tensor(dtype), quant_state=None)
+        self.weight, self.second = (types.SimpleNamespace(data=Tensor(dtype), quant_state=None) for _ in range(2))
     def named_parameters(self):
-        return [("weight", self.weight)]
+        return [("weight", self.weight), ("second", self.second)]
     def modules(self):
         return []
 
-free = 8
+free, room = 8, 100
 torch = sys.modules["torch"] = MagicMock()
 torch.cuda.mem_get_info = lambda: (free * GB, 8 * GB)
-sys.modules["safetensors"] = sys.modules["safetensors.torch"] = types.SimpleNamespace(load_file=lambda file: {"weight": Tensor(source="file")})
+sys.modules["safetensors"] = sys.modules["safetensors.torch"] = types.SimpleNamespace(load_file=lambda file: {"weight": Tensor(source="file"), "second": Tensor(source="file")})
 os.makedirs(HOME, exist_ok=True)
 open(os.path.join(HOME, "model.safetensors"), "w").close()
 models = {"reader": Model(), "painter": Model(), "other": Model("float32")}
@@ -1136,6 +1204,15 @@ turns.give("other", beside=1)
 print("no room", where())
 turns.clear()
 print("nobody", where())
+# The card fills up after one weight of two: that one does not stay there, and the next turn works.
+room = 1
+try:
+    turns.give("reader")
+except RuntimeError as error:
+    print(error, where(), turns.there)
+room = 100
+turns.give("reader")
+print("again", where(), models["reader"].second.data.place)
 "#;
     let script = format!("HOME = {}\n{script}", quoted(&file("turns")));
     let Some(said) = pack_helpers("image", &script) else { return };
@@ -1148,6 +1225,8 @@ print("nobody", where())
         "both file:cuda file:cuda memory:cpu",
         "no room file:cpu file:cpu memory:cuda",
         "nobody file:cpu file:cpu memory:cpu",
+        "out of memory file:cpu file:cpu memory:cpu []",
+        "again file:cuda file:cpu memory:cpu cuda",
     ];
     assert_eq!(said, expected);
 }

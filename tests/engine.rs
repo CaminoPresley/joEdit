@@ -917,6 +917,30 @@ fn hdr_video_is_tone_mapped_to_the_sdr_colors_everywhere() {
 }
 
 #[test]
+fn small_bright_detail_in_hdr_keeps_its_light_when_it_is_read_small() {
+    let pq = |name: &str, size: &str, light: &str| {
+        let video = file(name);
+        let source = format!("nullsrc=s={size},format=yuv420p10le,geq=lum='{light}':cb=512:cr=512,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv");
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source, "-c:v", "ffv1", "-color_trc", "smpte2084", "-color_primaries", "bt2020", "-colorspace", "bt2020nc", &video]);
+        video
+    };
+    let brightness = |pixels: &[u8]| pixels.chunks(4).map(|p| f64::from(p[1])).sum::<f64>() / (pixels.len() / 4) as f64;
+    // One second of fine bright stripes, then one of plain grey, with the same average of what is stored.
+    let stripes = pq("pq-stripes.mkv", "1920x1080:r=8:d=2", "if(lt(N,8),64+448*mod(X,2),288)");
+    let read: Vec<_> = read_frames(&stripes, &FrameOptions { width: Some(320), ..Default::default() }).unwrap().map(|f| brightness(&f.unwrap().pixels)).collect();
+    assert!((read[0] - 95.0).abs() < 3.0 && (read[15] - 55.0).abs() < 3.0, "{read:?}");
+    let scenes = ok(&["look", "scenes", &stripes]);
+    assert!(scenes.contains("\"cuts\":[1]"), "the cut at 1 s is not found: {scenes}");
+    // 4K is halved before it is tone-mapped, which small lights in the dark survive.
+    let lights = pq("pq-lights.mkv", "3840x2160:r=1:d=1", "if(lt(mod(X,16),4)*lt(mod(Y,16),4),800,200)");
+    let small = read_frames(&lights, &FrameOptions { width: Some(480), count: Some(1), ..Default::default() }).unwrap().next().unwrap().unwrap();
+    let filters = format!("{HDR_TO_SDR},scale=480:270:flags=bicubic+accurate_rnd+full_chroma_int,format=rgba");
+    let right = Command::new(FFMPEG.as_str()).args(["-v", "error", "-i", &lights, "-frames:v", "1", "-vf", &filters, "-f", "rawvideo", "-"]).output().unwrap().stdout;
+    assert_eq!(small.pixels.len(), right.len());
+    assert!((brightness(&small.pixels) - brightness(&right)).abs() < 2.0, "{} instead of {}", brightness(&small.pixels), brightness(&right));
+}
+
+#[test]
 fn graphs_read_the_tone_mapped_picture_of_hdr_inputs() {
     let graph = tone_map_graph("[0:v]scale=100:-2[a];[1][0]overlay[v];[0]atrim=0:1[s]", &[0]);
     assert!(graph.starts_with(&format!("[0:v]{HDR_TO_SDR},split=2[hdr0_0][hdr0_1];")), "{graph}");
