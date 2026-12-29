@@ -865,7 +865,7 @@ def screen(picture, width=0.3, glow=1.0, location=(0, 0, 0), rotation=(90, 0, 0)
 # Real-looking surfaces, made by the program (nothing to install). Roughness is never the same everywhere: that, and a
 # fine bump, is most of what separates a photographed surface from a computed one.
 #   color, metal, rough (from, to), and optional: grain (size of the roughness pattern in m), bump (depth in m),
-#   coat, glass, ior, soft (light goes in, like skin and wax), sheen (cloth), pattern (marble, wood, brushed, weave).
+#   coat, glass, ior, soft (light goes in, like skin and wax), sheen (cloth), pattern (marble, wood, planks, brushed, weave).
 SURFACES = {
     "gold": dict(color="#FFC860", metal=1, rough=(0.15, 0.2)),
     "rose_gold": dict(color="#EFB09A", metal=1, rough=(0.16, 0.22)),
@@ -902,6 +902,7 @@ SURFACES = {
     "black_marble": dict(color="#101012", rough=(0.05, 0.14), pattern="marble", grain=0.6, dark="#C9B48A"),
     "wood": dict(color="#A9713F", rough=(0.35, 0.55), pattern="wood", grain=0.09, dark="#5E3A1D", bump=0.0001),
     "dark_wood": dict(color="#4B2E1E", rough=(0.3, 0.5), pattern="wood", grain=0.09, dark="#1E110A", bump=0.0001),
+    "floorboards": dict(color="#A9713F", rough=(0.32, 0.52), pattern="planks", grain=0.09, dark="#5E3A1D", bump=0.0001),
     "concrete": dict(color="#8E8C88", rough=(0.7, 0.95), pattern="cloudy", grain=0.4, dark="#6E6C69", bump=0.0008),
     "stone": dict(color="#5E5B57", rough=(0.55, 0.9), pattern="cloudy", grain=0.12, dark="#33312F", bump=0.003),
     "wet_stone": dict(color="#26272A", rough=(0.03, 0.42), pattern="cloudy", grain=0.25, dark="#121316", bump=0.0012),
@@ -949,29 +950,42 @@ def surface(name, color=None, scale=1.0, rough=None):
     if high <= 0:
         return mat  # clear glass and water: nothing to vary
     grain = look.get("grain", 0.06) * scale
-    where = nodes.new("ShaderNodeTexCoord").outputs["Object"]
     pattern = look.get("pattern")
-    stretch = {"wood": (1, 0.06, 1), "brushed": (1, 1, 0.01)}.get(pattern)
-    if stretch:
-        mapping = nodes.new("ShaderNodeMapping")
-        mapping.inputs["Scale"].default_value = stretch
-        links.new(where, mapping.inputs["Vector"])
-        where = mapping.outputs["Vector"]
+    where = nodes.new("ShaderNodeTexCoord").outputs["Object"]
+    if pattern in ("marble", "wood", "planks", "cloudy"):
+        # Every thing is cut from another place of the slab or trunk, so four table legs are not four copies.
+        where = _moved(nodes, links, where, nodes.new("ShaderNodeObjectInfo").outputs["Random"])
+    if pattern in ("brushed", "weave"):
+        where = _along_the_face(nodes, links, where)
+    gaps = None
+    if pattern == "planks":
+        where, gaps = _planks(nodes, links, where, scale)
+    fine = where
+    if pattern in ("wood", "planks", "brushed"):
+        where = _stretched(nodes, links, where, (1, 1, 0.01) if pattern == "brushed" else (1, 0.06, 1))
     if pattern == "brushed":
         grain = 0.0015 * scale
-    texture = _noise(nodes, links, where, 1 / grain, detail=8 if pattern else 4, distortion={"marble": 1.6, "wood": 0.6}.get(pattern, 0))
+    texture = _noise(nodes, links, where, 1 / grain, detail=8 if pattern else 4, distortion={"marble": 1.6, "wood": 0.6, "planks": 0.6}.get(pattern, 0))
     links.new(_ramp(nodes, links, texture, ((0.3, (low,) * 3), (0.7, (high,) * 3))), shader.inputs["Roughness"])
     if look.get("dark"):
         light, dark = hex_color(base)[:3], hex_color(look["dark"])[:3]
         if color and name not in ("marble", "black_marble"):
             dark = tuple(c * 0.55 for c in light)
         if pattern == "marble":
-            stops = ((0.0, light), (0.44, light), (0.495, dark), (0.52, light), (1.0, light))
-        elif pattern == "wood":
-            stops = ((0.25, dark), (0.45, light), (0.55, tuple((a + 2 * b) / 3 for a, b in zip(dark, light))), (0.75, light))
+            tone = _ramp(nodes, links, _veins(nodes, links, where, grain, cloud=0.1 if name == "marble" else 0.01), ((0.0, light), (1.0, dark)))
+        elif pattern in ("wood", "planks"):
+            tone = _ramp(nodes, links, texture, ((0.25, dark), (0.45, light), (0.55, tuple((a + 2 * b) / 3 for a, b in zip(dark, light))), (0.75, light)))
+            # The fibres: hair-thin streaks along the grain, some lighter, some darker.
+            fibres = _noise(nodes, links, _stretched(nodes, links, fine, (1, 0.012, 1)), 1 / (0.0016 * scale), detail=3)
+            tone = _shaded(nodes, links, tone, _ramp(nodes, links, fibres, ((0.3, (0.62,) * 3), (0.52, (1.0,) * 3), (0.75, (1.12,) * 3))))
         else:
-            stops = ((0.25, dark), (0.7, light))
-        links.new(_ramp(nodes, links, texture, stops), shader.inputs["Base Color"])
+            tone = _ramp(nodes, links, texture, ((0.25, dark), (0.7, light)))
+            # The grains it is made of.
+            speckle = _noise(nodes, links, where, 1 / (0.0022 * scale), detail=2)
+            tone = _shaded(nodes, links, tone, _ramp(nodes, links, speckle, ((0.3, (0.86,) * 3), (0.7, (1.14,) * 3))))
+        if gaps:
+            tone = _shaded(nodes, links, tone, gaps[0])
+        links.new(tone, shader.inputs["Base Color"])
     if look.get("bump"):
         height = texture
         if pattern == "leather":
@@ -981,10 +995,101 @@ def surface(name, color=None, scale=1.0, rough=None):
             height = cells.outputs[0]
         elif pattern == "weave":
             height = _weave(nodes, links, where, 1 / grain)
+        elif pattern in ("wood", "planks"):
+            height = fibres
         elif not pattern or pattern == "cloudy":
             height = _noise(nodes, links, where, 4 / grain, detail=6)
         _bump(nodes, links, shader, height, look["bump"] * scale)
+        if gaps:
+            _bump(nodes, links, shader, gaps[1], 0.0012 * scale)
     return mat
+
+
+def _math(nodes, links, how, a, b):
+    """a and b (sockets or numbers) put together: "ADD", "MULTIPLY", "MAXIMUM" ..."""
+    node = nodes.new("ShaderNodeMath")
+    node.operation = how
+    for socket, value in zip(node.inputs, (a, b)):
+        if isinstance(value, (int, float)):
+            socket.default_value = value
+        else:
+            links.new(value, socket)
+    return node.outputs[0]
+
+
+def _shaded(nodes, links, color, shade):
+    """A color times another one."""
+    node = nodes.new("ShaderNodeVectorMath")
+    node.operation = "MULTIPLY"
+    links.new(color, node.inputs[0])
+    links.new(shade, node.inputs[1])
+    return node.outputs[0]
+
+
+def _stretched(nodes, links, where, scale):
+    mapping = nodes.new("ShaderNodeMapping")
+    mapping.inputs["Scale"].default_value = scale
+    links.new(where, mapping.inputs["Vector"])
+    return mapping.outputs["Vector"]
+
+
+def _moved(nodes, links, where, amount):
+    """The place in the pattern, moved by a random amount (0..1) to somewhere else in it."""
+    far = nodes.new("ShaderNodeVectorMath")
+    far.operation = "MULTIPLY_ADD"
+    links.new(amount, far.inputs[0])
+    far.inputs[1].default_value = (17.0, 31.0, 23.0)
+    links.new(where, far.inputs[2])
+    return far.outputs[0]
+
+
+def _along_the_face(nodes, links, where):
+    """The place on a surface as (across, 0, up) whichever way it faces, so brushing and weaving run along it: on top of
+    a thing up is towards the back, on its sides across is."""
+    parts_, faces = nodes.new("ShaderNodeSeparateXYZ"), nodes.new("ShaderNodeSeparateXYZ")
+    links.new(where, parts_.inputs[0])
+    links.new(nodes.new("ShaderNodeTexCoord").outputs["Normal"], faces.inputs[0])
+    square = [_math(nodes, links, "MULTIPLY", faces.outputs[i], faces.outputs[i]) for i in range(3)]
+    level, sideways = _math(nodes, links, "GREATER_THAN", square[2], 0.6), _math(nodes, links, "GREATER_THAN", square[0], 0.6)
+
+    def either(which, yes, no):
+        return _math(nodes, links, "ADD", _math(nodes, links, "MULTIPLY", yes, which), _math(nodes, links, "MULTIPLY", no, _math(nodes, links, "SUBTRACT", 1.0, which)))
+
+    x, y, z = parts_.outputs
+    flat = nodes.new("ShaderNodeCombineXYZ")
+    links.new(either(sideways, y, x), flat.inputs[0])
+    links.new(either(level, y, z), flat.inputs[2])
+    return flat.outputs[0]
+
+
+def _planks(nodes, links, where, scale):
+    """Floorboards running away from the camera: each one a piece of its own, and (their tone, their height) with the
+    narrow gaps between them."""
+    turned = nodes.new("ShaderNodeMapping")
+    turned.inputs["Rotation"].default_value = (0, 0, math.radians(90))
+    links.new(where, turned.inputs["Vector"])
+    boards = nodes.new("ShaderNodeTexBrick")
+    boards.offset, boards.offset_frequency = 0.37, 2
+    for socket, value in (("Color1", (0, 0, 0, 1)), ("Color2", (1, 1, 1, 1)), ("Mortar", (0.5, 0.5, 0.5, 1)), ("Scale", 1.0), ("Mortar Size", 0.0012 * scale), ("Mortar Smooth", 0.3), ("Bias", 0.0), ("Brick Width", 1.7 * scale), ("Row Height", 0.14 * scale)):
+        boards.inputs[socket].default_value = value
+    links.new(turned.outputs["Vector"], boards.inputs["Vector"])
+    which, gap = boards.outputs[0], boards.outputs[1]
+    tone = _shaded(nodes, links, _ramp(nodes, links, which, ((0.0, (0.78,) * 3), (1.0, (1.1,) * 3))), _ramp(nodes, links, gap, ((0.0, (1.0,) * 3), (1.0, (0.12,) * 3))))
+    return _moved(nodes, links, where, which), (tone, _math(nodes, links, "SUBTRACT", 1.0, gap))
+
+
+def _veins(nodes, links, where, grain, cloud):
+    """Marble's veins, 0..1: long ones that come and go, with finer ones between them, over a faint cloud."""
+
+    def lines(scale, width, distortion):
+        # A vein runs where a smooth pattern crosses its middle.
+        pattern = _noise(nodes, links, where, scale / grain, detail=7, distortion=distortion)
+        return _ramp(nodes, links, pattern, ((0.5 - width, (0,) * 3), (0.5, (1,) * 3), (0.5 + width * 0.6, (0,) * 3)))
+
+    there = _ramp(nodes, links, _noise(nodes, links, where, 1.7 / grain, detail=2), ((0.4, (0.04,) * 3), (0.62, (1,) * 3)))
+    veins = _math(nodes, links, "MAXIMUM", lines(1.3, 0.026, 1.2), _math(nodes, links, "MULTIPLY", lines(4.2, 0.012, 0.8), 0.45))
+    clouds = _math(nodes, links, "MULTIPLY", _noise(nodes, links, where, 2.4 / grain, detail=5), cloud)
+    return _math(nodes, links, "ADD", _math(nodes, links, "MULTIPLY", veins, there), clouds)
 
 
 def _noise(nodes, links, where, scale, detail=4, distortion=0.0):
@@ -1028,6 +1133,8 @@ def _bump(nodes, links, shader, height, depth):
     bump.inputs["Strength"].default_value = 1.0
     bump.inputs["Distance"].default_value = depth
     links.new(height, bump.inputs["Height"])
+    if shader.inputs["Normal"].is_linked:  # on top of the bumps it has
+        links.new(shader.inputs["Normal"].links[0].from_socket, bump.inputs["Normal"])
     links.new(bump.outputs["Normal"], shader.inputs["Normal"])
 
 
@@ -1612,7 +1719,7 @@ def room(width=5.0, depth=5.0, height=2.8, walls=None, floor=None, window=(1.8, 
     """The inside of a room, open towards the camera: a back wall, side walls, a ceiling, a skirting board, and a window
     of (width, height) meters in the left wall that rig("sunny_room") shines the sun through (window=None: no window)."""
     walls = walls or surface("paper", "#D9D3C7")
-    floor = floor or surface("wood")
+    floor = floor or surface("floorboards")
     thick, made = 0.14, []
 
     def box(name, low, high, mat):
@@ -1915,6 +2022,7 @@ def rig(name="dark_product", thing=None, strength=1.0, color=None):
 
     EDGE = 100  # strips throw their light at the subject only, so a shiny floor does not mirror them to the camera
     has_floor = any(_is_stage(o) and o.type == "MESH" and not _is_copies(o) for o in scene.objects)
+    dark_studio(name in ("dark_product", "glass", "rim", "night", "neon") and not has_floor)
 
     def wall(tint, glow, soft=0.55):
         """A backdrop of light behind the subject: a round glow that fades to black."""
@@ -2384,7 +2492,7 @@ def _engine_name(engine):
 
 def setup(settings):
     """Size, frame rate, length, engine and quality for this render."""
-    global FPS, FRAMES, WIDTH, HEIGHT, LETTERS, ASSETS
+    global FPS, FRAMES, WIDTH, HEIGHT, LETTERS, ASSETS, _own_samples
     FPS, FRAMES = settings["fps"], settings["frames"]
     WIDTH, HEIGHT = settings["width"], settings["height"]
     LETTERS = settings["letters"]
@@ -2406,6 +2514,7 @@ def setup(settings):
     render.image_settings.compression = 5  # these frames are only passed on: writing them fast matters, not their size
     if render.engine == "CYCLES":
         cycles_quality(settings["samples"])
+        _own_samples = None if settings["samplesGiven"] or settings["samples"] < 64 else settings["samples"]
     else:
         scene.eevee.taa_render_samples = settings["samples"]
         if hasattr(scene.eevee, "use_raytracing"):
@@ -2416,6 +2525,7 @@ def setup(settings):
 
 
 device = "CPU"  # what Cycles renders on, for joEdit's answer
+_own_samples = None  # joEdit's own choice of samples; None when --samples or --draft chose
 
 
 def cycles_quality(samples):
@@ -2427,7 +2537,7 @@ def cycles_quality(samples):
     cycles = scene.cycles
     device = _use_gpu()
     cycles.device = "CPU" if device == "CPU" else "GPU"
-    cycles.samples = samples
+    cycles.samples, cycles.adaptive_min_samples = samples, 0
     cycles.use_adaptive_sampling, cycles.adaptive_threshold = True, 0.05 if samples <= 32 else 0.03
     cycles.use_denoising = True
     cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
@@ -2441,6 +2551,16 @@ def cycles_quality(samples):
     cycles.sample_clamp_indirect = 6
 
 
+def dark_studio(dark=True):
+    """Samples where the light is: most of a dark studio is clean after 16 samples, and its bright edges get a quarter
+    more than usual. The same quality in 15% less time. Rooms and daylight need the usual minimum: their soft bounced
+    light would come out too dark. Samples that --samples or the script chose are kept."""
+    cycles = bpy.context.scene.cycles
+    usual, more = (_own_samples or 0, 0), (round((_own_samples or 0) * 1.25), 16)
+    if _own_samples and (cycles.samples, cycles.adaptive_min_samples) in (usual, more):
+        cycles.samples, cycles.adaptive_min_samples = more if dark else usual
+
+
 def _use_gpu():
     """Turn on the GPU (Metal on Apple, OptiX or CUDA on NVIDIA, HIP on AMD, oneAPI on Intel) and answer its name, or
     "CPU". Only the GPU: sharing frames with the processor was slower."""
@@ -2451,11 +2571,14 @@ def _use_gpu():
             addon.preferences.get_devices()
         except TypeError:
             continue  # not in this Blender
-        found = [d for d in addon.preferences.devices if d.type == kind]
+        # A card whose driver is too old for this Blender is listed too, but cannot render (the ninth value says so).
+        listed = addon.preferences.get_device_list(kind) if hasattr(addon.preferences, "get_device_list") else []
+        too_old = {one[2] for one in listed if len(one) > 8 and not one[8]}
+        found = [d for d in addon.preferences.devices if d.type == kind and d.id not in too_old]
         if found:
             for one in addon.preferences.devices:
-                one.use = one.type == kind
-            return f"{found[0].name} ({kind.capitalize() if kind != 'ONEAPI' else 'oneAPI'})"
+                one.use = one.type == kind and one.id not in too_old
+            return f"{found[0].name} ({ {'METAL': 'Metal', 'OPTIX': 'OptiX', 'ONEAPI': 'oneAPI'}.get(kind, kind)})"
     return "CPU"
 
 

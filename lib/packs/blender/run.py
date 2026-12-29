@@ -1,7 +1,7 @@
-# Runs inside Blender (started by 3d.rs): sets up the render, runs the scene script, renders PNG frames.
+# Runs inside Blender (started by 3d.rs): sets up the render, runs the scene script, renders the frames (PNG, or TIFF for a video).
 # Usage: blender -b --factory-startup --python run.py -- <settings.json>
-# settings: {script, folder, width, height, fps, frames, engine, samples, transparent, fonts, assets, still, printed, view,
-#            result, passes, check}
+# settings: {script, folder, width, height, fps, frames, engine, samples, samplesGiven, transparent, letters, assets, still,
+#            printed, view, result, passes, check, started}
 # It writes the frames to folder/, each pass to folder/<pass>/, and what it found out (the placement report, the device,
 # seconds a frame, credits) to `result` as JSON.
 import contextlib
@@ -338,19 +338,21 @@ def check(result):
     width, height = render.resolution_x, render.resolution_y
     middle = middle_frame()
     small = max(10, round(100 * 640 / max(width, height)))
-    # The middle at full quality, twice: the first render of a scene also loads it.
-    scene.frame_set(middle)
-    loading = render_to(os.path.join(folder, "middle.png"))
-    scene.frame_set(min(middle + 1, scene.frame_end) if scene.frame_end > 1 else 1)
-    each = render_to(os.path.join(folder, "again.png"))
-    result["secondsPerFrame"] = round(each, 2)
-    result["secondsToRenderAll"] = round(max(loading - each, 0) + each * scene.frame_end + 6)
-    render.resolution_percentage = small
-    if render.engine == "CYCLES":
-        kit.cycles_quality(24)
+    # The first and last frame small and quick: this also loads the scene, so the middle one after it, at full size and
+    # quality, takes as long as every frame of the render will.
+    cycles = scene.cycles
+    full = render.resolution_percentage, cycles.samples, cycles.adaptive_threshold  # as the script left them
+    render.resolution_percentage, cycles.samples, cycles.adaptive_threshold = small, min(cycles.samples, 24), 0.05
     for name, frame in (("first", 1), ("last", scene.frame_end)):
         scene.frame_set(frame)
         render_to(os.path.join(folder, name + ".png"))
+    render.resolution_percentage, cycles.samples, cycles.adaptive_threshold = full
+    scene.frame_set(middle)
+    before = time.time() - settings["started"]  # what a render does before its first frame, too: Blender, the script, loading
+    each = render_to(os.path.join(folder, "middle.png"))
+    result["secondsPerFrame"] = round(each, 2)
+    result["secondsToRenderAll"] = round(before + each * scene.frame_end * 1.03)  # and a little to make the video
+    render.resolution_percentage = small
     # Clay views: through the camera, straight down (the camera's side at the bottom), and from the left.
     render.engine = "CYCLES"
     kit.cycles_quality(16)
@@ -417,6 +419,7 @@ except Exception as error:  # a report that fails must not stop the render
     result["scene"] = {"faults": [], "note": f"the placement report failed: {error}"}
 if settings["engine"] == "cycles":
     result["device"] = kit.device
+    result["samples"] = scene.cycles.samples
 if kit.used_assets:
     result["assets"] = kit.used_assets
 if settings.get("check"):
@@ -426,10 +429,14 @@ elif settings.get("still"):
     render_to(os.path.join(folder, "still.png"))
 else:
     scene.render.filepath = os.path.join(folder, "")
+    if not scene.render.film_transparent:
+        # The frames of a video are only passed on: the same pixels as plain TIFF are saved in 8 ms, as PNG in 48.
+        scene.render.image_settings.file_format, scene.render.image_settings.tiff_codec = "TIFF", "NONE"
     started = time.time()
     bpy.ops.render.render(animation=True)
     result["secondsPerFrame"] = round((time.time() - started) / scene.frame_end, 2)
 if settings.get("passes"):
+    scene.render.image_settings.file_format = "PNG"
     try:
         frames = [int(settings["still"])] if settings.get("still") else range(1, scene.frame_end + 1)
         result.update(make_passes(frames, set(settings["passes"])))

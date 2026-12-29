@@ -329,6 +329,40 @@ fn every_rig_and_every_surface_works_and_mistakes_name_the_choices() {
 }
 
 #[test]
+fn a_dark_studio_gets_its_own_samples_and_chosen_ones_are_kept() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    let samples = |name: &str, command: &str, script: &str, more: &[&str]| {
+        let (scene, picture) = (file(&format!("{name}.py")), file(&format!("{name}.png")));
+        fs::write(&scene, format!("shape(\"sphere\", size=0.1, location=(0, 0, 0.05))\nshoot()\n{script}\n")).unwrap();
+        let result = ok_json(&[&["3d", command, &scene, &picture, "--duration", "0.1", "--width", "64", "--height", "36"][..], more].concat());
+        result["samples"].as_f64().unwrap()
+    };
+    assert_eq!(samples("dark", "render", "rig(\"glass\")", &[]), 160.0);
+    assert_eq!(samples("darkfilm", "check", "rig(\"glass\")", &[]), 80.0);
+    assert_eq!(samples("asked", "render", "rig(\"glass\")", &["--samples", "70"]), 70.0);
+    assert_eq!(samples("lighter", "render", "rig(\"glass\")\nrig(\"overcast\")", &[]), 128.0);
+    assert_eq!(samples("own", "check", "bpy.context.scene.cycles.samples = 20\nrig(\"glass\")", &[]), 20.0);
+    assert_eq!(samples("quick", "check", "rig(\"glass\")", &["--engine", "eevee"]), 64.0);
+}
+
+#[test]
+fn every_thing_gets_its_own_piece_of_the_pattern() {
+    if !has_blender() {
+        return skip("Blender not found");
+    }
+    // Two marble tiles side by side, seen from straight above in the same light.
+    let script = "for x in (-0.55, 0.55):\n    shape(\"cube\", size=(1, 1, 0.1), location=(x, 0, 0), material=surface(\"marble\"))\nsky(\"#FFFFFF\")\nstudio_light(\"soft\")\ncamera((0, -0.01, 5), (0, 0, 0), lens=50)\n";
+    fs::write(file("tiles.py"), script).unwrap();
+    ok(&["3d", "render", &file("tiles.py"), &file("tiles.png"), "--width", "320", "--height", "180", "--samples", "16"]);
+    let tiles = image::open(file("tiles.png")).unwrap().to_luma8();
+    let (left, right) = (image::imageops::crop_imm(&tiles, 90, 60, 60, 60).to_image(), image::imageops::crop_imm(&tiles, 170, 60, 60, 60).to_image());
+    let apart = left.pixels().zip(right.pixels()).filter(|(a, b)| a.0[0].abs_diff(b.0[0]) > 12).count();
+    assert!(apart > 100, "the tiles have the same veins ({apart} pixels differ)");
+}
+
+#[test]
 fn the_asset_catalogue_is_pinned_and_searchable() {
     let mut starters = 0;
     for (name, asset) in joedit::core::shared::CATALOGUE_3D.iter() {

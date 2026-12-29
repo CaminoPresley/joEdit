@@ -313,15 +313,21 @@ fn run_blender(script: &str, folder: &Path, options: &RenderOptions, plan: &Plan
         &settings,
         &json!({
             "script": path_string(std::path::absolute(script)?), "folder": path_string(&frame_folder), "width": plan.width, "height": plan.height,
-            "fps": plan.fps, "frames": plan.frames, "engine": plan.engine, "samples": plan.samples, "transparent": options.transparent,
+            "fps": plan.fps, "frames": plan.frames, "engine": plan.engine, "samples": plan.samples,
+            "samplesGiven": options.samples.is_some(), "transparent": options.transparent,
             "letters": path_string(&letters), "assets": path_string(ASSETS.join("3d")), "still": still, "printed": path_string(&printed_file),
             "view": view, "result": result_file, "passes": options.passes, "check": job == Job::Check,
+            "started": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64(),
         }),
     )?;
     // The scene runner (built into the program, written to packs/blender/ the first time).
     let run_py = write_pack_files("blender")?.join("run.py");
     let mut command = std::process::Command::new(find_blender()?);
     command.args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"]).arg(&run_py).arg("--").arg(&settings).stdin(std::process::Stdio::null());
+    // An NVIDIA card follows twice as many light paths at once: the same picture in 4% less time, for 0.4 GB.
+    if hardware().cards > 0 && hardware().vram_gb >= 7.5 && std::env::var_os("CYCLES_CONCURRENT_STATES_FACTOR").is_none() {
+        command.env("CYCLES_CONCURRENT_STATES_FACTOR", "2");
+    }
     // One Blender at a time, also when an agent asks for several shots at once: each fills the graphics memory, and
     // together they would swap for minutes. The lock goes when this ends, however it ends.
     std::fs::create_dir_all(&*PACK_ENVIRONMENTS)?;
@@ -371,7 +377,8 @@ fn run_blender(script: &str, folder: &Path, options: &RenderOptions, plan: &Plan
 }
 
 fn count_frames(folder: &Path) -> usize {
-    std::fs::read_dir(folder).map(|entries| entries.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".png")).count()).unwrap_or(0)
+    let is_frame = |name: &str| name.ends_with(".png") || name.ends_with(".tif");
+    std::fs::read_dir(folder).map(|entries| entries.flatten().filter(|e| is_frame(&e.file_name().to_string_lossy())).count()).unwrap_or(0)
 }
 
 // "shot.mp4" and "depth" → "shot-depth.mp4" (a picture's passes are .png, so no value is lost).
@@ -382,7 +389,7 @@ fn pass_file(output: &str, pass: &str, still: bool) -> String {
 
 // Put what Blender found out into an answer: the report, the credits of the assets, what was printed.
 fn tell(result: &mut Answer, found: &Value, printed: &str) {
-    for key in ["device", "secondsPerFrame", "secondsToRenderAll", "depthMeters", "scene"] {
+    for key in ["device", "samples", "secondsPerFrame", "secondsToRenderAll", "depthMeters", "scene"] {
         if let Some(value) = found.get(key) {
             result.insert(key.into(), value.clone());
         }
@@ -420,7 +427,13 @@ fn render_with_view(script: &str, output: &str, options: &RenderOptions, view: &
             if still {
                 return ffmpeg(&strings!["-i", file_in(from, name), "-frames:v", "1", "-update", "1", to]).map(drop);
             }
-            let mut args = strings!["-framerate", plan.fps, "-start_number", "1", "-i", file_in(from, "%04d.png")];
+            let mut args = strings!["-framerate", plan.fps, "-start_number", "1"];
+            if from.join("0001.tif").exists() {
+                // A TIFF does not say that its colors are sRGB, as a PNG does.
+                args.extend(strings!["-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "pc", "-i", file_in(from, "%04d.tif")]);
+            } else {
+                args.extend(strings!["-i", file_in(from, "%04d.png")]);
+            }
             args.extend(video_encoder(to, transparent, false));
             args.push(to.to_string());
             ffmpeg(&args).map(drop)
@@ -527,6 +540,7 @@ pub fn assets(words: &str) -> Result<Answer> {
 const STUDIO: &str = r##"
 def studio(color):
     light = kit._luminance(hex_color(color))
+    dark_studio(light < 0.1)
     power = 1 - 0.8 * light  # on white, white things need shade to show
     hdri("studio", 0.3 * power, see=color)
     ground(color, reflect=0.8, shadow_only=light > 0.4)  # a light backdrop runs on without a horizon
