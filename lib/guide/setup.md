@@ -5,20 +5,20 @@
 `joedit install <name>`. Tell the user how big a download is, and ask before a large one. `install`, `setup` and `update` are the only commands that go online: after an install, everything runs offline.
 | For | Add |
 |---|---|
-| **a film from an idea** | `film`: all of `image`, `videogen` with `14b`, `song`, `sfx`, `expressive`, `talk`, `kokoro`, `depth`, `read`, `whisper`, `vision` and `instruments`, in one go: about 60 GB on a Mac, 95 GB with an NVIDIA GPU. What can't run here is named, and the rest goes on |
+| **a film from an idea** | `film`: all of `image`, `videogen` with `14b`, `song`, `sfx`, `expressive`, `talk`, `kokoro`, `depth`, `read`, `speech`, `vision` and `instruments`, in one go: about 60 GB on a Mac, 95 GB with an NVIDIA GPU. What can't run here is named, and the rest goes on |
 | edited video, films from footage and drawings, sound, podcasts, pictures, titles; looks, effects, transitions, particles | nothing more |
 | pictures from words and references, edits by instruction | `image` (FLUX.2 klein: 5 GB on a Mac, about 25 GB with NVIDIA). `--extra z-image` adds a model for candid photos from words alone; `--extra upscale` adds SeedVR2, the better enlarger for photos (Apple Silicon) |
 | clips from a still or from words | `videogen` (Wan 2.2: 14 GB on a Mac, 24 GB or more with NVIDIA), best with `--extra 14b` (21 GB more), which stays true to a still and can end on a chosen picture |
 | sound effects and ambience from words | `sfx` (4 GB, about half a minute a sound), or `stable-audio` (1.7 GB, seconds a sound, up to 2 minutes long, stereo; its licence has conditions) |
 | songs from words | `song` (about 10 GB) |
 | composed music | `instruments` |
-| captions, transcripts, cutting by what is said, filler removal | `whisper` (`whisper-tiny`, `whisper-small`, `whisper-turbo` for other speeds) |
+| captions, transcripts, cutting by what is said, filler removal | `speech` (870 MB with the `whisper` it brings; 25 European languages). Other languages: `whisper` alone is enough, `whisper-turbo` is better |
 | voice-overs; a voice that takes direction, laughs and speaks 7 languages | `kokoro` (330 MB); `expressive` (1.7 GB) |
 | a photo that speaks a recording, with consent | `talk` (195 MB) |
 | cloned voices, with consent | `clone` (brings `watermark`) |
 | cut-outs; depth and depth moves on photos | `cutout`; `depth` |
 | searching footage, tracking, reframing, blurring faces, reading text in pictures | `vision`, `objects`, `faces`, `read` |
-| searching and naming sounds; who speaks when | `sounds`; `speakers` |
+| searching and naming sounds; who speaks when; beats and bars of any music | `sounds`; `speakers`; `beats` |
 | splitting music into vocals, drums, bass and other | `stems` |
 | bigger pictures and video; smoother or slower motion | `upscaler` (Real-ESRGAN); `interpolator` (RIFE) |
 | 3D | Blender (`doctor` says how to install it), and `3d`: a starter set of models, surfaces, skies and people (390 MB); one more by name, `3d:sofa_02,marble_01` (`joedit 3d assets <words>` finds them) |

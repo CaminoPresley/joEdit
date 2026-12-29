@@ -2278,7 +2278,7 @@ impl Project {
         let kept = self.path(&format!(".joedit-cache/words-{}.json", fingerprint(&json!([file, stats.len(), modified_ms(&stats)]))));
         if !Path::new(&kept).is_file() {
             make_folder(&kept).ok()?;
-            listen::transcribe(file, &kept, "base", "").ok()?;
+            listen::transcribe(file, &kept, "", "").ok()?;
         }
         listen::transcript_words(&read_json(&kept).ok()?, &kept).ok().filter(|words| !words.is_empty())
     }
@@ -4049,7 +4049,7 @@ pub fn new_film(folder: &str, request: &str, kind: Option<&str>, shape: Option<&
 /// `joedit install film`: everything a film needs on this computer, one after another. What cannot be installed here is
 /// said, and the rest goes on.
 pub fn install_film(engines: &Engines) -> Result<Answer> {
-    let mut names: Vec<String> = ["kokoro", "depth", "read", "whisper", "vision", "instruments"].map(String::from).to_vec();
+    let mut names: Vec<String> = ["kokoro", "depth", "read", "speech", "vision", "instruments"].map(String::from).to_vec();
     for can in [engines.can_picture, engines.can_video, engines.can_talk, engines.can_voice, engines.can_sound, engines.can_music] {
         // Each engine says its own install command: "joedit install videogen --extra 14b".
         if let Some(name) = can()["install"].as_str().and_then(|install| install.split(" install ").nth(1)).map(str::to_string)

@@ -2944,7 +2944,7 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
         if options.speakers == Some(true) {
             listen::speakers(&speech, &partial, &listen::SpeakersOptions { model: options.model.clone(), ..Default::default() })?;
         } else {
-            listen::transcribe(&speech, &partial, options.model.as_deref().unwrap_or("base"), "")?;
+            listen::transcribe(&speech, &partial, options.model.as_deref().unwrap_or(""), "")?;
         }
         move_file(&partial, &transcript)?;
     }
@@ -3420,9 +3420,9 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
         let beats = match (&movie.beat_sync, &backing) {
             (Some(BeatSync::On(true)), Some(backing)) => match &backing.beats {
                 Some(beats) => beats.clone(),
-                None => listen::beats(&backing.file, 4)?.beats,
+                None => listen::beats(&backing.file, 0)?.beats,
             },
-            (Some(BeatSync::File(sync)), _) => listen::beats(&path_from(&base, sync), 4)?.beats,
+            (Some(BeatSync::File(sync)), _) => listen::beats(&path_from(&base, sync), 0)?.beats,
             _ => Vec::new(),
         };
         let lengths = plan_times(&movie, &base, fps, &beats)?;
@@ -3749,7 +3749,7 @@ pub fn templates() -> [(&'static str, &'static str, Value); 6] {
             "short",
             "Vertical social video (9:16): hook title, two clips with a name tag, call to action, ducked music, karaoke captions",
             json!({
-                "notes": "Replace clip1.mp4, clip2.mp4 and music.mp3 with your files. Captions transcribe the sound (needs: install whisper).",
+                "notes": "Replace clip1.mp4, clip2.mp4 and music.mp3 with your files. Captions transcribe the sound (needs: install speech).",
                 "size": "1080x1920",
                 "fps": 30,
                 "look": "vivid",

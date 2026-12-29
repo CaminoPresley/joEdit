@@ -384,7 +384,7 @@ fn program_path(program: &str) -> String {
     }
 }
 
-fn not_installed(program: &str, error: std::io::Error) -> Error {
+pub fn not_installed(program: &str, error: std::io::Error) -> Error {
     if error.kind() == std::io::ErrorKind::NotFound && (program == "ffmpeg" || program == "ffprobe") {
         anyhow!("This needs the ffmpeg add-on (video, sound and most commands). Run: {CLI} setup")
     } else if error.kind() == std::io::ErrorKind::NotFound {
@@ -3593,6 +3593,21 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
         ("whisper-small", model("onnx-community/whisper-small_timestamped", whisper_files("encoder_model"), "transcribe --model small: more accurate. 590 MB", "MIT")),
         ("whisper-turbo", model("onnx-community/whisper-large-v3-turbo_timestamped", whisper_files("encoder_model_q4"), "transcribe --model turbo: most accurate. 760 MB", "MIT")),
         (
+            "speech",
+            // NVIDIA's Parakeet TDT 0.6B v3 as ONNX, in 8 bits. Whisper comes with it: it says which language is spoken,
+            // and hears the languages this one does not.
+            AiModel {
+                revision: "14bad591109f9512ad41f964d38c55b3c5d4a67e",
+                with: Some("whisper"),
+                ..model(
+                    "istupakov/parakeet-tdt-0.6b-v3-onnx",
+                    strings!["vocab.txt", "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx"],
+                    "listen transcribe, captions, speakers: far fewer wrong words and better word times in 25 European languages (NVIDIA Parakeet). 660 MB",
+                    "CC-BY-4.0",
+                )
+            },
+        ),
+        (
             "kokoro",
             model(
                 "onnx-community/Kokoro-82M-v1.0-ONNX",
@@ -3650,7 +3665,29 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
                 "MIT",
             ),
         ),
-        ("speakers", model("Xenova/wavlm-base-plus-sv", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "listen speakers: who speaks when, from voice fingerprints (WavLM). 400 MB", "MIT")),
+        (
+            "speakers",
+            // WeSpeaker's ResNet34-LM (voice prints), with pyannote's segmentation (which voice speaks at every moment).
+            AiModel {
+                revision: "6a61a1833ff2583aabeba044f5c8221f00b67ceb",
+                with: Some("speaker-turns"),
+                ..model("onnx-community/wespeaker-voxceleb-resnet34-LM", strings!["onnx/model.onnx"], "listen speakers: who speaks when, also when two talk at once (WeSpeaker and pyannote). 33 MB", "CC-BY-4.0")
+            },
+        ),
+        (
+            "speaker-turns",
+            AiModel {
+                revision: "733a93b6473d019a773298e08cefa686894b1854",
+                ..model("onnx-community/pyannote-segmentation-3.0", strings!["onnx/model.onnx"], "listen speakers: where each voice speaks (installed with speakers). 6 MB", "MIT")
+            },
+        ),
+        (
+            "beats",
+            AiModel {
+                revision: "1677583e5382330c61ea206c5b84a1460f5cbe0a",
+                ..model("openmirlab/beat-this-onnx", strings!["beat_this_small0.onnx"], "listen beats, beatSync: the beats and bars of any music, also without drums (Beat This!). 11 MB", "MIT")
+            },
+        ),
         ("faces", model("opencv/face_detection_yunet", strings!["face_detection_yunet_2023mar.onnx"], "look faces, look track --what face, video blur-faces: find faces (YuNet). 0.2 MB", "MIT")),
         (
             "stems",
@@ -3876,6 +3913,14 @@ pub fn load_model<T: Send + Sync + 'static>(key: &str, load: impl FnOnce() -> Re
     kept.downcast::<T>().map_err(|_| anyhow!("The model \"{key}\" was loaded as another type."))
 }
 
+/// Let go of a model that is not needed any more in this run, so its memory is free for the next one. key: as in
+/// `load_model`; name: the AI model whose files it runs. (Asked for again, it is loaded again.)
+pub fn forget_model(key: &str, name: &str) {
+    let Ok(folder) = require_model(name) else { return };
+    let files = format!("onnx:{}", folder.display());
+    LOADED_MODELS.lock().unwrap_or_else(|e| e.into_inner()).retain(|loaded, _| loaded != key && !loaded.starts_with(&files));
+}
+
 /// The model files that run on the GPU: the ones that measured faster there with the same output (M5 Pro, ONNX Runtime
 /// 1.31 with its WebGPU plug-in 0.5.0; milliseconds per run on the CPU and on the GPU). Not here, also measured: vision
 /// and sounds (about 1.4x, but slower than the CPU when the GPU is busy), faces (no faster), stems (1.3x, but it needs
@@ -3886,7 +3931,7 @@ const GPU_MODELS: &[(&str, &str)] = &[
     ("read", "onnx/vision_encoder.onnx"),    // 375 → 194
     ("read", "onnx/encoder_model_q4.onnx"),  // 100 → 27
     ("whisper", "onnx/encoder_model.onnx"),  // 77 → 35
-    ("speakers", "onnx/model.onnx"),         // 68 → 31
+    ("speakers", "onnx/model.onnx"),         // `listen speakers` on 26 minutes of talk: 31.8 s → 9.2 s
 ];
 
 /// One ONNX file of an installed model, ready to run with ONNX Runtime (lock it to run: `session.lock()`).

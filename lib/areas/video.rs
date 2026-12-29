@@ -1303,7 +1303,7 @@ fn transcript_words(input: &str, folder: &Path, transcript: Option<&str>, model:
         Some(transcript) => transcript.to_string(),
         None => {
             let made = file_in(folder, "words.json");
-            listen::transcribe(input, &made, model.unwrap_or("base"), "")?;
+            listen::transcribe(input, &made, model.unwrap_or(""), "")?;
             made
         }
     };
@@ -2714,7 +2714,7 @@ pub fn commands() -> Commands {
         (
             "captions",
             Command::new(
-                "captions <input> <output> [--transcript words.json] [--style karaoke|pop|bold|minimal] [--position bottom|center|top] [--animation none|fade|pop] [--font \"Bebas Neue\"] [--size N] [--color white] [--highlight \"#FFD166\"] [--box \"rgba(0,0,0,0.6)\"|none] [--uppercase] [--max-chars N] [--max-lines 2] [--margin 0.12] [--speakers] [--brand brand.json] [--model base]  (--speakers: a color per speaker; use a transcript from listen speakers)",
+                "captions <input> <output> [--transcript words.json] [--style karaoke|pop|bold|minimal] [--position bottom|center|top] [--animation none|fade|pop] [--font \"Bebas Neue\"] [--size N] [--color white] [--highlight \"#FFD166\"] [--box \"rgba(0,0,0,0.6)\"|none] [--uppercase] [--max-chars N] [--max-lines 2] [--margin 0.12] [--speakers] [--brand brand.json] [--model auto]  (--speakers: a color per speaker; use a transcript from listen speakers)",
                 |a| {
                     let (input, output) = in_out(a)?;
                     let layout = graphics::CaptionLayout {
@@ -2746,7 +2746,7 @@ pub fn commands() -> Commands {
             "remove-fillers",
             Command::new(
                 format!(
-                    "remove-fillers <input> <output> [--transcript words.json] [--transcript-out cut.json] [--words {},...] [--repeats true|false] [--model base]  (cuts um, uh and stutters; --transcript-out saves the transcript for the cut file)",
+                    "remove-fillers <input> <output> [--transcript words.json] [--transcript-out cut.json] [--words {},...] [--repeats true|false] [--model auto]  (cuts um, uh and stutters; --transcript-out saves the transcript for the cut file)",
                     FILLERS[..3].join(",")
                 ),
                 |a| {
@@ -2778,7 +2778,7 @@ pub fn commands() -> Commands {
         (
             "remove-silence",
             Command::new(
-                "remove-silence <input> <output> [--min 0.6] [--db -35] [--pad 0.1] [--transcript words.json] [--transcript-out cut.json] [--model base]  (automatic jump cuts; --transcript-out saves the transcript for the cut file)",
+                "remove-silence <input> <output> [--min 0.6] [--db -35] [--pad 0.1] [--transcript words.json] [--transcript-out cut.json] [--model auto]  (automatic jump cuts; --transcript-out saves the transcript for the cut file)",
                 |a| {
                     let (input, output) = in_out(a)?;
                     let words = TranscriptOut { transcript: a.flag_string("transcript"), output: a.flag_string("transcript-out"), model: a.flag_string("model") };
