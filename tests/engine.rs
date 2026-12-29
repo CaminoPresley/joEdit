@@ -137,6 +137,17 @@ fn programs_are_found_on_the_path_like_the_shell_finds_them() {
 }
 
 #[test]
+fn the_gpu_plug_in_keeps_its_licences_beside_it() {
+    let folder = LIBS.join("onnxruntime");
+    if !folder.join("VERSION-GPU").exists() {
+        return skip("no GPU plug-in for ONNX Runtime on this system");
+    }
+    let text = |name: &str| fs::read_to_string(folder.join(name)).unwrap_or_default();
+    assert!(text("LICENSE-GPU").contains("MIT License"));
+    assert!(text("ThirdPartyNotices-GPU.txt").contains("Dawn"));
+}
+
+#[test]
 fn an_ffmpeg_that_stops_early_but_exits_well_is_never_taken_for_a_success() {
     let bad = BadFfmpeg::new("bad-ffmpeg", &["opencv"]);
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=2", "-pix_fmt", "yuv420p", &file("whole.mp4")]);

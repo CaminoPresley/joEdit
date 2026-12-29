@@ -165,15 +165,18 @@ pub fn onnx_gpu_build(os: &str, arch: &str) -> Option<(&'static str, &'static st
     })
 }
 
-/// True if a folder holds the pinned GPU plug-in of a system, or there is none for it.
+// The plug-in's licence and the notices of what it is built from: (inside the package's licenses/, beside the libraries).
+const ONNX_GPU_LICENCES: [(&str, &str); 2] = [("LICENSE", "LICENSE-GPU"), ("ThirdPartyNotices.txt", "ThirdPartyNotices-GPU.txt")];
+
+/// True if a folder holds the pinned GPU plug-in of a system with its licences, or there is none for it.
 pub fn onnx_gpu_ready(folder: &std::path::Path, os: &str, arch: &str) -> bool {
     onnx_gpu_build(os, arch).is_none_or(|(_, _, libraries)| {
-        libraries.iter().all(|library| folder.join(library).exists())
+        libraries.iter().chain(ONNX_GPU_LICENCES.iter().map(|(_, file)| file)).all(|file| folder.join(file).exists())
             && first_line_is(&folder.join("VERSION-GPU"), &format!("onnxruntime-ep-webgpu {ONNX_GPU_VERSION} {}", libraries[0]))
     })
 }
 
-/// Put the GPU plug-in (and a VERSION-GPU note) in ONNX Runtime's folder, unless it is already there or this system
+/// Put the GPU plug-in (with its licences and a VERSION-GPU note) in ONNX Runtime's folder, unless it is already there or this system
 /// has none.
 pub fn fetch_onnx_gpu(folder: &std::path::Path, os: &str, arch: &str) -> Result<(), String> {
     use std::io::Read;
@@ -190,14 +193,19 @@ pub fn fetch_onnx_gpu(folder: &std::path::Path, os: &str, arch: &str) -> Result<
     }
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(package)).map_err(|e| failed(e.to_string()))?;
-    for library in libraries {
+    let mut files: Vec<(String, &str)> = libraries.iter().map(|library| (format!("onnxruntime_ep_webgpu/{library}"), *library)).collect();
+    files.extend(ONNX_GPU_LICENCES.map(|(inside, file)| (format!("onnxruntime_ep_webgpu-{ONNX_GPU_VERSION}.dist-info/licenses/{inside}"), file)));
+    for (inside, file) in files {
         let mut bytes = Vec::new();
-        zip.by_name(&format!("onnxruntime_ep_webgpu/{library}")).map_err(|e| failed(e.to_string()))?.read_to_end(&mut bytes).map_err(|e| failed(e.to_string()))?;
-        let part = folder.join(format!("{library}.part"));
+        zip.by_name(&inside).map_err(|e| failed(e.to_string()))?.read_to_end(&mut bytes).map_err(|e| failed(e.to_string()))?;
+        let part = folder.join(format!("{file}.part"));
         std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(&part, folder.join(library)).map_err(|e| e.to_string())?;
+        std::fs::rename(&part, folder.join(file)).map_err(|e| e.to_string())?;
     }
-    let note = format!("onnxruntime-ep-webgpu {ONNX_GPU_VERSION} {}\n{url}\nsha256 {sha256}\nMIT License, Microsoft: https://onnxruntime.ai\n", libraries[0]);
+    let mut note = format!("onnxruntime-ep-webgpu {ONNX_GPU_VERSION} {}\n{url}\nsha256 {sha256}\nMIT License, Microsoft: https://onnxruntime.ai (LICENSE-GPU, ThirdPartyNotices-GPU.txt)\n", libraries[0]);
+    if libraries.contains(&"dxcompiler.dll") {
+        note += "dxcompiler.dll: DirectX Shader Compiler, Microsoft, LLVM Release License: https://github.com/microsoft/DirectXShaderCompiler/blob/main/LICENSE.TXT\n";
+    }
     std::fs::write(folder.join("VERSION-GPU"), note).map_err(|e| e.to_string())
 }
 
