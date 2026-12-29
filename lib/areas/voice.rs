@@ -250,19 +250,19 @@ const SHORT_FORMS: &[(&str, &str)] = &[
     (r"\bGov\.(?= [A-Z])", "Governor"), (r"\bLt\.(?= [A-Z])", "Lieutenant"), (r"\bCapt\.(?= [A-Z])", "Captain"), (r"\bSgt\.(?= [A-Z])", "Sergeant"),
     (r"\bCol\.(?= [A-Z])", "Colonel"), (r"\bRev\.(?= [A-Z])", "Reverend"), (r"\bHon\.(?= [A-Z])", "Honorable"), (r"\bMt\.(?= [A-Z])", "Mount"),
     // "Baker St. in" is a street, "St. Paul" a saint.
-    (r"(?<=[a-z] )St\.?(?= [a-z]|[,;:!?]|\.?$)", "Street"), (r"\bSt\.(?= [A-Z])", "Saint"),
-    (r"(?<=[a-z] )Ave\b\.?(?= [a-z]|[,;:!?])", "Avenue"), (r"(?<=[a-z] )Rd\b\.?(?= [a-z]|[,;:!?])", "Road"), (r"(?<=[a-z] )Blvd\b\.?(?= [a-z]|[,;:!?])", "Boulevard"),
+    (r"(?<=[a-z] )St\.??(?= [a-z]|[,;:!?]|\.?$)", "Street"), (r"\bSt\.(?= [A-Z])", "Saint"),
+    (r"(?<=[a-z] )Ave\b\.??(?= [a-z]|[,;:!?]|\.?$)", "Avenue"), (r"(?<=[a-z] )Rd\b\.??(?= [a-z]|[,;:!?]|\.?$)", "Road"), (r"(?<=[a-z] )Blvd\b\.??(?= [a-z]|[,;:!?]|\.?$)", "Boulevard"),
     (r"\bJr\b\.?(?= [a-z]|[,;:!?])", "Junior"), (r"\bSr\b\.?(?= [a-z]|[,;:!?])", "Senior"), (r"\bJr\b", "Junior"),
     (r"\bInc\.(?= [a-z]|[,;:!?])", "Incorporated"), (r"\bInc\b", "Incorporated"), (r"\bLtd\.(?= [a-z]|[,;:!?])", "Limited"), (r"\bLtd\b", "Limited"),
     (r"\bCorp\.(?= [a-z]|[,;:!?])", "Corporation"), (r"\bCorp\b", "Corporation"), (r"(?<=[a-z] )Co\.(?= [a-z]|[,;:!?])", "Company"),
-    (r"\b[Vv]s\b\.?", "versus"), (r"\bapprox\.", "approximately"), (r"\bdept\.", "department"), (r"\best\. (?=\d)", "established "), (r"\bmin\.(?= [a-z])", "minutes"),
+    (r"\b[Vv]s\b\.?", "versus"), (r"\bapprox\.", "approximately"), (r"\bdept\.", "department"), (r"\b[Ee]st\. (?=\d)", "established "), (r"\bmin\.(?= [a-z])", "minutes"),
     (r"\b[Nn]o\. ?(?=\d)", "number "), (r"\bNos\. ?(?=\d)", "numbers "), (r"\b[Ff]ig\. ?(?=\d)", "figure "), (r"\b[Vv]ol\. ?(?=\d)", "volume "), (r"\b[Ee]p\. ?(?=\d)", "episode "),
     (r"\bpp\. ?(?=\d)", "pages "), (r"\bp\. ?(?=\d)", "page "), (r"\b[Cc]h\. ?(?=\d)", "chapter "), (r"\b[vV](?=\d+(?:\.\d+)*\b)", "version "),
     (r"\bMon\.(?=[ ,-])", "Monday"), (r"\bTues?\.(?=[ ,-])", "Tuesday"), (r"\bWed\.(?=[ ,-])", "Wednesday"), (r"\bThu(?:rs?)?\.(?=[ ,-])", "Thursday"), (r"\bFri\.(?=[ ,-])", "Friday"),
     (r"\bMon\b(?=\.|-)", "Monday"), (r"\bWed\b(?=\.|-)", "Wednesday"), (r"\bFri\b", "Friday"),
     (r"\bSat\.(?= [a-z0-9]|,|-)", "Saturday"), (r"\bSun\.(?= [a-z0-9]|,|-)", "Sunday"),
-    (r"\bw/o\b", "without"), (r"\bw/(?= ?[a-z])", "with "), (r"\b24/7\b", "24 7"), (r"\b9/11\b", "9 11"), (r"(?<=[a-z])/(?=[a-z])", " or "),
-    (r"\b([CF])#", "${1} sharp"), (r"#(?=\d)", "number "), (r"#(?=[A-Za-z])", "hashtag "), (r"[~≈] ?(?=[\d$€£])", "about "), (r" ?≥ ?", " at least "), (r" ?≤ ?", " at most "), (r" ?± ?", " plus or minus "),
+    (r"\bw/o\b", "without"), (r"\bw/(?= ?[a-z])", "with "), (r"\b24/7\b", "24 7"), (r"\b9/11\b", "9 11"), (r"\band/or\b", "and or"), (r"(?<![/\w.])([a-z]{2,})/([a-z]{2,})(?![/\w])", "$1 or $2"),
+    (r"\b([CF])#", "${1} sharp"), (r"\bC\+\+", "C plus plus"), (r"#(?=\d)", "number "), (r"#(?=[A-Za-z])", "hashtag "), (r"[~≈] ?(?=[\d$€£])", "about "), (r" ?≥ ?", " at least "), (r" ?≤ ?", " at most "), (r" ?± ?", " plus or minus "),
     (r"(?<=\d) ?[x×] ?(?=\d)", " by "), (r" × ", " times "), (r" ?→ ?", " to "), (r"[™®©]", ""),
 ];
 
@@ -360,11 +360,13 @@ fn read_english(text: &str, american: bool) -> String {
             text = new;
         }
     }
+    rewrite(&mut text, r"(?<=[$€£])\.(?=\d)", |_| "0.".to_string());
     // Money, before or after the number, also from one number to another and per something.
     rewrite(&mut text, &format!(r"(?:\bUS)?([$€£¥]) ?({NUMBER})[-–]\$?({NUMBER})\b"), |f| format!("{} to {}", &f[2], say_money(&f[1], &f[3], "")));
     rewrite(&mut text, &format!(r"(?:\bUS)?([$€£¥]) ?({NUMBER})((?:[KkMBT]|bn|mn|tn|m)\b| (?:hundred|thousand|(?:[bm]|tr)illion)\b)?"), |f| say_money(&f[1], &f[2], f.get(3).map_or("", |s| s.as_str())));
     rewrite(&mut text, &format!(r"\b({NUMBER}) ?([€£¥])"), |f| say_money(&f[2], &f[1], ""));
     rewrite(&mut text, r"(?<=dollars|dollar|cents|euros|euro|pounds|pound|pence)/(?=[a-z])", |_| " per ".to_string());
+    rewrite(&mut text, r"\+(\d{1,3}(?:[ .-]\(?\d{2,4}\)?){2,4})\b", |f| f[1].split([' ', '.', '-']).map(spelled).collect::<Vec<_>>().join(", "));
     // Telephone numbers, digit by digit; fractions; units; times; scores and shapes (16:9).
     rewrite(&mut text, r"(?<![\d.,-])(?:(\+?\d{1,2})[ .-])?(?:\(?(\d{3})\)?[ .-])?(\d{3})[-.](\d{4})\b(?!-\d)", |f| {
         (1..=4).filter_map(|n| f.get(n)).map(|part| spelled(part.as_str())).collect::<Vec<_>>().join(", ")
@@ -1717,19 +1719,12 @@ fn clone_models() -> Result<CloneModels> {
     })
 }
 
-// The decoder, run in ONNX Runtime's parallel mode: in the usual (sequential) mode, the ONNX Runtime joEdit has
-// (1.31) takes about 30 s to plan the memory of this 24,000-step model before it can run; this way, 3.
+// The decoder, without ONNX Runtime's plan of the memory: working one out for this 24,000-step model takes longer than
+// running it, and every length of speech needs a new one. The sound is the same, for half the processor's work.
 fn clone_decoder() -> Result<Model> {
-    use ort::session::builder::AutoDevicePolicy;
     let file = require_model("clone")?.join("onnx").join("conditional_decoder.onnx");
     load_model("clone:decoder", || {
-        let session = onnx_builder(&onnx_environment()?)?
-            .with_auto_device(AutoDevicePolicy::PreferCPU)
-            .map_err(|e| anyhow!("{e}"))?
-            .with_parallel_execution(true)
-            .map_err(|e| anyhow!("{e}"))?
-            .commit_from_file(&file)
-            .map_err(|e| anyhow!("Could not load {}: {e}", file.display()))?;
+        let session = cpu_session()?.with_memory_pattern(false).map_err(|e| anyhow!("{e}"))?.commit_from_file(&file).map_err(|e| anyhow!("Could not load {}: {e}", file.display()))?;
         Ok(std::sync::Mutex::new(session))
     })
 }

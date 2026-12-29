@@ -55,6 +55,9 @@ fn numbers_signs_and_short_forms_are_read_as_a_narrator_says_them() {
         ("Go to www.example.com/start", "Go to W W W dot example dot com slash start"),
         ("Henry VIII, Chapter IV", "Henry the 8th, Chapter 4"),
         ("- one\n- two", "one\ntwo"),
+        ("He and/or she runs 100km/h with TCP/IP.", "He and or she runs 100 kilometers per hour with TCP/IP."),
+        ("It costs $.99 on 5th Ave.", "It costs 99 cents on 5th Avenue."),
+        ("+44 20 7946 0958 in 1984", "4 4, 2 0, 7 9 4 6, 0 9 5 8 in 19 84"),
         ("Version 3.0.0 is 1/2 the size", "Version 3 point 0 point 0 is one half the size"),
     ] {
         assert_eq!(voice::reading(text, "af_heart"), said);
