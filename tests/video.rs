@@ -803,6 +803,17 @@ fn jump_cuts_keep_picture_and_sound_together() {
 }
 
 #[test]
+fn thousands_of_jump_cuts_work() {
+    // A long talk: a beep every second for 40 minutes.
+    setup();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=gray:size=32x32:rate=10", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(440*2*PI*t)*lt(mod(t,1),0.1)':s=8000", "-t", "2400", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", &file("long-talk.mp4")]);
+    let result = ok_json(&["video", "remove-silence", &file("long-talk.mp4"), &file("long-talk-cut.mp4"), "--min", "0.5"]);
+    assert!(result["cuts"].as_u64().unwrap() > 2000, "{result}");
+    let made = info(&file("long-talk-cut.mp4"));
+    near(made.picture_duration, result["after"].as_f64().unwrap(), 0.2);
+}
+
+#[test]
 fn frame_at_the_very_end_gives_the_last_frame() {
     setup();
     let length = info(&file("in.mp4")).duration;

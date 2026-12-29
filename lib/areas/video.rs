@@ -2087,6 +2087,9 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
         bail!("Nothing would be left after the cuts.");
     }
     with_temp_dir(|folder| {
+        // ffmpeg runs inside the temp folder, where ranges.txt is.
+        let [input, output] = [input, output].map(|file| std::path::absolute(file).map(path_string));
+        let (input, output) = (&input?, &output?);
         let mut args = strings!["-i", input];
         if source.has_audio {
             // The sound as raw numbers, cut in Rust (reading and writing a little at a time, so memory stays small).
@@ -2099,9 +2102,9 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
         }
         if has_picture {
             // A steady frame rate first (phone footage changes it), then every frame whose time is inside a range.
-            let half = step / 2.0;
-            let select: Vec<String> = ranges.iter().map(|[a, b]| format!("between(t,{},{})", to_fixed(a - half, 6), to_fixed(b - half, 6))).collect();
-            let filters = format!("{},select='{}',setpts=N/FRAME_RATE/TB", fps_on_screen(fraction(&rate)), select.join("+"));
+            // (The ranges are read from a file: a long talk has more of them than a command line can hold.)
+            fs::write(folder.join("ranges.txt"), in_ranges(&ranges, step / 2.0))?;
+            let filters = format!("{},select=/expr=ranges.txt,setpts=N/FRAME_RATE/TB", fps_on_screen(fraction(&rate)));
             args.extend(strings!["-map", "0:v:0", "-vf", picture_chain(&source, &filters, output)]);
             args.extend(picture_encoder(&source, output));
         }
@@ -2114,9 +2117,19 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
             }
         }
         args.push(output.to_string());
-        ffmpeg(&args)
+        ffmpeg_in(&args, Some(&path_string(folder)))
     })?;
     Ok((probe(output)?.duration(), ranges))
+}
+
+// An ffmpeg expression that is true for times inside these ranges, `early` seconds sooner. It halves them until one is left,
+// so it stays quick and shallow with thousands of them.
+fn in_ranges(ranges: &[[f64; 2]], early: f64) -> String {
+    if let [[a, b]] = ranges {
+        return format!("between(t,{},{})", to_fixed(a - early, 6), to_fixed(b - early, 6));
+    }
+    let (before, after) = ranges.split_at(ranges.len() / 2);
+    format!("if(lt(t,{}),{},{})", to_fixed(after[0][0] - early, 6), in_ranges(before, early), in_ranges(after, early))
 }
 
 // Edit ranges inside 0..duration, moved to the frame grid (step = one frame, 0 = no picture), joined where they touch.
