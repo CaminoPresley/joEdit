@@ -303,6 +303,33 @@ fn a_file_whose_sound_is_cut_off_is_never_replaced() {
 }
 
 #[test]
+fn every_track_of_a_damaged_file_counts() {
+    setup();
+    let picture = ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=24:d=1"];
+    let coded = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
+    // Sound that starts 1.5 s late (what is there ends after 4 s, and it is 4 s long), and a second track, much longer than the first.
+    let late = ["-itsoffset", "1.5", "-f", "lavfi", "-i", "anoisesrc=d=4:a=0.3:seed=1"];
+    let second = ["-f", "lavfi", "-i", "sine=d=1", "-f", "lavfi", "-i", "anoisesrc=d=6:a=0.3:seed=1", "-map", "0", "-map", "1", "-map", "2"];
+    for (name, sound, part) in [("late", &late[..], 0.75), ("second", &second[..], 0.6)] {
+        let (whole, cut) = (file(&format!("{name}-whole.mp4")), file(&format!("{name}-cut.mp4")));
+        run_ffmpeg(&[&picture[..], sound, &coded[..], &[&whole]].concat());
+        cut_off(&whole, part, &cut);
+        let before = fs::read(&cut).unwrap();
+        let run = cli(&["video", "reverse", &cut, &cut]);
+        assert!(run.code == 1 && run.stderr.contains("sound is cut off after"), "{name}: {} {}", run.stdout, run.stderr);
+        assert!(fs::read(&cut).unwrap() == before, "{name} changed the file");
+        ok(&["video", "reverse", &whole, &file("track-back.mp4")]);
+    }
+    // Cut exactly between two packets nothing complains: that is said, and the edit is made.
+    let (whole, cut) = (file("second-whole.mp4"), file("between-packets.mp4"));
+    let packets = std::process::Command::new(joedit::core::shared::FFPROBE.as_str()).args(["-v", "error", "-select_streams", "a:1", "-show_entries", "packet=pos", "-of", "csv=p=0", &whole]).output().unwrap().stdout;
+    let places: Vec<usize> = String::from_utf8_lossy(&packets).lines().filter_map(|line| line.trim_matches(',').parse().ok()).collect();
+    fs::write(&cut, &fs::read(&whole).unwrap()[..places[places.len() / 2]]).unwrap();
+    let run = cli(&["video", "reverse", &cut, &file("between-back.mp4")]);
+    assert!(run.code == 0 && run.stderr.contains("may be cut off"), "{} {}", run.stdout, run.stderr);
+}
+
+#[test]
 fn files_that_do_not_say_when_their_pictures_are_shown_are_reversed_and_joined() {
     // An .avi of H.264 with B-frames gives no times; an .mkv may count them from somewhere else.
     setup();
@@ -786,6 +813,36 @@ fn reframe_follow_keeps_a_moving_subject_in_the_crop() {
     let again = ok_json(&["video", "reframe", &file("moving.mp4"), &file("follow-square.mp4"), "--aspect", "1:1", "--follow"]);
     let (cached, samples) = (again["cached"].as_u64().unwrap(), again["samples"].as_u64().unwrap());
     assert!(result["cached"] == 0 && cached + 1 >= samples, "first {} again {cached} samples {samples}", result["cached"]);
+}
+
+#[test]
+fn reframe_follow_reads_the_video_once_and_makes_the_same_from_its_cache() {
+    if !has_model("objects") || !has_gpu() {
+        return skip("objects model or graphics chip missing");
+    }
+    paint(&file("ball-quick.png"), 100, 100, |x, y| if in_circle(x, y, 50.0, 50.0, 45.0) { RED } else { CLEAR });
+    let watched = BadFfmpeg::new("once", &["onnx-community/dfine_s_coco-ONNX"]);
+    // A quick ball, without a cut and with one (after 2.2 seconds, to a darker place where it is on the left again).
+    let quick = "[0][1]overlay=x='20+t*110':y=130,format=yuv420p";
+    let cut = "[0][1]overlay=x='if(lt(t,2.2),500-t*30,40+(t-2.2)*30)':y=130,format=yuv420p,eq=brightness='if(lt(t,2.2),0,-0.5)':eval=frame";
+    for (name, filter) in [("quick", quick), ("cut", cut)] {
+        let clip = file(&format!("once-{name}.mp4"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0xDDDDDD:s=640x360:r=30:d=4.5", "-i", &file("ball-quick.png"), "-filter_complex", filter, &clip]);
+        let (first, again, asked) = (file("once-first.mp4"), file("once-again.mp4"), file("once-asked.txt"));
+        let _ = fs::remove_file(&asked);
+        let run = watched.cli_with("", &["video", "reframe", &clip, &first, "--aspect", "9:16", "--follow", "--smooth", "1"], &[("ASKED", &asked)]);
+        assert_eq!(run.code, 0, "{name}: {}", run.stderr);
+        // ffmpeg makes the pictures for the looks, reads the frames and writes them. Only a cut is searched for.
+        let commands = fs::read_to_string(&asked).unwrap();
+        let reads = commands.lines().filter(|line| line.contains(&clip)).count();
+        assert_eq!(reads, if name == "cut" { 3 } else { 2 }, "{name}: {commands}");
+        let answer: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+        let cached = ok_json(&["video", "reframe", &clip, &again, "--aspect", "9:16", "--follow", "--smooth", "1"]);
+        assert!(answer["path"] == cached["path"] && answer["cached"] == 0 && cached["cached"] != 0, "{name}: {answer} {cached}");
+        // The frames that were made while the subject was still being found went by the same path.
+        let frames = |video: &str| std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-v", "error", "-i", video, "-map", "0:v", "-f", "framemd5", "-"]).output().unwrap().stdout;
+        assert!(frame_count(&first) == 135 && frames(&first) == frames(&again), "{name}: other frames");
+    }
 }
 
 #[test]
@@ -1643,4 +1700,29 @@ fn footage_with_an_odd_changing_frame_rate_gets_a_usual_one() {
         assert_eq!(info(&file(made)).rate, "48/1", "{made}");
     }
     near(info(&file("odd-rate-out.mp4")).duration, 1.0, 0.05);
+    // Joins and speed get the rate that the other edits pick too.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=r=30:s=64x64:d=1", "-pix_fmt", "yuv420p", &file("usual-rate.mp4")]);
+    ok(&["video", "speed", &file("odd-rate.mp4"), &file("odd-rate-out.mp4"), "--factor", "2"]);
+    ok(&["video", "concat", &file("odd-rate.mp4"), &file("usual-rate.mp4"), &file("odd-rate-join.mp4")]);
+    for made in ["odd-rate-out.mp4", "odd-rate-join.mp4"] {
+        assert_eq!(info(&file(made)).rate, "48/1", "{made}");
+    }
+}
+
+#[test]
+fn raw_video_is_trimmed_at_its_own_rate() {
+    let (raw, made) = (file("raw-rate.h264"), file("raw-rate.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=r=30000/1001:s=320x180:d=3", "-pix_fmt", "yuv420p", &raw]);
+    ok(&["video", "trim", &raw, &made, "--start", "0", "--end", "2"]);
+    assert_eq!((info(&made).rate.as_str(), frame_count(&made)), ("30000/1001", 60));
+}
+
+#[test]
+fn a_transport_stream_is_trimmed_at_the_asked_place() {
+    // A key frame every 2 seconds, in a file so big that ffmpeg, which guesses the place in it, lands on the key frame after it.
+    let (stream, made) = (file("place.ts"), file("place.mp4"));
+    let colors = "color=red:s=640x360:r=25:d=2[r];color=lime:s=640x360:r=25:d=2[g];color=blue:s=640x360:r=25:d=2[b];[r][g][b]concat=n=3,noise=alls=40:allf=t";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", colors, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "50", "-sc_threshold", "0", &stream]);
+    ok(&["video", "trim", &stream, &made, "--start", "2.4", "--end", "5.4"]);
+    assert_eq!(colours(&made), "40 green, 35 blue");
 }

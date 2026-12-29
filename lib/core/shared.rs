@@ -15,7 +15,7 @@
 //! - Program arguments are `&[S]` where `S: AsRef<str>`; mix literals and values with `strings![...]`.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
@@ -501,8 +501,9 @@ pub struct Held {
     pub begins: f64,
     pub picture: f64,
     pub sound: f64,
-    /// When the last packet of all its tracks ends, on the file's own clock (which may not begin at 0).
-    pub end: f64,
+    /// When the last packet of each of its tracks ends (by the track's index), on the file's own clock, and when that begins.
+    pub ends: BTreeMap<u32, f64>,
+    pub start: f64,
     /// Every picture says when it is shown (in an .avi and in raw H.264 they may not).
     pub timed: bool,
     /// What ffmpeg says is wrong with it. (It can find fault with files that have nothing wrong.)
@@ -513,8 +514,8 @@ pub struct Held {
 pub fn held(input: &str, data: &Probe) -> Result<Held> {
     let entries = "packet=codec_type,stream_index,pts_time,dts_time,duration_time,flags:format=start_time";
     let output = output_safely(Process::new(FFPROBE.as_str()).args(["-v", "error", "-show_entries", entries, "-of", "csv", input]).stdin(Stdio::null()))?;
-    let tracks = [data.video(), data.audio()].map(|stream| stream.map(|s| s.index.to_string()));
-    let (mut begins, mut ends, mut end, mut start, mut timed) = (f64::INFINITY, [0.0f64; 2], 0.0f64, 0.0, true);
+    let [video, audio] = [data.video(), data.audio()].map(|stream| stream.map(|s| s.index));
+    let (mut begins, mut ends, mut start, mut timed) = (f64::INFINITY, BTreeMap::new(), 0.0, true);
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let fields: Vec<&str> = line.split(',').collect();
         let number = |n: usize| fields.get(n).map(|text| js_number(text)).filter(|n| n.is_finite());
@@ -522,20 +523,18 @@ pub fn held(input: &str, data: &Probe) -> Result<Held> {
             start = number(1).unwrap_or(0.0);
             continue;
         }
-        let is_in = |track: &Option<String>| track.as_deref() == fields.get(2).copied();
-        timed &= !is_in(&tracks[0]) || number(3).is_some();
+        let track = fields.get(2).and_then(|text| text.parse::<u32>().ok());
+        let in_picture = track.is_some() && track == video;
+        timed &= !in_picture || number(3).is_some();
         // (D: a packet that is not shown.)
         let Some(time) = number(3).or(number(4)).filter(|_| !fields.get(6).is_some_and(|flags| flags.contains('D'))) else { continue };
-        let after = time + number(5).unwrap_or(0.0);
-        end = end.max(after);
-        if is_in(&tracks[0]) {
+        if in_picture {
             begins = begins.min(time);
         }
-        for (end, _) in ends.iter_mut().zip(&tracks).filter(|(_, track)| is_in(track)) {
-            *end = end.max(after);
-        }
+        let end = ends.entry(track.unwrap_or(0)).or_insert(0.0f64);
+        *end = end.max(time + number(5).unwrap_or(0.0));
     }
-    let [mut picture, sound] = ends.map(|end| if end > 0.0 { (end - start).max(0.0) } else { 0.0 });
+    let [mut picture, sound] = [video, audio].map(|track| track.and_then(|track| ends.get(&track)).map_or(0.0, |end| (end - start).max(0.0)));
     if !timed {
         // (ffprobe takes raw H.264 for 25 frames a second, whatever it is.) Where the last frame ends when it is decoded.
         let mut args = counted_ffmpeg();
@@ -543,28 +542,39 @@ pub fn held(input: &str, data: &Probe) -> Result<Held> {
         picture = run("ffmpeg", &args)?.lines().rev().find_map(|line| line.strip_prefix("out_time_us=")).map_or(0.0, js_number) / 1e6;
     }
     let begins = if begins.is_finite() { (begins - start).max(0.0) } else { 0.0 };
-    Ok(Held { begins, picture, sound, end, timed, complaint: String::from_utf8_lossy(&output.stderr).trim().to_string() })
+    Ok(Held { begins, picture, sound, ends, start, timed, complaint: String::from_utf8_lossy(&output.stderr).trim().to_string() })
 }
 
 /// `held`, of a file that an edit puts together again: it is refused when it is cut off, before any work. The one rule for
-/// all of them: ffmpeg finds fault with it, and its picture or its sound is clearly shorter than the file says. Either alone
-/// is true of files with nothing wrong.
+/// all of them: ffmpeg finds fault with it, and one of its pictures or sounds is clearly shorter than the file says. Either
+/// alone is true of files with nothing wrong, and only told.
 pub fn held_whole(input: &str) -> Result<Held> {
     let data = probe(input)?;
     let held = held(input, &data)?;
-    let Some(complaint) = held.complaint.lines().last().map(|line| line.rsplit("] ").next().unwrap_or(line)) else { return Ok(held) };
-    let [picture, sound] = [data.video(), data.audio()].map(|track| track.and_then(|track| track.duration).map(|says| says.min(data.duration())));
-    // (Where only the file says how long it is, that is for all its tracks together, and counts from 0.)
-    let tracks = [("picture", held.picture, picture), ("sound", held.sound, sound), ("video", held.end, picture.is_none().then_some(data.duration()))];
-    for (track, there, says) in tracks {
-        if let Some(says) = says.filter(|says| there + 0.25 < *says) {
-            bail!(
-                "\"{input}\" is damaged: its {track} is cut off after {} of {} seconds ({complaint}). {CLI} video convert <file> <new.mp4> keeps what can be read.",
-                round(there), round(says)
-            );
+    // How long each track is, and says it is, from its own start (a sound can begin later than the picture).
+    let mut tracks: Vec<(&str, f64, f64)> = Vec::new();
+    for track in data.streams.iter().filter(|track| track.disposition.attached_pic == 0) {
+        let name = if track.codec_type == "video" { "picture" } else { "sound" };
+        if let Some(says) = track.duration.filter(|_| ["video", "audio"].contains(&track.codec_type.as_str())) {
+            let end = held.ends.get(&track.index).copied().unwrap_or(0.0);
+            tracks.push((name, (end - track.start_time.unwrap_or(held.start)).max(0.0), says.min(data.duration())));
         }
     }
-    warn(&format!("ffmpeg finds fault with \"{input}\", but all of its length is there ({complaint})."));
+    if tracks.is_empty() {
+        // (Only the file says how long it is: that is for all its tracks together.)
+        tracks.push(("video", held.ends.values().copied().fold(0.0, f64::max) - held.start, data.duration()));
+    }
+    let short = tracks.into_iter().find(|(_, there, says)| there + 0.25 < *says);
+    let complaint = held.complaint.lines().last().map(|line| line.rsplit("] ").next().unwrap_or(line));
+    match (short, complaint) {
+        (Some((track, there, says)), Some(complaint)) => bail!(
+            "\"{input}\" is damaged: its {track} is cut off after {} of {} seconds ({complaint}). {CLI} video convert <file> <new.mp4> keeps what can be read.",
+            round(there), round(says)
+        ),
+        (Some((track, there, says)), None) => warn(&format!("\"{input}\" says that its {track} lasts {} seconds, and only {} are there: it may be cut off.", round(says), round(there))),
+        (None, Some(complaint)) => warn(&format!("ffmpeg finds fault with \"{input}\", but all of its length is there ({complaint}).")),
+        (None, None) => {}
+    }
     Ok(held)
 }
 
@@ -1659,7 +1669,7 @@ fn upright_filter(matrix: &str) -> Option<String> {
 /// before any filter, which fails when the size changes, so here it is turned after it has its one size. None: the file does
 /// not say its pixel format.
 pub fn steady_size(stream: &Stream) -> Option<(Vec<String>, String)> {
-    let before = strings!["-reinit_filter", "0"];
+    let before = strings!["-reinit_filter:v", "0"]; // (sound that changes needs its filters started again)
     if !stream.turned {
         return Some((before, same_size(stream)?));
     }
@@ -1734,10 +1744,10 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(start) = options.start.filter(|s| *s != 0.0) {
         args.extend(strings!["-ss", start]);
     }
-    if options.graph.is_none() && let Some((before, same_size)) = steady_size(video) {
+    let steady = steady_size(video).map(|(before, same_size)| {
         args.extend(before);
-        filters.insert(0, same_size);
-    }
+        same_size
+    });
     args.extend(strings!["-i", input]);
     for file in &options.inputs {
         args.extend(strings!["-i", file]);
@@ -1750,11 +1760,15 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     }
     match &options.graph {
         Some(graph) => {
-            let graph = front.map_or_else(|| graph.clone(), |front| graph_after(graph, 0, &front));
+            let first: Vec<String> = steady.into_iter().chain(front).collect();
+            let graph = if first.is_empty() { graph.clone() } else { graph_after(graph, 0, &first.join(",")) };
             args.extend(strings!["-filter_complex", format!("{graph};[pre]{}[out]", filters.join(",")), "-map", "[out]"]);
         }
         // The same video stream probe described (a file can hold several; ffmpeg alone might pick another).
-        None => args.extend(strings!["-map", format!("0:{}", video.index), "-vf", filters.join(",")]),
+        None => {
+            filters.splice(0..0, steady);
+            args.extend(strings!["-map", format!("0:{}", video.index), "-vf", filters.join(",")]);
+        }
     }
     args.extend(strings!["-f", "rawvideo", "-"]);
     let (messages, stderr) = Messages::new()?;

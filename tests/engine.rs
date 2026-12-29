@@ -178,6 +178,74 @@ fn a_video_that_changes_size_keeps_every_frame() {
     }
 }
 
+// The same with 3 seconds of sound: red small, green big, blue small.
+fn changing_size_with_sound(name: &str) -> String {
+    let (silent, video) = (changing_size(&format!("{name}-silent"), "libx264", &[("red", "320x180"), ("lime", "640x360"), ("blue", "320x180")]), file(&format!("{name}.mp4")));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &silent, "-f", "lavfi", "-i", "sine=d=3", "-c:v", "copy", "-c:a", "aac", &video]);
+    video
+}
+
+#[test]
+fn every_edit_keeps_all_frames_of_a_video_that_changes_its_size() {
+    let video = changing_size_with_sound("sizes");
+    let made = file("sizes-out.mp4");
+    let (once, twice) = ("25 red, 25 green, 25 blue", "50 red, 50 green, 50 blue");
+    let mut edits = vec![
+        (vec!["video", "trim", &video, &made, "--start", "0", "--end", "3"], once),
+        (vec!["video", "speed", &video, &made, "--factor", "0.5"], twice),
+        (vec!["video", "interpolate", &video, &made, "--fps", "50", "--method", "motion"], twice),
+        (vec!["video", "fade", &video, &made, "--in", "0.04"], "1 black, 24 red, 25 green, 25 blue"),
+        (vec!["video", "stabilize", &video, &made], once),
+        (vec!["video", "pip", &video, &video, &made, "--size", "0.2"], once),
+        (vec!["video", "concat", &video, &video, &made], "25 red, 25 green, 25 blue, 25 red, 25 green, 25 blue"),
+    ];
+    if has_model("objects") {
+        edits.push((vec!["video", "reframe", &video, &made, "--aspect", "9:16", "--follow"], once));
+    }
+    if has_asset("interpolator") {
+        edits.push((vec!["video", "interpolate", &video, &made, "--fps", "50", "--method", "ai"], twice));
+    }
+    let mut wrong = Vec::new();
+    for (edit, expected) in edits {
+        let run = cli_within(120, &edit);
+        let seen = if run.code == 0 { colours(&made) } else { run.stderr };
+        if seen != expected {
+            wrong.push(format!("{} {}: {seen}", edit[1], edit[edit.len() - 1]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Over the file itself: a loss there could not be undone.
+    ok(&["video", "reverse", &video, &video]);
+    assert_eq!(colours(&video), "25 blue, 25 green, 25 red");
+}
+
+#[test]
+fn joins_of_unlike_files_never_wait_for_ever() {
+    // ffmpeg waits for itself when a picture changes its size in a command that joins several files.
+    let (sizes, silent) = (changing_size_with_sound("join-sizes"), file("join-sizes-silent.mp4"));
+    let (raw, short) = (file("join-raw.h264"), file("join-short.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=yellow:s=320x180:r=25:d=2", "-pix_fmt", "yuv420p", "-bf", "0", &raw]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=200x300:r=25:d=0.6", "-f", "lavfi", "-i", "sine=d=0.6:r=22050", "-pix_fmt", "yuv420p", &short]);
+    let frames = [(&sizes, 75), (&silent, 75), (&raw, 50), (&short, 15)];
+    let joins = [&[&raw, &sizes][..], &[&sizes, &raw], &[&raw, &silent], &[&silent, &raw], &[&short, &sizes], &[&raw, &sizes, &raw, &silent, &short], &[&sizes, &short, &silent, &sizes, &raw]];
+    for join in joins {
+        let made = file("join-out.mp4");
+        let mut args = vec!["video", "concat"];
+        args.extend(join.iter().map(|clip| clip.as_str()));
+        args.push(&made);
+        let run = cli_within(60, &args);
+        assert_eq!(run.code, 0, "{join:?}: {}", run.stderr);
+        let expected: i32 = join.iter().map(|clip| frames.iter().find(|(name, _)| name == clip).unwrap().1).sum();
+        assert_eq!(frame_count(&made) as i32, expected, "{join:?}");
+    }
+    // Two pictures over each other, and a picture with the sound of another file.
+    let made = file("join-over.mp4");
+    for args in [vec!["video", "overlay", &raw, &sizes, &made], vec!["video", "pip", &sizes, &raw, &made], vec!["video", "add-audio", &silent, &made, "--audio", &sizes]] {
+        let run = cli_within(60, &args);
+        assert_eq!(run.code, 0, "{args:?}: {}", run.stderr);
+    }
+}
+
 #[test]
 fn frames_are_the_same_as_the_processor_decodes() {
     let make = |name: &str, more: &[&str]| {
@@ -266,7 +334,9 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=1,format=yuva420p,colorchannelmixer=aa=0.5", "-c:v", "libvpx-vp9", "-cpu-used", "8",
         "-pix_fmt", "yuva420p", &clear,
     ]);
-    let bad = BadFfmpeg::new("bad-hardware", &[]);
+    let bad = BadFfmpeg::new("bad-hardware", &["onnx-community/dfine_s_coco-ONNX", "opencv"]);
+    let shaky = file("shaky.mp4");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "mandelbrot=s=720x440:r=30:end_scale=2.9,crop=640:360:x='40+20*sin(n)':y='40+20*cos(1.7*n)'", "-t", "1", "-pix_fmt", "yuv420p", &shaky]);
     let (apple, asked) = (has_media_engine(), file("asked.txt"));
     let run = |how: &str, args: &[String], more: &[(&str, &str)]| {
         let _ = fs::remove_file(&asked);
@@ -300,6 +370,17 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         if has_gpu() {
             let blurred = file(&format!("blurred{name}.mp4"));
             check("fx apply", &strings!["fx", "apply", input, blurred, "--effect", "blur"], &blurred, 90, true);
+            check("stabilize", &strings!["video", "stabilize", shaky, blurred], &blurred, 30, true);
+            if has_model("objects") {
+                check("reframe --follow", &strings!["video", "reframe", input, blurred, "--aspect", "16:9", "--follow"], &blurred, 90, true);
+            }
+        }
+        let piped = file(&format!("piped{name}.mp4"));
+        check("reverse", &strings!["video", "reverse", input, piped], &piped, 90, true);
+        fs::copy(&input, &under).unwrap();
+        check("reverse in place", &strings!["video", "reverse", under, under], &under, 90, true);
+        if has_model("faces") {
+            check("blur-faces", &strings!["video", "blur-faces", input, piped], &piped, 90, true);
         }
         // In the background too.
         let later = file(&format!("background{name}.mp4"));
