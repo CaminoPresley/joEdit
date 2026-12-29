@@ -1353,6 +1353,8 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
         // does not keep a caption up for many seconds.
         let words: Vec<listen::Word> = words.into_iter().map(|w| listen::Word { end: w.end.min(w.start + 1.5), ..w }).collect();
         let overlay = file_in(folder, "captions.mov");
+        // (A live recording does not say how long it is: there the captions go to the last word.)
+        let duration = if details.duration > 0.0 { details.duration } else { words.last().map_or(0.0, |word| word.end) };
         let made = graphics::captions_overlay_with(
             &words,
             &overlay,
@@ -1360,7 +1362,7 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
                 width: details.width,
                 height: details.height,
                 fps: edit_fps(&details),
-                duration: details.duration,
+                duration,
                 style: options.style,
                 position: options.position.clone(),
                 brand: Some(load_brand(options.brand.as_deref())?),
@@ -1449,8 +1451,7 @@ pub fn words_after_cut(words: &[listen::Word], ranges: &[[f64; 2]]) -> Vec<liste
 // Save a transcript for the cut file: its words moved to their new times, with its new length.
 fn save_cut_transcript(heard: &Heard, ranges: &[[f64; 2]], length: f64, output: &str) -> Result<()> {
     let words = words_after_cut(&heard.words, ranges);
-    let text = words.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ");
-    let transcript = listen::Transcript { language: heard.language.clone().unwrap_or_default(), text, segments: listen::sentences(&words), words };
+    let transcript = listen::Transcript { language: heard.language.clone().unwrap_or_default(), text: listen::joined(&words), segments: listen::sentences(&words), words };
     if let Some(folder) = Path::new(output).parent().filter(|f| !f.as_os_str().is_empty()) {
         fs::create_dir_all(folder)?;
     }
@@ -1546,10 +1547,11 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
     with_temp_dir(|folder| {
         let mut args = strings!["-i", input];
         if source.has_audio {
-            // The sound as raw numbers, cut in Rust (reading and writing a little at a time, so memory stays small).
+            // The sound as raw numbers, cut in Rust (reading and writing a little at a time, so memory stays small). From
+            // the start of the video, also when the sound begins later, and the track the pauses and words were found in.
             let channels = probe(input)?.audio().and_then(|a| a.channels).unwrap_or(2).clamp(1, 8);
             let (raw, cut) = (file_in(folder, "sound.f32"), file_in(folder, "cut.f32"));
-            ffmpeg(&strings!["-i", input, "-map", "0:a:0", "-vn", "-ac", channels, "-ar", sound::RATE, "-f", "f32le", raw])?;
+            ffmpeg(&strings!["-i", input, "-vn", "-af", format!("aresample={}:async=1:first_pts=0", sound::RATE), "-ac", channels, "-f", "f32le", raw])?;
             cut_sound(&raw, &cut, channels as usize, &ranges, source.duration)?;
             args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", channels, "-i", cut]);
         }
@@ -1684,30 +1686,35 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
     let plain = |word: &str| not_letters.replace_all(&word.to_lowercase(), "").into_owned();
     let audio = listen::mono_samples(input, 16000, 0.0, None)?;
     let pauses = listen::speech_pauses(&audio);
-    // A word goes when it is a filler, or (repeats) when the next word is the same word right after it.
-    // The cut starts at the quietest moment just before the word and runs to the end of the first real pause after
-    // it (word times can be a little off; pauses are exact), or, when the speaker runs straight on, to the quietest
-    // moment before the next word (Whisper often starts words late, so cutting at its start clips the next word).
+    // A word goes when it is a filler, or (repeats) when the next word is the same word right after it ("I I think"; with
+    // a comma or a full stop between them it is said twice on purpose: "Yes, yes."). Not while somebody else speaks too:
+    // their words would go with it.
+    let goes = |n: usize| -> Result<bool> {
+        let word = plain(&words[n].word);
+        let again = |next: &listen::Word| words[n].word.ends_with(char::is_alphanumeric) && word == plain(&next.word) && next.start - words[n].end < 0.6;
+        let unwanted = cut.contains(&word) || (options.repeats && words.get(n + 1).is_some_and(again));
+        Ok(unwanted && !listen::is_talked_over(&audio, [words[n].start, words[n].end])?)
+    };
+    // The cut starts at the quietest moment just before the word and runs to the end of the pause after it (word times
+    // can be a little off; pauses are exact), or, when the speaker runs straight on, to the quietest moment before the
+    // next word. It never reaches into a word that stays: a filler left in is better than a word lost.
     let mut removed = Vec::new();
     let mut gaps: Vec<[f64; 2]> = Vec::new();
     for (n, word) in words.iter().enumerate() {
-        let next = words.get(n + 1);
-        let filler = cut.contains(&plain(&word.word));
-        let stutter = options.repeats
-            && next.is_some_and(|next| !plain(&word.word).is_empty() && plain(&word.word) == plain(&next.word) && next.start - word.end < 0.6);
-        if !filler && !stutter {
+        if !goes(n)? {
             continue;
         }
         removed.push(json!({ "word": word.word, "at": word.start }));
-        let before = n.checked_sub(1).map(|p| words[p].end).unwrap_or(0.0);
-        let from = quietest(&audio, before.max(word.start - 0.25).min(word.start - 0.02), word.start + 0.03, word.start);
-        let pause = pauses.iter().find(|[start, _]| *start >= word.start + 0.05 && *start <= word.end + 0.3);
-        let to = match (pause, next) {
-            (Some([start, end]), _) => start.max(end - 0.03),
-            (None, Some(next)) => quietest(&audio, word.end.min(next.start) - 0.03, word.end.max(next.start) + 0.02, next.start - 0.01),
-            (None, None) => word.end,
+        let before = n.checked_sub(1).map_or(0.0, |p| words[p].end.min(word.start));
+        let next = words.get(n + 1).map_or(f64::INFINITY, |next| next.start.max(word.start));
+        let from = quietest(&audio, before.max(word.start - 0.25), word.start + 0.03, word.start).clamp(before, word.start);
+        let pause = pauses.iter().find(|[start, _]| *start >= word.start + 0.05 && *start <= next.min(word.end + 0.3));
+        let to = match pause {
+            Some([start, end]) => start.max(end - 0.03),
+            None if next.is_finite() => quietest(&audio, word.end.min(next) - 0.03, next, next - 0.01),
+            None => word.end,
         };
-        gaps.push([from.min(word.start), to.max(from)]);
+        gaps.push([from, to.clamp(from, next)]);
     }
     if removed.is_empty() {
         ffmpeg(&["-i", input, "-c", "copy", output])?;

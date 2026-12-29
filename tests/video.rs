@@ -1148,3 +1148,40 @@ fn footage_with_an_odd_changing_frame_rate_gets_a_usual_one() {
     }
     near(info(&file("odd-rate-out.mp4")).duration, 1.0, 0.05);
 }
+
+#[test]
+fn cuts_are_on_time_when_the_sound_starts_later_than_the_picture() {
+    // The sound track begins at 3 s: 2 s of tone, 1 s of silence, 2 s of tone.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:d=8", "-itsoffset", "3", "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*440*t)*not(between(t,2,3))':s=48000:d=5",
+        "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("late-tones.mp4"),
+    ]);
+    ok(&["video", "remove-silence", &file("late-tones.mp4"), &file("late-tight.mp4"), "--min", "0.5"]);
+    let energy = ok_json(&["listen", "energy", &file("late-tight.mp4"), "--every", "0.1"]);
+    let loud = energy["full"].as_array().unwrap().iter().filter(|level| level.as_f64().unwrap() > -20.0).count();
+    assert!((38..=42).contains(&loud), "{loud} tenths of a second of tone are left of 40");
+}
+
+#[test]
+fn remove_fillers_never_cuts_into_a_word_that_stays() {
+    // A tone (the talking) that pauses at 1.45 s, right after the short word behind the "um".
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='0.4*sin(2*PI*300*t)*not(between(t,1.45,2.4))':s=16000:d=4", &file("um-yes.wav")]);
+    let words = r#"{"words":[{"word":"so","start":0.2,"end":0.8},{"word":"um,","start":0.9,"end":1.2},{"word":"yes.","start":1.22,"end":1.45},{"word":"Then","start":2.4,"end":3}]}"#;
+    fs::write(file("um-yes.json"), words).unwrap();
+    let result = ok_json(&["video", "remove-fillers", &file("um-yes.wav"), &file("yes-only.wav"), "--transcript", &file("um-yes.json"), "--transcript-out", &file("yes-only.json")]);
+    assert_eq!(result["count"], 1);
+    let gone = result["before"].as_f64().unwrap() - result["after"].as_f64().unwrap();
+    assert!((0.2..=0.43).contains(&gone), "{result}");
+    let kept: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("yes-only.json")).unwrap()).unwrap();
+    near(kept["words"][1]["end"].as_f64().unwrap() - kept["words"][1]["start"].as_f64().unwrap(), 0.23, 0.02);
+}
+
+#[test]
+fn captions_go_on_a_recording_without_a_length() {
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=3", "-f", "lavfi", "-i", "sine=f=300:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-live", "1", &file("live.mkv"),
+    ]);
+    fs::write(file("live.json"), r#"{"words":[{"word":"Hello","start":0.5,"end":1},{"word":"there","start":1,"end":2.5}]}"#).unwrap();
+    ok(&["video", "captions", &file("live.mkv"), &file("live-captions.mp4"), "--transcript", &file("live.json")]);
+    near(probe(&file("live-captions.mp4")).unwrap().duration(), 3.0, 0.15);
+}
