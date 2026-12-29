@@ -133,7 +133,7 @@ fn cancelling_a_job_stops_the_programs_it_started() {
     let folder = DIR.join("cancel");
     fs::create_dir_all(&folder).unwrap();
     let source = path(&folder.join("long.mp4"));
-    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=20", "-c:v", "libx264", "-preset", "ultrafast", &source]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=120", "-c:v", "libx264", "-preset", "ultrafast", &source]);
     let out = path(&folder.join("huge-cancelled.mp4"));
     // The answer comes at once, even to a reader that waits for joEdit's output to close (an agent's shell; on
     // Windows the job used to hold that pipe open until it ended).

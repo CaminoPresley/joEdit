@@ -1854,8 +1854,11 @@ pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<
             }
         };
         let scene = Parallax::new(input, &map, motion, amount, width, height)?;
-        let mut writer = write_video(output, &VideoOptions { width, height, fps, ..Default::default() })?;
-        let mut reader = gpu::Reader::new(width, height, &gpu::Format::RGBA, 2)?;
+        // The chip hands over the encoder's own yuv (a GIF's palette needs the RGBA).
+        let yuv = !has_extension(output, &["gif"]);
+        let format = if yuv { gpu::Format::video(gpu::Packing::Yuv420p, gpu::Colour::VIDEO) } else { gpu::Format::RGBA };
+        let mut writer = write_video(output, &VideoOptions { width, height, fps, yuv, ..Default::default() })?;
+        let mut reader = gpu::Reader::new(width, height, &format, 2)?;
         let frames = js_round(duration * fps).max(1.0) as u32;
         for n in 0..frames {
             if let Some(done) = reader.read(&scene.at(f64::from(n) / fps / duration)?)? {
