@@ -13,6 +13,7 @@ use crate::areas::{movie, video};
 use crate::core::gpu::{self, Colour, Format, Gamut, Mix, Packing, Picture, Reader, Shader, Sprites};
 use crate::core::shared::*;
 use libloading::Library;
+use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,8 @@ enum Before {
     Nothing,
     /// The picture, out of focus by the setting `radius` (pixels).
     Blur,
+    /// The picture, a touch out of focus: no fine detail, no noise.
+    Calm,
     /// The light brighter than the setting `threshold`, spread wide by the setting `radius`: a glow.
     Glow,
     /// Bright lines along the picture's edges, and their glow.
@@ -133,6 +136,50 @@ float edges(vec2 uv) {
 
 // More helpers, for joEdit's own effects only (an agent's file may use these names itself).
 const OWN_HEADER: &str = r#"
+// How many pixels one pixel of a 1080 picture is here, so that fine things look alike at every size.
+float fine() { return min(resolution.x, resolution.y) / 1080.0; }
+// Lines along the edges in the picture. x: of its colours alone, y: as far as they can be seen (a see-through part counts less).
+vec2 toneAt(vec2 uv) { vec4 c = pixel(uv); return luma(c.rgb) * vec2(1.0, c.a); }
+vec2 outlinesOver(vec2 uv, vec2 p) {
+  vec2 tl = toneAt(uv - p), t = toneAt(uv + vec2(0.0, -p.y)), tr = toneAt(uv + vec2(p.x, -p.y)), l = toneAt(uv + vec2(-p.x, 0.0));
+  vec2 r = toneAt(uv + vec2(p.x, 0.0)), bl = toneAt(uv + vec2(-p.x, p.y)), b = toneAt(uv + vec2(0.0, p.y)), br = toneAt(uv + p);
+  vec2 across = tr + 2.0 * r + br - tl - 2.0 * l - bl, down = bl + 2.0 * b + br - tl - 2.0 * t - tr;
+  return sqrt(across * across + down * down);
+}
+// Above 1080 an edge is spread over more pixels, so it is looked for further apart too.
+vec2 outlines(vec2 uv) {
+  vec2 e = outlinesOver(uv, 1.0 / resolution);
+  return fine() > 1.0 ? max(e, outlinesOver(uv, fine() / resolution)) : e;
+}
+// Light around a cutout or a title. It lies behind the picture and stays see-through, so letters stay readable.
+vec4 around(vec4 c, vec3 light) {
+  float bright = max(light.r, max(light.g, light.b)), k = 0.35 * (1.0 - exp(-bright / 0.35)) * (1.0 - c.a), a = c.a + k;
+  return a <= 0.0 ? vec4(0.0) : vec4((c.rgb * c.a + light / max(bright, 1e-6) * k) / a, a);
+}
+// The picture between its pixels, as sharp as it was (Catmull-Rom; plain reading blurs it). Premultiplied.
+vec4 crisp(vec2 uv) {
+  vec2 at = mirrored(uv) * resolution, mid = floor(at - 0.5) + 0.5, f = at - mid;
+  vec2 w0 = f * (f * (1.0 - 0.5 * f) - 0.5), w3 = f * f * (0.5 * f - 0.5), w12 = 1.0 - w0 - w3;
+  vec2 p = 1.0 / resolution, a = (mid - 1.0) * p, b = (mid + f * (0.5 + f * (2.0 - 1.5 * f)) / w12) * p, c = (mid + 2.0) * p;
+  vec4 sum = textureLod(source, b, 0.0) * w12.x * w12.y + textureLod(source, vec2(b.x, a.y), 0.0) * w12.x * w0.y + textureLod(source, vec2(b.x, c.y), 0.0) * w12.x * w3.y
+    + textureLod(source, vec2(a.x, b.y), 0.0) * w0.x * w12.y + textureLod(source, vec2(c.x, b.y), 0.0) * w3.x * w12.y;
+  sum /= w12.x * w12.y + w12.x * (w0.y + w3.y) + (w0.x + w3.x) * w12.y;
+  // Never beyond the four pixels around it, so hard edges get no rims.
+  vec4 k = textureLod(source, mid * p, 0.0), l = textureLod(source, (mid + vec2(1.0, 0.0)) * p, 0.0), m = textureLod(source, (mid + vec2(0.0, 1.0)) * p, 0.0), n = textureLod(source, (mid + 1.0) * p, 0.0);
+  return clamp(sum, min(min(k, l), min(m, n)), max(max(k, l), max(m, n)));
+}
+// Like lightAt, for a picture that is moved or bent. Where it shrinks, a pixel is the mean of what lies under it.
+vec4 moved(vec2 uv) {
+  vec2 across = dFdx(uv), down = dFdy(uv);
+  float shrunk = max(length(across * resolution), length(down * resolution));
+  vec4 c;
+  if (shrunk < 1.1) c = crisp(uv);
+  else {
+    vec2 a = (across + down) * 0.25 * min((shrunk - 1.0) * 2.0, 1.0), b = (across - down) * 0.25 * min((shrunk - 1.0) * 2.0, 1.0);
+    c = (crisp(uv + a) + crisp(uv + b) + crisp(uv - a) + crisp(uv - b)) * 0.25;
+  }
+  return c.a <= 0.0 ? vec4(0.0) : vec4(c.rgb / c.a, c.a);
+}
 // Film grain at a pixel: soft clumps `size` pixels wide, new for every seed. Around 0, spread like a bell (about -2..2).
 float grainAt(vec2 at, float size, float seed) {
   vec2 q = at / max(size, 0.75) + vec2(random(vec2(seed, 3.0)), random(vec2(seed, 5.0))) * 61.0;
@@ -147,7 +194,7 @@ float grainAt(vec2 at, float size, float seed) {
   return dot(sum, w) / length(w) * 2.0;
 }
 // How visible grain is at this brightness: strongest in the middle, gone in pure black and white.
-float grainWeight(float l) { return 0.25 + 0.75 * sqrt(clamp(4.0 * l * (1.0 - l), 0.0, 1.0)); }
+float grainWeight(float l) { return (0.25 + 0.75 * sqrt(clamp(4.0 * l * (1.0 - l), 0.0, 1.0))) * smoothstep(0.0, 0.05, l) * (1.0 - smoothstep(0.97, 1.0, l)); }
 // A still noise of 0..1, even over neighbours: spreads the steps of a blur so they do not show.
 float speckle() { return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); }
 // Light on top of light, easing into white instead of cutting off.
@@ -183,7 +230,8 @@ const EFFECTS: &[Effect] = &[
         before: Before::Glow,
         glsl: r#"vec4 effectInLight(vec2 uv) {
   vec4 c = lightAt(uv);
-  return vec4(glowing(c.rgb, soft(uv).rgb * strength), c.a);
+  vec3 light = soft(uv).rgb * strength;
+  return around(vec4(glowing(c.rgb, light), c.a), light);
 }"#,
     },
     Effect {
@@ -227,7 +275,8 @@ const EFFECTS: &[Effect] = &[
   float frame = floor(time * 24.0);
   float unit = resolution.y / 1080.0;
   vec2 weave = (vec2(noise(vec2(time * 5.0, 1.0)), noise(vec2(time * 5.0, 9.0))) - 0.5) * 0.005 + (vec2(random(vec2(frame, 1.0)), random(vec2(frame, 2.0))) - 0.5) * 0.0012;
-  vec4 c = pixel(0.5 + (uv - 0.5) * 0.994 + weave);
+  vec4 c = moved(0.5 + (uv - 0.5) * 0.994 + weave);
+  c.rgb = toDisplay(c.rgb);
   vec3 col = contrasted(c.rgb, 1.08);
   float l = luma(col);
   // Faded print: less color, warm light parts, lifted brown-green shadows.
@@ -289,7 +338,7 @@ const EFFECTS: &[Effect] = &[
         own_amount: false,
         before: Before::Nothing,
         glsl: r#"vec4 effect(vec2 uv) {
-  vec2 p = 1.0 / resolution;
+  vec2 p = max(fine(), 1.0) / resolution;
   vec4 c = pixel(uv);
   float l = luma(c.rgb), n = luma(pixel(uv - vec2(0.0, p.y)).rgb), s = luma(pixel(uv + vec2(0.0, p.y)).rgb), w = luma(pixel(uv - vec2(p.x, 0.0)).rgb), e = luma(pixel(uv + vec2(p.x, 0.0)).rgb);
   // Brightness only, so color noise stays quiet; and little further than the neighbours, so edges get no bright rim.
@@ -371,10 +420,16 @@ const EFFECTS: &[Effect] = &[
     bleed += textureLod(source, u + vec2(cos(a), sin(a)) * sqrt(float(i) + 0.5) * 6.0 * unit / resolution, 3.0).rgb / 24.0;
   }
   col = mix(lightAt(uv).rgb, col * 0.85 + bleed * 0.3, amount);
-  // Scanlines 4 pixels apart (at 1080): a bright line fills more of its gap than a dark one.
-  float line = abs(fract(u.y * resolution.y / (4.0 * unit)) - 0.5) * 2.0;
+  // Scanlines 4 pixels apart (at 1080): a bright line fills more of its gap than a dark one. In a smaller picture they get
+  // too fine for its pixels: each then takes the mean of what lies around it, or the lines would beat against the pixels.
+  float reach = clamp(1.0 / unit - 1.0, 0.0, 1.0) * 0.25 / unit;
   float bright = clamp(max(col.r, max(col.g, col.b)), 0.0, 1.0);
-  float beam = exp(-line * line * mix(3.5, 0.9, sqrt(bright)));
+  float width = mix(3.5, 0.9, sqrt(bright));
+  float beam = 0.0;
+  for (int i = -2; i <= 2; i++) {
+    float line = abs(fract(u.y * resolution.y / (4.0 * unit) + float(i) * reach) - 0.5) * 2.0;
+    beam += exp(-line * line * width) * (3.0 - abs(float(i))) / 9.0;
+  }
   // Red, green and blue stripes, every other row shifted like bricks.
   float stripe = fract(gl_FragCoord.x / (3.0 * max(unit, 1.0)) + 0.5 * mod(floor(gl_FragCoord.y / (4.0 * unit)), 2.0));
   vec3 mask = 0.55 + 0.45 * cos(6.2831853 * (stripe - vec3(1.0, 3.0, 5.0) / 6.0));
@@ -468,7 +523,17 @@ const EFFECTS: &[Effect] = &[
         before: Before::Nothing,
         glsl: r#"vec4 effect(vec2 uv) {
   vec4 c = pixel(uv);
-  return vec4(floor(c.rgb * (levels - 1.0) + 0.5) / (levels - 1.0), c.a);
+  // Fine noise is calmed first (never across an edge), so no specks flicker between two levels.
+  vec3 sum = c.rgb, total = vec3(1.0);
+  for (int i = 0; i < 12; i++) {
+    float a = float(i) * 2.3999632;
+    vec3 near = pixel(uv + vec2(cos(a), sin(a)) * sqrt(float(i) + 0.7) * max(fine(), 0.67) / resolution).rgb, off = (near - c.rgb) * levels;
+    vec3 w = exp(-off * off * 6.0);
+    sum += near * w;
+    total += w;
+  }
+  vec3 v = sum / total * (levels - 1.0), soft = clamp(fwidth(v) * 0.7, 0.01, 0.5);
+  return vec4((floor(v) + smoothstep(0.5 - soft, 0.5 + soft, fract(v))) / (levels - 1.0), c.a);
 }"#,
     },
     Effect {
@@ -510,7 +575,7 @@ vec4 effect(vec2 uv) {
   vec2 p = uv * vec2(ratio, 1.0) * 1080.0;
   float tooth = noise(p * 0.7) * 0.6 + noise(p * 0.33) * 0.4; // the paper's grain
   float tremble = (noise(p * 0.02) - 0.5) * 2.5 / 1080.0;
-  float line = smoothstep(0.05, 0.4, edges(uv + tremble) * strength) + 0.5 * smoothstep(0.1, 0.5, edges(uv - tremble * 1.7) * strength);
+  float line = smoothstep(0.05, 0.4, outlines(uv + tremble).x * strength) + 0.5 * smoothstep(0.1, 0.5, outlines(uv - tremble * 1.7).x * strength);
   float dark = 1.0 - luma(toDisplay(textureLod(source, uv, 2.0).rgb));
   float shade = smoothstep(0.35, 1.0, dark) * stroke(p, 0.8) * 0.42 + smoothstep(0.62, 1.0, dark) * stroke(p + 300.0, 2.2) * 0.34;
   float ink = clamp(line * 0.9 + shade * strength, 0.0, 1.0) * (0.62 + 0.55 * tooth);
@@ -527,7 +592,8 @@ vec4 effect(vec2 uv) {
         before: Before::Neon,
         glsl: r#"vec4 effectInLight(vec2 uv) {
   vec4 c = lightAt(uv);
-  return vec4(c.rgb * 0.02 + soft(uv).rgb, c.a);
+  vec3 light = soft(uv).rgb;
+  return around(vec4(c.rgb * 0.02 + light, c.a), light);
 }"#,
     },
     Effect {
@@ -674,9 +740,10 @@ vec4 effect(vec2 uv) {
         settings: &[],
         pixels: &[],
         own_amount: false,
-        before: Before::Nothing,
+        before: Before::Calm,
         glsl: r#"vec4 effect(vec2 uv) {
-  float l = clamp(luma(blurred(uv, 2.0).rgb), 0.0, 1.0);
+  vec4 calm = soft(uv);
+  float l = calm.a <= 0.0 ? 0.0 : clamp(luma(toDisplay(calm.rgb / calm.a)), 0.0, 1.0);
   vec3 col = l < 0.25 ? mix(vec3(0.0, 0.0, 0.15), vec3(0.35, 0.0, 0.7), l / 0.25)
     : l < 0.5 ? mix(vec3(0.35, 0.0, 0.7), vec3(0.95, 0.1, 0.2), (l - 0.25) / 0.25)
     : l < 0.75 ? mix(vec3(0.95, 0.1, 0.2), vec3(1.0, 0.75, 0.0), (l - 0.5) / 0.25)
@@ -714,7 +781,7 @@ vec4 effect(vec2 uv) {
         glsl: r#"vec4 effectInLight(vec2 uv) {
   vec2 q = uv - 0.5;
   float k = strength * amount;
-  return lightAt(0.5 + q * (1.0 - k + k * 2.0 * dot(q, q)));
+  return moved(0.5 + q * (1.0 - k + k * 2.0 * dot(q, q)));
 }"#,
     },
     Effect {
@@ -741,7 +808,7 @@ vec4 effect(vec2 uv) {
   float a = mod(atan(q.y, q.x) + clock, slice);
   a = abs(a - slice * 0.5);
   vec2 p = length(q) * vec2(cos(a), sin(a));
-  return lightAt(mirrored(p / vec2(ratio, 1.0) + 0.5));
+  return moved(p / vec2(ratio, 1.0) + 0.5);
 }"#,
     },
     Effect {
@@ -752,7 +819,7 @@ vec4 effect(vec2 uv) {
         pixels: &["strength"],
         own_amount: true,
         before: Before::Nothing,
-        glsl: r#"vec4 effectInLight(vec2 uv) { return lightAt(vec2(uv.x + sin(uv.y * 18.0 + clock * 4.0) * strength * amount / resolution.x, uv.y)); }"#,
+        glsl: r#"vec4 effectInLight(vec2 uv) { return moved(vec2(uv.x + sin(uv.y * 18.0 + clock * 4.0) * strength * amount / resolution.x, uv.y)); }"#,
     },
     Effect {
         name: "heat",
@@ -765,7 +832,7 @@ vec4 effect(vec2 uv) {
         glsl: r#"vec4 effectInLight(vec2 uv) {
   vec2 p = uv * vec2(ratio * 14.0, 22.0) + vec2(0.0, time * 4.0);
   vec2 n = vec2(noise(p), noise(p + 37.0)) * 0.65 + vec2(noise(p * 2.3 + 11.0), noise(p * 2.3 + 71.0)) * 0.35 - 0.5;
-  return lightAt(uv + n * 2.4 * strength * amount / resolution);
+  return moved(uv + n * 2.4 * strength * amount / resolution);
 }"#,
     },
     Effect {
@@ -782,7 +849,7 @@ vec4 effect(vec2 uv) {
   float roll = (noise(vec2(t * 0.5, 41.0)) - 0.5) * 0.5 * strength * amount / resolution.y;
   float zoom = 1.0 - 2.4 * strength * amount / min(resolution.x, resolution.y);
   vec2 q = (uv - 0.5) * zoom * vec2(ratio, 1.0);
-  return lightAt(0.5 + mat2(cos(roll), sin(roll), -sin(roll), cos(roll)) * q / vec2(ratio, 1.0) + move);
+  return moved(0.5 + mat2(cos(roll), sin(roll), -sin(roll), cos(roll)) * q / vec2(ratio, 1.0) + move);
 }"#,
     },
     Effect {
@@ -1021,9 +1088,10 @@ fn sprite(i: u32) -> Sprite {
   return Sprite(at, wide, long, vec4f(heat * light, 0.0), vec4f(r, length(long), max(core, 0.7), 0.0));
 }
 fn paint(p: vec2f, s: Sprite) -> vec4f {
-  // The distance to the line it draws, in pixels.
-  let q = vec2f(p.x * s.more.x, max(abs(p.y) * s.more.y - (s.more.y - s.more.x), 0.0));
-  let d = length(q) / s.more.z;
+  // The distance to the line it draws, in pixels. The line gets thinner towards where the spark came from.
+  let way = s.more.y - s.more.x;
+  let q = vec2f(p.x * s.more.x, max(abs(p.y) * s.more.y - way, 0.0));
+  let d = length(q) / (s.more.z * mix(1.0, 0.45, clamp(0.5 - 0.5 * p.y * s.more.y / (way + s.more.z), 0.0, 1.0) * min(way / s.more.z, 1.0)));
   let fade = 1.0 - smoothstep(0.6, 1.0, length(q) / s.more.x);
   let light = s.colour.rgb * (vec3f(7.0, 6.0, 5.0) * exp(-d * d * 0.9) + (0.42 / (1.0 + d * d * 0.55)) * fade);
   return vec4f(light, clamp(max(light.r, max(light.g, light.b)), 0.0, 1.0));
@@ -1571,6 +1639,7 @@ pub fn run_effects(source: &Picture, steps: &[Step], moment: Moment) -> Result<P
                 let softened = match step.before {
                     Before::Nothing | Before::Sizes => None,
                     Before::Blur => Some(picture.blurred(setting("radius") * 0.577)?),
+                    Before::Calm => Some(picture.blurred(1.155)?),
                     Before::Glow => Some(glow(&picture, setting("threshold"), setting("radius"))?),
                     Before::Neon => Some(neon(&picture, setting("strength"), moment.time as f32)?),
                 };
@@ -1622,9 +1691,11 @@ fn neon(picture: &Picture, strength: f32, time: f32) -> Result<Picture> {
     let unit = height as f32 / 1080.0;
     let calm = picture.blurred(1.1 * unit)?; // fine texture is not an edge
     let code = format!(
-        "{EFFECT_HEADER}
+        "{EFFECT_HEADER}{OWN_HEADER}
 vec4 shade(vec2 uv) {{
-  float e = smoothstep(0.10, 0.55, edges(uv) * strength * 1.5);
+  // Where the picture ends it has an edge too, but not where it fades out.
+  vec2 found = outlines(uv);
+  float e = smoothstep(0.10, 0.55, max(found.x * smoothstep(0.0, 0.1, lightAt(uv).a), found.y) * strength * 1.5);
   vec3 hue = 0.5 + 0.5 * cos(6.2831 * (uv.x * 0.5 + time * 0.1 + vec3(0.0, 0.33, 0.67)));
   return vec4(toLight(hue) * e * 1.6, 0.0);
 }}"
@@ -1729,12 +1800,67 @@ pub fn shader_frame(source: &str, width: u32, height: u32, uniforms: &Uniforms, 
 
 const IN_LIGHT: &[&str] = &["cross-zoom", "linear-blur", "simple-zoom", "directional-warp"];
 
+// Those with hard edges, or with pictures that shrink or bend: every pixel is worked out at four places in it, so edges are
+// smooth and nothing shimmers. (Not where it shows nothing: even fades, soft edges, and lines of pixels
+// that are meant to be on their own.)
+const EDGED: &[&str] = &[
+    "angular", "bounce", "butterfly-wave-scrawler", "circle", "circle-crop", "crazy-parametric-fun", "cube", "directional", "doom-screen-transition",
+    "doorway", "grid-flip", "heart", "hexagonalize", "inverted-page-curl", "mosaic", "pinwheel", "pixelize", "polar-function", "polka-dots-curtain", "radial",
+    "squareswire", "squeeze", "stereo-viewer", "swap", "swirl", "undulating-burn-out", "water-drop", "windowslice", "wipe-down", "wipe-left", "wipe-right",
+    "wipe-up", "zoom-in-circles",
+];
+
+// `joeditNudge` is where in the pixel it is being worked out: the shapes follow it, the pictures are read at the pixel itself and
+// stay sharp. (Names an agent's own file would not use.)
 const TRANSITION_HEADER: &str = "
+vec2 joeditNudge = vec2(0.0);
 vec4 toStraight(vec4 c) { return c.a <= 0.0 ? vec4(0.0) : vec4(toDisplay(c.rgb / c.a), c.a); }
-vec4 getFromColor(vec2 p) { return SEEN(textureLod(fromTexture, vec2(p.x, 1.0 - p.y), 0.0)); }
-vec4 getToColor(vec2 p) { return SEEN(textureLod(toTexture, vec2(p.x, 1.0 - p.y), 0.0)); }
 float speckle() { return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); }
 ";
+
+// getFromColor and getToColor: one reading of the picture.
+const READ: &str = "return SEEN(textureLod(PICTURE, at, 0.0));";
+
+// The same for hexagonalize, which reads at the middle of a cell: the mean of the cell, from seven places in it (a single pixel
+// would flicker as things move).
+const READ_HEXAGON: &str = "
+  float dist = 2.0 * min(progress, 1.0 - progress);
+  float wide = (steps > 0 ? ceil(dist * float(steps)) / float(steps) : dist) / horizontalHexagons;
+  vec4 sum = vec4(0.0);
+  for (int i = 0; i < 7; i++) {
+    float turn = float(i) * 1.0471976;
+    vec2 off = i == 6 ? vec2(0.0) : vec2(cos(turn), sin(turn) * ratio) * wide / 3.0;
+    sum += textureLod(PICTURE, at + off, log2(max(wide * resolution.x * 0.3, 1.0)));
+  }
+  return SEEN(sum / 7.0);
+";
+
+// The mean of the pixels of every cell, along one side. Cells are counted from the left, or from the bottom up.
+const MEANS: &str = "vec4 shade(vec2 uv) {
+  ivec2 whole = textureSize(source, 0), here = ivec2(gl_FragCoord.xy);
+  int size = across ? whole.x : whole.y;
+  float start = min(float(across ? here.x : here.y) * cell, float(size) - 1.0), end = start + cell, total = 0.0;
+  vec4 sum = vec4(0.0);
+  for (int i = int(start); i < size && float(i) < end; i++) {
+    float part = min(float(i) + 1.0, end) - max(float(i), start);
+    sum += texelFetch(source, across ? ivec2(i, here.y) : ivec2(here.x, size - 1 - i), 0) * part;
+    total += part;
+  }
+  return sum / max(total, 1e-6);
+}";
+
+// A picture as flat cells of wide x high pixels, each the mean of all it covers (pixelize).
+fn cells(picture: &Picture, wide: f32, high: f32) -> Result<Picture> {
+    let (width, height) = (picture.width, picture.height);
+    let (wide, high) = (wide.clamp(1.0, width as f32), high.clamp(1.0, height as f32));
+    let count = |size: u32, cell: f32| ((size as f32 / cell).ceil() as u32).max(1);
+    let (columns, rows) = (count(width, wide), count(height, high));
+    let means = Shader::glsl("cells", MEANS, &["source"], &[("across", "bool"), ("cell", "float")], 1)?;
+    let strips = means.draw(columns, height, &[picture], &[("across", &[1.0]), ("cell", &[wide])])?;
+    let small = means.draw(columns, rows, &[&strips], &[("across", &[0.0]), ("cell", &[high])])?;
+    let back = "vec4 shade(vec2 uv) { return texelFetch(source, min(ivec2(vec2(gl_FragCoord.x, resolution.y - gl_FragCoord.y) / cell), textureSize(source, 0) - 1), 0); }";
+    Shader::glsl("flat cells", back, &["source"], &[("cell", "vec2")], 1)?.draw(width, height, &[&small], &[("cell", &[wide, high])])
+}
 
 // The camera swings away: slow, very fast in the middle, slow. The smear is as long as the way it goes in that moment.
 const WHIP: &str = r#"vec4 transition(vec2 p) {
@@ -1877,6 +2003,8 @@ pub struct TransitionShader {
     shader: Shader,
     settings: IndexMap<String, Setting>,
     softens: bool, // both pictures go out of focus on the way (the "blur" transition)
+    squares: bool, // both pictures become flat cells first (pixelize)
+    sizes: bool,   // the pictures are read in smaller copies too (hexagonalize)
 }
 
 // An agent's own transition: a .glsl file with `vec4 transition(vec2 p)` and settings like `uniform float soft = 0.1;`.
@@ -1914,13 +2042,32 @@ pub fn prepare_transition(name: &str, set: &IndexMap<String, String>) -> Result<
     static UNIFORM: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?m)^[ \t]*uniform\s+\w+\s+\w+\s*(?:/\*.*?\*/\s*)?;[^\n]*").expect("uniform pattern"));
     let code = UNIFORM.replace_all(&transition.glsl, "");
     let in_light = IN_LIGHT.contains(&name) || OWN_TRANSITIONS.iter().any(|own| own.name == name && name != "glitch");
-    let head = format!("#define SEEN {}{TRANSITION_HEADER}", if in_light { "" } else { "toStraight" });
+    let read = if name == "hexagonalize" { READ_HEXAGON } else { READ };
+    let reader = |function: &str, picture: &str| format!("vec4 {function}(vec2 p) {{ vec2 at = vec2(p.x - joeditNudge.x, 1.0 - p.y + joeditNudge.y); {} }}\n", read.replace("PICTURE", picture));
+    let head = format!(
+        "#define SEEN {}{TRANSITION_HEADER}{}{}",
+        if in_light { "" } else { "toStraight" },
+        reader("getFromColor", "fromTexture"),
+        reader("getToColor", "toTexture")
+    );
     let answer = if in_light { "return c;" } else { "c.a = clamp(c.a, 0.0, 1.0); return vec4(toLight(max(c.rgb, 0.0)) * c.a, c.a);" };
-    let tail = format!("\nvec4 shade(vec2 uv) {{ vec4 c = transition(vec2(uv.x, 1.0 - uv.y)); {answer} }}");
+    let shade = if EDGED.contains(&name) {
+        "vec4 shade(vec2 uv) {
+  vec4 sum = vec4(0.0);
+  for (int i = 0; i < 4; i++) {
+    joeditNudge = (i == 0 ? vec2(-0.125, -0.375) : i == 1 ? vec2(0.375, -0.125) : i == 2 ? vec2(-0.375, 0.125) : vec2(0.125, 0.375)) / resolution;
+    sum += joeditAnswer(vec2(uv.x, 1.0 - uv.y) + joeditNudge);
+  }
+  return sum * 0.25;
+}"
+    } else {
+        "vec4 shade(vec2 uv) { return joeditAnswer(vec2(uv.x, 1.0 - uv.y)); }"
+    };
+    let tail = format!("\nvec4 joeditAnswer(vec2 p) {{ vec4 c = transition(p); {answer} }}\n{shade}");
     let mut numbers = vec![("progress", "float"), ("ratio", "float")];
     numbers.extend(transition.settings.iter().map(|(name, setting)| (name.as_str(), setting.kind.as_str())));
     let shader = Shader::glsl(name, &format!("{head}{code}{tail}"), &["fromTexture", "toTexture"], &numbers, head.matches('\n').count() + 1)?;
-    Ok(TransitionShader { shader, settings, softens: name == "blur" })
+    Ok(TransitionShader { shader, settings, softens: name == "blur", squares: name == "pixelize", sizes: name == "hexagonalize" })
 }
 
 /// One picture of a transition: progress 0 = all `from`, 1 = all `to`. Eased so it starts and ends gently.
@@ -1932,6 +2079,18 @@ pub fn run_transition(shader: &TransitionShader, from: &Picture, to: &Picture, p
     if shader.softens {
         let sigma = ((std::f64::consts::PI * eased).sin() * shader.settings["radius"].at(progress)[0] * f64::from(height) * 0.577) as f32;
         return shader.shader.draw(width, height, &[&from.blurred(sigma)?, &to.blurred(sigma)?], &borrowed(&numbers));
+    }
+    if shader.squares {
+        // As the shader works them out, for which both settings are whole numbers.
+        let whole = |name: &str| -> Vec<f32> { shader.settings[name].at(progress).iter().map(|n| (*n as f32).round()).collect() };
+        let (now, steps, least) = (eased as f32, whole("steps")[0], whole("squaresMin"));
+        let near = now.min(1.0 - now);
+        let dist = if steps > 0.0 { (near * steps).ceil() / steps } else { near };
+        let (wide, high) = (2.0 * dist / least[0] * width as f32, 2.0 * dist / least[1] * height as f32);
+        return shader.shader.draw(width, height, &[&cells(from, wide, high)?, &cells(to, wide, high)?], &borrowed(&numbers));
+    }
+    if shader.sizes {
+        return shader.shader.draw(width, height, &[&from.with_mips()?, &to.with_mips()?], &borrowed(&numbers));
     }
     shader.shader.draw(width, height, &[from, to], &borrowed(&numbers))
 }
@@ -1964,56 +2123,16 @@ fn picture_frame(input: &str, size: Option<(u32, u32)>) -> Result<Frame> {
 
 type Frames = Box<dyn Iterator<Item = Result<Frame>>>;
 
-// Frames of a picture (repeated for `duration` seconds) or a video, at an exact size and frame rate.
-fn clip_frames(input: &str, size: ClipSize, start: Option<f64>, duration: Option<f64>) -> Result<Frames> {
+// Frames of a picture (repeated for `duration` seconds) or a video, at an exact size and frame rate. yuv: as own_yuv says.
+fn clip_frames(input: &str, size: ClipSize, start: Option<f64>, duration: Option<f64>, yuv: bool) -> Result<Frames> {
     if is_picture(input) {
         let still = picture_frame(input, Some((size.width, size.height)))?;
         let count = js_round(duration.unwrap_or(1.0) * size.fps).max(0.0) as u64;
         let start = start.unwrap_or(0.0);
         return Ok(Box::new((0..count).map(move |n| Ok(Frame { time: start + n as f64 / size.fps, ..still.clone() }))));
     }
-    let options = FrameOptions { width: Some(size.width), height: Some(size.height), fps: Some(size.fps), start, duration, ..Default::default() };
+    let options = FrameOptions { width: Some(size.width), height: Some(size.height), fps: Some(size.fps), start, duration, yuv, ..Default::default() };
     Ok(Box::new(read_frames(input, &options)?))
-}
-
-/// The frames of a transition: the end of `first` (from `head` seconds on) blending into the start of `second`,
-/// over `duration` seconds. Both clips are read at exactly the size and frame rate. Pictures count as stills.
-pub fn transition_frames<'a>(
-    shader: &'a TransitionShader,
-    first: &str,
-    second: &str,
-    size: ClipSize,
-    head: f64,
-    duration: f64,
-) -> Result<Box<dyn Iterator<Item = Result<Vec<u8>>> + 'a>> {
-    let mut tail = clip_frames(first, size, Some(head), Some(duration))?;
-    let mut start = clip_frames(second, size, None, Some(duration))?;
-    let count = js_round(duration * size.fps).max(1.0) as u64;
-    let (mut from, mut to): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
-    let mut n = 0;
-    Ok(Box::new(std::iter::from_fn(move || {
-        if n >= count {
-            return None;
-        }
-        // A clip that ends early holds its last frame.
-        for (reader, held) in [(&mut tail, &mut from), (&mut start, &mut to)] {
-            match reader.next() {
-                Some(Ok(frame)) => *held = Some(frame.pixels),
-                Some(Err(error)) => {
-                    n = count;
-                    return Some(Err(error));
-                }
-                None => {}
-            }
-        }
-        let (Some(a), Some(b)) = (&from, &to) else {
-            n = count;
-            return None;
-        };
-        let progress = (n as f64 + 0.5) / count as f64;
-        n += 1;
-        Some(transition_frame(shader, a, b, size.width, size.height, progress))
-    })))
 }
 
 // ---------- Frames in and out on their own threads ----------
@@ -2023,10 +2142,27 @@ pub fn transition_frames<'a>(
 // stills, so not only FrameReader::ahead).
 
 // The frames of a clip (see clip_frames), read on their own thread a few frames ahead.
-fn read_ahead(input: &str, size: ClipSize, start: Option<f64>, duration: Option<f64>) -> std::sync::mpsc::Receiver<Result<Frame>> {
+struct Ahead {
+    frames: std::sync::mpsc::Receiver<Result<Frame>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Iterator for Ahead {
+    type Item = Result<Frame>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.frames.recv().ok().or_else(|| {
+            // No more frames: the end of the clip, unless the thread that read them broke down.
+            let broke = self.worker.take()?.join().is_err();
+            broke.then(|| Err(anyhow::anyhow!("Reading the clip stopped half way.")))
+        })
+    }
+}
+
+fn read_ahead(input: &str, size: ClipSize, start: Option<f64>, duration: Option<f64>, yuv: bool) -> Ahead {
     let (sender, frames) = std::sync::mpsc::sync_channel(3);
     let input = input.to_string();
-    std::thread::spawn(move || match clip_frames(&input, size, start, duration) {
+    let worker = std::thread::spawn(move || match clip_frames(&input, size, start, duration, yuv) {
         Ok(reader) => {
             for frame in reader {
                 if sender.send(frame).is_err() {
@@ -2038,7 +2174,7 @@ fn read_ahead(input: &str, size: ClipSize, start: Option<f64>, duration: Option<
             let _ = sender.send(Err(error));
         }
     });
-    frames
+    Ahead { frames, worker: Some(worker) }
 }
 
 // ---------- Commands ----------
@@ -2201,25 +2337,52 @@ pub fn transition(first: &str, second: &str, output: &str, name: &str, duration:
             ffmpeg(&args)?;
             audio = Some(sound);
         }
-        let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, seconds: a.length + b.length - duration, ..Default::default() })?.behind(3);
+        // As on_every_frame: 4:2:0 footage goes in and out as it is. (A clip that has to be resized comes as RGBA.)
+        let own = |file: &str, clip: &Clip| -> Result<Option<Format>> {
+            let same_size = (clip.width & !1, clip.height & !1) == (width, height);
+            Ok(if is_picture(file) || !same_size { None } else { probe(file)?.video().and_then(own_yuv) })
+        };
+        let gif = has_extension(output, &["gif"]);
+        let (first_yuv, second_yuv) = if gif { (None, None) } else { (own(first, &a)?, own(second, &b)?) };
+        let format = if gif { Format::RGBA } else { Format { even: true, ..Format::video(Packing::Yuv420p, Colour::VIDEO) } };
+        let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, seconds: a.length + b.length - duration, yuv: !gif, ..Default::default() })?.behind(3);
         let size = ClipSize { width, height, fps };
+        let mut readback = Reader::new(width, height, &format, 3)?;
         let mut frames = 0u64;
+        let on_chip = |pixels: &[u8], given: Option<Format>| Picture::from_frame(pixels, width, height, &given.unwrap_or(Format::RGBA));
+        let mut show = |picture: &Picture| -> Result<()> {
+            if let Some(pixels) = readback.read(picture)? {
+                writer.write(pixels)?;
+                readback.recycle(writer.spare(0));
+            }
+            frames += 1;
+            Ok(())
+        };
         // 1. The first clip until the transition starts.
         if head > 0.0 {
-            for frame in read_ahead(first, size, None, Some(head)) {
-                writer.write(frame?.pixels)?;
-                frames += 1;
+            for frame in read_ahead(first, size, None, Some(head), first_yuv.is_some()) {
+                show(&on_chip(&frame?.pixels, first_yuv)?)?;
             }
         }
-        // 2. The overlap: both clips at once.
-        for pixels in transition_frames(&shader, first, second, size, head, duration)? {
-            writer.write(pixels?)?;
-            frames += 1;
+        // 2. The overlap: both clips at once. One that ends early holds its last frame.
+        let (mut tail, mut start) = (read_ahead(first, size, Some(head), Some(duration), first_yuv.is_some()), read_ahead(second, size, None, Some(duration), second_yuv.is_some()));
+        let (mut from, mut to) = (None, None);
+        let count = js_round(duration * fps).max(1.0) as u64;
+        for n in 0..count {
+            for (reader, held, given) in [(&mut tail, &mut from, first_yuv), (&mut start, &mut to, second_yuv)] {
+                if let Some(frame) = reader.next() {
+                    *held = Some(on_chip(&frame?.pixels, given)?);
+                }
+            }
+            let (Some(from), Some(to)) = (&from, &to) else { break };
+            show(&run_transition(&shader, from, to, (n as f64 + 0.5) / count as f64)?)?;
         }
         // 3. The rest of the second clip.
-        for frame in read_ahead(second, size, Some(duration), Some(b.length - duration)) {
-            writer.write(frame?.pixels)?;
-            frames += 1;
+        for frame in read_ahead(second, size, Some(duration), Some(b.length - duration), second_yuv.is_some()) {
+            show(&on_chip(&frame?.pixels, second_yuv)?)?;
+        }
+        while let Some(pixels) = readback.last()? {
+            writer.write(pixels)?;
         }
         writer.finish()?;
         // The length of what was written (frames), not what was hoped for.
@@ -2245,17 +2408,18 @@ pub fn gallery(output: &str, kind: Option<&str>, input: Option<&str>) -> Result<
         Some(input) if is_picture(&require_file(input)?) => picture_frame(input, Some((width, height)))?.pixels,
         Some(input) => {
             let middle = video::info(input)?.duration / 2.0;
-            let mut frames = clip_frames(input, ClipSize { width, height, fps: 1.0 }, Some(middle), Some(1.0))?;
+            let mut frames = clip_frames(input, ClipSize { width, height, fps: 1.0 }, Some(middle), Some(1.0), false)?;
             frames.next().context(format!("\"{input}\" has no frame to show."))??.pixels
         }
     };
-    let mut tiles = Vec::new();
-    if kind == "effects" {
-        for effect in EFFECTS {
+    // Building a shader is most of the time here, so many are built at once.
+    let tiles: Vec<Tile> = if kind == "effects" {
+        let tile = |effect: &Effect| -> Result<Tile> {
             let steps = prepare_effects(&[effect.name.to_string()], &IndexMap::new(), None)?;
             let pixels = effect_frame(first.clone(), width, height, &steps, Moment { time: 1.5, progress: 0.5, amount: None })?;
-            tiles.push(Tile { pixels, width, height, label: effect.name.to_string() });
-        }
+            Ok(Tile { pixels, width, height, label: effect.name.to_string() })
+        };
+        EFFECTS.par_iter().map(tile).collect::<Result<_>>()?
     } else {
         // Each transition at a quarter, half and three quarters of the way, side by side: many look like a plain
         // color or one of the two pictures at any single moment.
@@ -2263,7 +2427,7 @@ pub fn gallery(output: &str, kind: Option<&str>, input: Option<&str>) -> Result<
         // The three moments of one transition sit in a light frame, so each group (and its name) stands apart.
         let (gap, frame) = (3u32, 4u32);
         let (tile_width, tile_height) = (width * 3 + gap * 2 + frame * 2, height + frame * 2);
-        for name in all_transitions().keys() {
+        let tile = |name: &String| -> Result<Tile> {
             let shader = prepare_transition(name, &IndexMap::new())?;
             let moments: Vec<Vec<u8>> = [0.25, 0.5, 0.75].iter().map(|p| transition_frame(&shader, &first, &second, width, height, *p)).collect::<Result<_>>()?;
             let mut pixels = [0x70u8, 0x70, 0x78, 255].repeat(tile_width as usize * tile_height as usize);
@@ -2274,9 +2438,10 @@ pub fn gallery(output: &str, kind: Option<&str>, input: Option<&str>) -> Result<
                     pixels[at..at + line.len()].copy_from_slice(line);
                 }
             }
-            tiles.push(Tile { pixels, width: tile_width, height: tile_height, label: name.clone() });
-        }
-    }
+            Ok(Tile { pixels, width: tile_width, height: tile_height, label: name.clone() })
+        };
+        all_transitions().keys().collect::<Vec<_>>().into_par_iter().map(tile).collect::<Result<_>>()?
+    };
     let (columns, title) = if kind == "effects" { (6, "fx effects (at 1.5 s)") } else { (4, "fx transitions (at 1/4, 1/2 and 3/4 of the way)") };
     look::board(&tiles, columns, output, Some(title))?;
     answer(json!({ "kind": kind, "count": tiles.len() }))
@@ -2442,7 +2607,7 @@ pub fn preview(input: &str, options: &PreviewOptions) -> Result<Answer> {
     let mut play = || -> Result<()> {
         while !over() {
             let before = shown;
-            for frame in clip_frames(input, ClipSize { width, height, fps }, None, if picture { Some(options.seconds.unwrap_or(3600.0)) } else { None })? {
+            for frame in clip_frames(input, ClipSize { width, height, fps }, None, if picture { Some(options.seconds.unwrap_or(3600.0)) } else { None }, false)? {
                 if over() {
                     break;
                 }

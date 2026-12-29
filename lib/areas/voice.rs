@@ -572,7 +572,7 @@ fn sound_parts(text: &str, voice: &str, vocabulary: &std::collections::HashMap<c
 fn word_times(speech: &str, text: &str, language: &str, output: &str) -> Result<usize> {
     use crate::areas::listen::{self, Segment, Transcript, Word};
     let heard_file = path_string(std::path::Path::new(speech).with_extension("words.json"));
-    listen::transcribe(speech, &heard_file, "base", language)?;
+    listen::transcribe(speech, &heard_file, "", language)?;
     let heard: Transcript = read_json_as(&heard_file)?;
     let script: Vec<&str> = text.split_whitespace().collect();
     let words: Vec<Word> = line_up(&script, &heard.words).into_iter().zip(&script).map(|((start, end), word)| Word { word: word.to_string(), start, end, speaker: None }).collect();
@@ -591,7 +591,7 @@ fn word_times(speech: &str, text: &str, language: &str, output: &str) -> Result<
     let transcript = Transcript { language: heard.language, text: script.join(" "), words, segments };
     let format = extension(output);
     if format == "srt" || format == "vtt" {
-        std::fs::write(output, listen::subtitle_text(&transcript.words, &format, 42))?;
+        std::fs::write(output, listen::subtitle_text(&transcript.words, &format, 42, listen::length_of(speech)?))?;
     } else {
         std::fs::write(output, json_pretty(&transcript))?;
     }

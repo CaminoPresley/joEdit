@@ -690,6 +690,26 @@ fn a_cancelled_stem_separation_stops_and_writes_nothing() {
 }
 
 #[test]
+fn the_models_that_ask_to_be_named_are_named_and_every_pinned_file_is_known_by_its_checksum() {
+    let listed = ok_json(&["packs"]);
+    for (name, model) in joedit::core::shared::AI_MODELS.iter() {
+        assert!(model.sums.is_empty() || model.sums.len() == model.files.len(), "{name}: one checksum per file");
+        if !model.license.contains("CC-BY") && !model.license.contains("CC BY") {
+            continue;
+        }
+        // The maker, the source, the licence and what was changed, in the program and in the README.
+        assert_eq!(model.sums.len(), model.files.len(), "{name}: its files are checked");
+        let shown = listed["models"].as_array().unwrap().iter().find(|m| m["name"] == *name).unwrap();
+        let credit = shown["credit"].as_str().unwrap_or_else(|| panic!("{name} has no credit: {shown}"));
+        for part in [" by ", "https://", "https://creativecommons.org/licenses/by/4.0/", "Changed: "] {
+            assert!(credit.contains(part), "{name}: \"{part}\" is missing in {credit}");
+        }
+        assert!(include_str!("../README.md").contains(credit.split(" by ").next().unwrap()), "{name} is not in the README");
+    }
+    assert!(joedit::core::shared::AI_MODELS["speech"].credit.is_some() && joedit::core::shared::AI_MODELS["speakers"].credit.is_some());
+}
+
+#[test]
 fn install_song_downloads_the_main_models_before_loading_them() {
     let Some(py) = pack_python("song") else { return skip("song pack not installed") };
     fs::create_dir_all(&*DIR).unwrap();
@@ -1141,6 +1161,82 @@ for run.TINY_FILE in (__file__, "nowhere"):
         "warned: True",
     ];
     assert_eq!(said.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn a_wrong_request_is_explained_and_the_next_song_starts_warm() {
+    // A worker of the song pack with stand-ins for the models and ACE-Step. It used to end after each of these.
+    let script = r#"import json, types
+from unittest.mock import MagicMock
+for name in ("acestep", "acestep.constants", "acestep.inference"):
+    sys.modules[name] = MagicMock()
+made = types.SimpleNamespace(success=True, audios=[{"path": "song.wav", "params": {"seed": 1}}])
+sys.modules["acestep.inference"].generate_music = lambda *_, **__: made
+joedit_pack.PACKS, joedit_pack.QUEUE = HOME, os.path.join(HOME, "queue")
+joedit_pack.GPU_LOCK, joedit_pack.IDLE_SECONDS = os.path.join(HOME, "gpu.lock"), 0.5
+run.CHECKPOINTS = HOME
+os.makedirs(os.path.join(HOME, "song"), exist_ok=True)
+os.makedirs(joedit_pack.QUEUE, exist_ok=True)
+requests = [["--model", "xl"], ["--bpm", "fast"], ["--task", "sing", "--model", "turbo"], ["--task", "repaint"], []]
+for n, more in enumerate(requests):
+    with open(os.path.join(joedit_pack.QUEUE, f"{n}.json"), "w") as file:
+        json.dump({"pack": "song", "args": [HOME, "--prompt", "x", *more]}, file)
+    os.utime(file.name, (n + 1, n + 1))
+loads = []
+def load():
+    loads.append(1)
+    return {"model": "turbo", "dit": None, "llm": None, "lm": None, "turns": None, "device": "cpu", "tier": "", "backend": None, "offload": False}
+out = sys.stdout
+joedit_pack._serve("song", run.parser, load, run.make)
+sys.stdout = out
+for n in range(len(requests)):
+    with open(os.path.join(joedit_pack.QUEUE, f"{n}.result.json")) as file:
+        answer = json.load(file)
+    print(answer["ok"], answer.get("error") or answer["result"]["file"])
+print("loaded", len(loads))
+"#;
+    let home = file("wrong-requests");
+    let _ = fs::remove_dir_all(&home);
+    let Some(said) = pack_helpers("song", &format!("HOME = {}\n{script}", quoted(&home))) else { return };
+    let expected = [
+        "False The \"xl\" song model is not installed. Run: joedit install song --extra xl",
+        "False argument --bpm: invalid int value: 'fast'",
+        "False sing uses the base model (the only one that adds a track to existing music).",
+        "False repaint needs --source (the music to work on).",
+        "True song.wav",
+        "loaded 1",
+    ];
+    assert_eq!(said.lines().collect::<Vec<_>>(), expected, "{said}");
+    // A model that did not start leaves nothing in the memory, on a Mac its MLX part neither.
+    let script = r#"import types
+from unittest.mock import MagicMock
+sys.modules["torch"] = MagicMock()
+run.CHECKPOINTS = HOME
+os.makedirs(os.path.join(HOME, run.MODELS["turbo"]), exist_ok=True)
+def start(**_):
+    dit.model, dit.mlx_decoder = "loaded", "loaded"
+    return "it broke", False
+dit = types.SimpleNamespace(initialize_service=start)
+try:
+    run.use_model({"model": None, "dit": dit, "offload": False, "offload_dit": False}, "turbo")
+except SystemExit as error:
+    print(error, dit.model, dit.mlx_decoder)
+"#;
+    let Some(said) = pack_helpers("song", &format!("HOME = {}\n{script}", quoted(&home))) else { return };
+    assert_eq!(said.trim(), "ACE-Step music model turbo failed to load: it broke None None");
+    // The videogen pack with a file that is no picture.
+    let script = r#"import types
+from unittest.mock import MagicMock
+def broken(path):
+    raise OSError("cannot identify image file")
+sys.modules["numpy"], sys.modules["PIL"] = MagicMock(), types.SimpleNamespace(Image=types.SimpleNamespace(open=broken), ImageOps=None)
+try:
+    run.picture("notes.txt", 64, 64)
+except SystemExit as error:
+    print(error)
+"#;
+    let Some(said) = pack_helpers("videogen", script) else { return };
+    assert!(said.contains("This picture can't be read") && said.contains("notes.txt"), "{said}");
 }
 
 #[test]

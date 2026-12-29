@@ -870,6 +870,7 @@ struct CutMeter {
     recent: std::collections::VecDeque<Arc<Look>>, // the last frames, enough for the longest blend
     changes: Vec<Change>,                          // how each frame differs from the one before it
     flat: Vec<bool>,                               // which frames are one flat tone
+    light: Vec<f32>,                               // how much light each frame has
     busy: Option<(usize, Arc<Look>)>,              // frames that change a lot in a row: the first, and the picture before it
     transitions: Vec<(usize, usize, f64)>,         // the first and last frame of short transitions, and how different the pictures around them are
     held: HashSet<(usize, usize)>,                 // two sudden frames close together with one picture between them: a short shot
@@ -895,6 +896,7 @@ impl CutMeter {
             recent: Default::default(),
             changes: Vec::new(),
             flat: Vec::new(),
+            light: Vec::new(),
             busy: None,
             transitions: Vec::new(),
             held: HashSet::new(),
@@ -911,6 +913,7 @@ impl CutMeter {
     fn add(&mut self, small: SmallLight) {
         let now = Arc::new(Look { spread: small.spread(), edges: small.edges(), small });
         self.flat.push(now.flat());
+        self.light.push(now.light());
         if let Some(last) = self.recent.back() {
             let change = Change::between(last, &now);
             let frame = self.changes.len() + 1;
@@ -1085,6 +1088,8 @@ impl CutMeter {
         for cut in cuts {
             match merged.last_mut() {
                 Some(last) if cut.0 - middle(last) <= self.short && self.one_transition(last.1, cut.0) => last.1 = cut.1,
+                Some(last) if last.0 < last.1 && self.one_fade(middle(last), cut) => *last = cut,
+                Some(last) if cut.0 < cut.1 && self.one_fade(middle(&cut), *last) => {}
                 _ => merged.push(cut),
             }
         }
@@ -1096,12 +1101,25 @@ impl CutMeter {
             (blend.moved && !self.camera.pushes(first, last, middle)) || self.camera.moves_through(first, last, middle) || self.camera.zooms(middle)
         };
         for blend in self.blends.iter().filter(|blend| blend.change * 1.35 >= threshold && !one_shot(blend)) {
-            if !merged.iter().any(|(first, last)| blend.first <= *last && *first <= blend.last + 1) && !fast.iter().any(|(first, last)| (*first..=*last).contains(&blend.middle)) {
+            if !merged.iter().any(|cut| (blend.first <= cut.1 && cut.0 <= blend.last + 1) || self.one_fade(blend.middle, *cut)) && !fast.iter().any(|(first, last)| (*first..=*last).contains(&blend.middle)) {
                 merged.push((blend.middle, blend.middle));
             }
         }
         merged.sort_unstable();
         merged.iter().map(middle).collect()
+    }
+
+    // Is a blend the slow part of a fade to or from an empty picture, whose dark end is this cut? Then less than a second is
+    // between them, the light goes one way all that time, and at the cut it is nearly the empty picture's (at a cut to a plain card it is not).
+    // It is compared over a few frames: a video can show each picture twice.
+    fn one_fade(&self, blend: usize, (first, last): (usize, usize)) -> bool {
+        let few = 2 * self.step + 1;
+        let out = blend < first;
+        let (mut around, end) = if out { (last..=last + self.step, first - 1) } else { (first.saturating_sub(1 + self.step)..=first - 1, last) };
+        let Some(empty) = around.find(|frame| self.flat.get(*frame) == Some(&true)) else { return false };
+        let away = |frame: usize| (self.light[frame] - self.light[empty]).abs();
+        let mut between = if out { blend..first.saturating_sub(few) } else { last..blend.saturating_sub(few) };
+        blend.abs_diff(end) <= 25 * self.step && away(end) < 0.5 * away(blend) && between.all(|frame| (away(frame) > away(frame + few)) == out && away(frame) != away(frame + few))
     }
 
     // Are two sudden frames the two ends of one transition? A whip starts and stops, a fade goes to black and comes out of
@@ -1537,7 +1555,7 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     for (n, error) in &failed {
         skipped.push(json!({ "file": candidates[*n].file, "error": error }));
     }
-    forget_model("vision", "onnx/vision_model.onnx");
+    forget_model("vision", "vision");
     let words = words_vectors(&[query])?.remove(0);
     // A picture that could not be read scores -1, so it is never a match.
     let scores: Vec<f64> = vectors.iter().map(|v| if v.is_empty() { -1.0 } else { match_score(v, &words) }).collect();
@@ -2986,7 +3004,7 @@ fn index_file(file: &str, kind: &str, every: f64, cache: &Path, parts: &[String]
                 json!({ "skipped": "no speech heard (sounds model)" })
             } else {
                 let words = path_string(cache.join(format!("{}.words.json", base_name(file))));
-                let said = listen::transcribe(file, &words, "base", "")?;
+                let said = listen::transcribe(file, &words, "", "")?;
                 // One word alone over music or a tone is usually the speech model hearing things ("You").
                 if said.words < 2 {
                     json!({ "skipped": format!("too few words to trust (heard {})", json_text(&said.text.trim())) })
@@ -3042,6 +3060,7 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
     // What the answers were made with: they are made again when joEdit looks in another way, or has other AI models.
     let models = parts.iter().filter_map(|part| part_model(part)).filter(|model| is_model_installed(model)).map(|model| format!("{}@{}", AI_MODELS[model].repo, AI_MODELS[model].revision));
     let made_with = std::iter::once(ANALYSIS.to_string()).chain(models).collect::<Vec<_>>().join(", ");
+    let hearing = crate::areas::listen::hearing_model(""); // words made by another model are heard again
     let mut files = Map::new();
     let mut looked = 0;
     for (n, name) in names.iter().enumerate() {
@@ -3055,6 +3074,7 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
             && old["parts"].as_str() == Some(&parts_key)
             && old["madeWith"].as_str() == Some(&made_with)
             && old.get("error").is_none()
+            && (old["hearing"] == json!(hearing) || is_picture(&path) || !parts.iter().any(|part| part == "speech"))
         {
             files.insert(name.clone(), old.clone());
             continue;
@@ -3068,6 +3088,7 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         record.insert("every".into(), json!(every));
         record.insert("parts".into(), json!(parts_key));
         record.insert("madeWith".into(), json!(made_with));
+        record.insert("hearing".into(), json!(hearing));
         let kind = if is_picture(&path) { "picture" } else if is_video(&path) { "video" } else { "sound" };
         match index_file(&path, kind, every, &cache, &parts) {
             Ok(entry) => record.extend(entry),
@@ -3472,16 +3493,22 @@ impl Reel {
         runs
     }
 
-    // Does only a small part of the picture change in the quarter seconds before and after this time? Then it is a number
-    // or a word on a picture that stays, not another picture.
+    // Is it only a number or a word that changes on a picture that stays, in the quarter seconds before and after this time?
+    // Then a small part of the picture changes. A larger part can also be footage beside black bars: a drawing has shown
+    // the plain ground at many of the places that change, footage has not.
     fn small_part(&self, time: f64) -> bool {
         let around = &self.frames[self.frame(time - 0.25)..=self.frame(time + 0.25).min(self.frames.len() - 1)];
+        let (before, after) = (&around[0].cells, &around[around.len() - 1].cells);
         let changes = |cell: &usize| {
             let (low, high) = around.iter().map(|f| f.cells[*cell]).fold((255, 0), |(low, high), c| (c.min(low), c.max(high)));
             high - low > 2
         };
-        let cells = around[0].cells.len();
-        (0..cells).filter(changes).count() * 10 < cells * 3
+        let changed: Vec<usize> = (0..before.len()).filter(changes).collect();
+        let mut tones = [0; 256];
+        before.iter().for_each(|tone| tones[*tone as usize] += 1);
+        let ground = (0..=255u8).max_by_key(|tone| tones[*tone as usize]).unwrap_or(0);
+        let plain = changed.iter().filter(|cell| before[**cell].abs_diff(ground) <= 2 || after[**cell].abs_diff(ground) <= 2).count();
+        changed.len() * 10 < before.len() || (changed.len() * 10 < before.len() * 3 && plain * 4 > changed.len())
     }
 
     // Where footage stops dead: the whole picture moves for 0.8 s or more, and from one frame to the next nothing does. An animation that
@@ -3841,7 +3868,7 @@ fn hear_film(input: &str, folder: &str) -> Result<Heard> {
     let mut words = Vec::new();
     if is_model_installed("whisper") && level.iter().any(|l| *l > -50.0) {
         let file = file_in(folder, "words.json");
-        match listen::transcribe(input, &file, "base", "") {
+        match listen::transcribe(input, &file, "", "") {
             Ok(_) => words = listen::transcript_words(&read_json(&file)?, &file)?,
             Err(error) => warn(&format!("the words were not heard: {error}")),
         }
@@ -4273,7 +4300,7 @@ fn see_faults(shots: &[ReviewShot], vectors: &[Vec<f32>], clear: &[[f64; 2]]) ->
     if described.len() < 3 {
         return Ok(Vec::new());
     }
-    forget_model("vision", "onnx/vision_model.onnx");
+    forget_model("vision", "vision");
     let words = words_vectors(&described.iter().map(|n| shots[*n].see.as_str()).collect::<Vec<_>>())?;
     let fits = |picture: usize, see: usize| vectors[described[picture]].iter().zip(&words[see]).map(|(a, b)| f64::from(a * b)).sum::<f64>();
     let mut faults = Vec::new();
@@ -4380,7 +4407,7 @@ pub fn review_cut(video: &str, shots: &[ReviewShot], folder: &str) -> Result<Val
         unseen.push("words on screen and shots held on purpose: give the plan (--shots) to have them checked".into());
     }
     if details.has_audio && !is_model_installed("whisper") {
-        unseen.push(format!("whether the voice is covered or cut: {CLI} install whisper hears the words"));
+        unseen.push(format!("whether the voice is covered or cut: {CLI} install speech hears the words"));
     }
     unseen.push("whether a stranger understands each shot, whether the right thing moves, hands and faces, lip sync, whether each sound fits what is seen, and whether the story lands: look at the pictures".into());
     Ok(json!({ "pictures": pictures, "faults": faults, "unseen": unseen }))

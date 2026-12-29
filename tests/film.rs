@@ -101,6 +101,28 @@ fn bakery() -> Value {
     })
 }
 
+#[test]
+fn a_film_over_ten_minutes_repeats_its_music() {
+    // It asked the song pack for 610 s, which makes 600 at most: the film had no music.
+    let engines = Engines {
+        can_music: || ready("songs"),
+        music: |output, _, seconds| {
+            assert_eq!(seconds, 580.0);
+            run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("sine=220:duration={seconds}"), output]);
+            Ok(Answer::new())
+        },
+        ..bare()
+    };
+    let shot = |id: &str, seconds: f64| json!({ "id": id, "beat": "work", "see": "A wall", "duration": seconds });
+    let mut film = bakery();
+    film["shots"] = json!([shot("one", 400.0), shot("two", 208.0)]);
+    film["sound"] = json!({ "music": { "prompt": "slow piano" } });
+    let folder = film_folder("film-long-music", &film);
+    film::render(&folder, &at(&folder, "film.wav"), true, &engines).unwrap();
+    let sound = joedit::areas::sound::decode(&at(&folder, "film.wav"), 602.0, Some(605.0)).unwrap();
+    assert!(sound[0].iter().any(|v| v.abs() > 0.01), "the film is silent after its song");
+}
+
 fn codes(answer: &Value) -> Vec<String> {
     answer["faults"].as_array().expect("faults").iter().map(|f| f["code"].as_str().unwrap_or("").to_string()).collect()
 }

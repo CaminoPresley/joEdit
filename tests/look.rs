@@ -492,6 +492,20 @@ fn a_fast_zoom_out_is_no_cut_at_any_frame_rate() {
 }
 
 #[test]
+fn a_fade_to_black_or_from_it_is_one_cut() {
+    setup();
+    // The camera moves on while the picture fades: new pictures in every frame, or each one shown twice.
+    for (fps, pictures, seconds) in [(50, 50, 0.75), (60, 60, 0.75), (50, 25, 0.5), (60, 30, 0.5)] {
+        for fade in ["in", "out"] {
+            let graph = format!("mandelbrot=s=1060x610:r={pictures},trim=start_frame=30:end_frame=31,loop=149:1,setpts=N/{pictures}/TB,crop=320:180:x='100+60*t':y=200,fade={fade}:st=0.65:d={seconds},fps={fps},trim=duration=2[v]");
+            let name = format!("fade-{fade}-{fps}-{pictures}.mp4");
+            let cuts = cuts_of(&name, &graph);
+            assert!(cuts.len() <= 1, "{name}: {cuts:?}");
+        }
+    }
+}
+
+#[test]
 fn a_card_of_five_frames_keeps_both_cuts_at_60_fps() {
     setup();
     for fps in [25, 50, 60, 120] {
@@ -755,6 +769,15 @@ fn index_logs_a_folder_of_footage_and_only_looks_again_at_files_that_changed() {
     assert!((log["clip.mp4"]["duration"].as_f64().unwrap() - 2.0).abs() < 0.1 && log["clip.mp4"]["lufs"].as_f64().unwrap() < 0.0);
     let again = ok_json(&["look", "index", &folder]);
     assert_eq!([&again["looked"], &again["reused"]], [0, 2]);
+    // Words an older joEdit heard are heard again; a picture has none.
+    let index_file = format!("{folder}/index.json");
+    let mut old: serde_json::Value = serde_json::from_str(&fs::read_to_string(&index_file).unwrap()).unwrap();
+    for name in ["card.png", "clip.mp4"] {
+        old["files"][name].as_object_mut().unwrap().remove("hearing");
+    }
+    fs::write(&index_file, old.to_string()).unwrap();
+    let heard = ok_json(&["look", "index", &folder]);
+    assert_eq!([&heard["looked"], &heard["reused"]], [1, 1]);
     // --only picks parts; asking for other parts looks again. Progress goes to stderr, the result to stdout.
     let cuts_file = format!("{folder}/cuts.json");
     let only = cli(&["look", "index", &folder, "--only", "cuts", "--output", &cuts_file]);
@@ -838,7 +861,23 @@ fn the_index_keeps_its_permissions_and_its_link_and_a_read_only_one_is_left_alon
     allow(0o444);
     let refused = cli(&["look", "index", &folder, "--only", "cuts"]);
     assert!(refused.code == 1 && refused.stderr.contains("read-only"), "{}", refused.stderr);
-    assert_eq!((fs::read_to_string(&real).unwrap(), mode(&real)), (before, 0o444));
+    assert_eq!((fs::read_to_string(&real).unwrap(), mode(&real)), (before.clone(), 0o444));
+    // Others may write it, its owner may not.
+    allow(0o464);
+    let refused = cli(&["look", "index", &folder, "--only", "cuts"]);
+    assert!(refused.code == 1 && refused.stderr.contains("read-only"), "{}", refused.stderr);
+    assert_eq!((fs::read_to_string(&real).unwrap(), mode(&real)), (before.clone(), 0o464));
+    // An access list can forbid it too.
+    #[cfg(target_os = "macos")]
+    {
+        allow(0o600);
+        let change = |how: &str| assert!(std::process::Command::new("chmod").args([how, "everyone deny write", &real]).status().unwrap().success());
+        change("+a");
+        let refused = cli(&["look", "index", &folder, "--only", "cuts"]);
+        let after = fs::read_to_string(&real).unwrap();
+        change("-a");
+        assert!(refused.code == 1 && refused.stderr.contains("read-only") && after == before, "{}", refused.stderr);
+    }
 }
 
 #[test]
@@ -1170,6 +1209,20 @@ fn review_measures_planted_faults_and_a_hold_excuses_a_still() {
     // A plan that names a field it does not have says so.
     fs::write(&shots, r#"[{ "id": "a", "start": 0, "end": 2, "sees": "x" }]"#).unwrap();
     assert!(cli(&["look", "review", &film, "--shots", &shots]).stderr.contains("sees"));
+}
+
+#[test]
+fn a_cut_in_upright_footage_between_black_bars_is_told() {
+    setup();
+    // A quarter of the frame shows footage, and in the middle of the shot it becomes another one.
+    let film = file("upright.mp4");
+    let part = |left: u32, frames: &str| format!("crop=132:288:{left}:200,trim={frames},setpts=PTS-STARTPTS");
+    let graph = format!("mandelbrot=s=1280x720:r=24,trim=start_frame=30:end_frame=31,loop=95:1,setpts=N/24/TB,split[a][b];[a]{}[x];[b]{}[y];[x][y]concat,pad=512:288:190:0[v]", part(100, "end_frame=48"), part(700, "start_frame=48"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", &graph, "-map", "[v]", "-pix_fmt", "yuv420p", &film]);
+    let shots = file("upright-shots.json");
+    fs::write(&shots, r#"[{ "id": "phone", "start": 0, "end": 4, "hold": 4 }]"#).unwrap();
+    let result = ok_json(&["look", "review", &film, "--shots", &shots, "--output", &file("upright-review")]);
+    assert!(codes(&result).contains(&"P1 unplanned-cut".into()), "{result}");
 }
 
 #[test]
