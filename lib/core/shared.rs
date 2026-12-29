@@ -1395,7 +1395,8 @@ pub fn grab_frame(input: &str, time: f64, width: Option<u32>) -> Result<Option<F
 
 /// How `write_video` writes. audio: a sound file to mux in. Every frame is kept, however short the sound is.
 /// audio_end: where the sound stops, in seconds (None: it plays to its end). drawn: the frames are drawings (titles,
-/// charts), which x264 writes in a third of the media engine's size and just as fast. The encoder settings come from
+/// charts), which x264 writes in a third of the media engine's size and just as fast. (Heavy moving grain is the other
+/// case for x264: the media engine keeps more of it, but takes a third longer.) The encoder settings come from
 /// the output's extension (see `video_encoder`).
 #[derive(Debug, Clone, Default)]
 pub struct VideoOptions {
