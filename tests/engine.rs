@@ -8,6 +8,7 @@ use joedit::areas::{graphics, video};
 use joedit::core::shared::*;
 use std::fs;
 use std::process::Command;
+use std::sync::LazyLock;
 
 #[test]
 fn joedit_uses_its_own_full_ffmpeg() {
@@ -105,11 +106,11 @@ fn a_changed_or_replaced_file_is_probed_again() {
     // Written again in place by joEdit itself.
     ffmpeg(&["-f", "lavfi", "-i", "color=red:s=96x48:d=0.2", &path]).unwrap();
     assert_eq!(width(), 96, "written by joEdit");
-    #[cfg(unix)]
-    {
-        put(&path, &old);
-        assert_eq!(width(), 64, "written in place, with its old time");
-    }
+    // And by another program, which gives it back its length and time.
+    put(&path, &new);
+    assert_eq!(width(), 128);
+    put(&path, &old);
+    assert_eq!(width(), 64, "written in place, with its old time");
 }
 
 // ---------- Video hardware: it may fail, but never give fewer or other frames ----------
@@ -306,7 +307,7 @@ fn frames_are_the_same_as_the_processor_decodes() {
     let mut other = Vec::new();
     for video in videos {
         let raw = Command::new(FFMPEG.as_str())
-            .args(["-loglevel", "error", "-i", &video, "-vf", "scale=640:360:flags=bicublin+accurate_rnd+full_chroma_int,format=rgba", "-f", "rawvideo", "-"])
+            .args(["-loglevel", "error", "-i", &video, "-vf", "scale=640:360:flags=neighbor+accurate_rnd+full_chroma_int,format=rgba", "-f", "rawvideo", "-"])
             .output()
             .unwrap()
             .stdout;
@@ -332,11 +333,19 @@ fn tiny_and_huge_videos_are_edited() {
         assert_eq!(colors_of(&flipped), vec!['r'; 10], "{size}");
     }
     // Taller than the media engine takes: it is not even asked.
-    let (tall, flipped, scaled, asked) = (file("tall.mp4"), file("tall-flipped.mp4"), file("tall-scaled.mp4"), file("tall-asked.txt"));
-    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=720x4100:r=10:d=1", "-pix_fmt", "yuv420p", &tall]);
+    let (tall, portrait, made, asked) = (file("tall.mp4"), file("portrait.mp4"), file("tall-made.mp4"), file("tall-asked.txt"));
+    for (size, video) in [("720x4100", &tall), ("640x3840", &portrait)] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=red:s={size}:r=10:d=1"), "-pix_fmt", "yuv420p", video]);
+    }
     let _ = fs::remove_file(&asked);
     let watched = BadFfmpeg::new("tall-ffmpeg", &[]);
-    for args in [vec!["video", "flip", &tall, &flipped, "--direction", "horizontal"], vec!["video", "resize", &tall, &scaled, "--width", "700", "--height", "4200"]] {
+    // (With one side given, the other follows from the video.)
+    for args in [
+        vec!["video", "flip", &tall, &made, "--direction", "horizontal"],
+        vec!["video", "resize", &tall, &made, "--width", "700", "--height", "4200"],
+        vec!["video", "resize", &portrait, &made, "--height", "4200"],
+        vec!["video", "resize", &portrait, &made, "--width", "700"],
+    ] {
         let run = watched.cli_with("", &args, &[("ASKED", &asked)]);
         assert_eq!(run.code, 0, "{args:?}: {}", run.stderr);
     }
@@ -348,23 +357,28 @@ fn tiny_and_huge_videos_are_edited() {
     assert_eq!(colors_of(&file("wide.mp4")), vec!['r'; 5]);
 }
 
-// 90 frames, big enough for the video hardware (320x240 is x264's).
+// 90 frames, big enough for Apple's media engine (320x240 is x264's). Made once, whichever tests ask for it.
 fn big_video() -> String {
-    let video = file("big.mp4");
-    if !std::path::Path::new(&video).exists() {
-        let made = file(&format!("big-{:?}.mp4", std::thread::current().id()));
-        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3", "-f", "lavfi", "-i", "sine=d=3", "-pix_fmt", "yuv420p", &made]);
-        // (Windows refuses when another test made it first and is reading it.)
-        let placed = fs::rename(&made, &video);
-        assert!(placed.is_ok() || std::path::Path::new(&video).exists(), "{placed:?}");
-    }
-    video
+    static VIDEO: LazyLock<String> = LazyLock::new(|| test_clip("big.mp4", "640x360", 3));
+    VIDEO.clone()
+}
+
+// 180 frames, big and long enough for every video hardware, with grain or without.
+fn bigger_video() -> String {
+    static VIDEO: LazyLock<String> = LazyLock::new(|| test_clip("bigger.mp4", "1280x720", 6));
+    VIDEO.clone()
+}
+
+fn test_clip(name: &str, size: &str, seconds: u32) -> String {
+    let (picture, sound) = (format!("testsrc2=s={size}:r=30:d={seconds}"), format!("sine=d={seconds}"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &sound, "-pix_fmt", "yuv420p", &file(name)]);
+    file(name)
 }
 
 #[test]
 fn when_the_video_hardware_fails_the_processor_does_the_work() {
-    let input = big_video();
-    paint(&file("red.png"), 640, 360, |_, _| [255, 0, 0, 255]);
+    let (input, bigger) = (big_video(), bigger_video());
+    paint(&file("red.png"), 1280, 720, |_, _| [255, 0, 0, 255]);
     let clear = file("clear.webm");
     run_ffmpeg(&[
         "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=1,format=yuva420p,colorchannelmixer=aa=0.5", "-c:v", "libvpx-vp9", "-cpu-used", "8",
@@ -378,16 +392,16 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         let _ = fs::remove_file(&asked);
         bad.cli_with(how, &args.iter().map(String::as_str).collect::<Vec<_>>(), &[&[("ASKED", asked.as_str())], more].concat())
     };
-    let animate = |output: &str| strings!["picture", "animate", file("red.png"), output, "--duration", "3", "--fps", "10", "--width", "640", "--height", "360"];
+    let animate = |output: &str| strings!["picture", "animate", file("red.png"), output, "--duration", "4", "--fps", "30", "--width", "1280", "--height", "720"];
     for how in ["", "start hardware", "middle hardware", "silent hardware", "hardware"] {
         let name = how.replace(' ', "-");
-        // frames handed over one by one: NVIDIA's encoder takes these too, but not so short a video from a file.
-        let check = |what: &str, args: &[String], output: &str, frames: usize, one_by_one: bool| {
+        // long: NVIDIA's encoder takes it too, not only Apple's.
+        let check = |what: &str, args: &[String], output: &str, frames: usize, long: bool| {
             let run = run(how, args, &[]);
             assert_eq!(run.code, 0, "{what}, {how}: {}", run.stderr);
             assert_eq!(frame_count(output), frames, "{what}, {how}");
             // Where there is video hardware it was asked first, and its file kept only when it worked.
-            let there = apple || one_by_one && has_nvenc("h264");
+            let there = apple || long && has_nvenc("h264");
             let commands = fs::read_to_string(&asked).unwrap();
             assert_eq!(commands.contains("h264_videotoolbox") || commands.contains("h264_nvenc"), there, "{what}, {how}: {commands}");
             assert_eq!(written_by_x264(output), !there || !how.is_empty(), "{what}, {how}");
@@ -395,6 +409,7 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         // One ffmpeg command, also over the file itself; and frames handed over one by one.
         let (edited, animated) = (file(&format!("edited{name}.mp4")), file(&format!("animated{name}.mp4")));
         let flip = |input: &str| strings!["video", "flip", input, edited, "--direction", "horizontal"];
+        check("flip of a bigger video", &flip(&bigger), &edited, 180, true);
         check("flip", &flip(&input), &edited, 90, false);
         check("flip in place", &flip(&edited), &edited, 90, false);
         // See-through VP9 is read by a decoder of its own, which is named before the input like the encoder after it.
@@ -402,21 +417,21 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         check("flip of see-through VP9", &strings!["video", "flip", clear, from_clear, "--direction", "horizontal"], &from_clear, 25, false);
         fs::copy(&input, &under).unwrap();
         check("overlay of see-through VP9 in place", &strings!["video", "overlay", under, clear, under, "--width", "0.3"], &under, 90, false);
-        check("animate", &animate(&animated), &animated, 30, true);
+        check("animate", &animate(&animated), &animated, 120, true);
         if has_gpu() {
             let blurred = file(&format!("blurred{name}.mp4"));
-            check("fx apply", &strings!["fx", "apply", input, blurred, "--effect", "blur"], &blurred, 90, true);
-            check("stabilize", &strings!["video", "stabilize", shaky, blurred], &blurred, 30, true);
+            check("fx apply", &strings!["fx", "apply", bigger, blurred, "--effect", "blur"], &blurred, 180, true);
+            check("stabilize", &strings!["video", "stabilize", shaky, blurred], &blurred, 30, false);
             if has_model("objects") {
-                check("reframe --follow", &strings!["video", "reframe", input, blurred, "--aspect", "16:9", "--follow"], &blurred, 90, true);
+                check("reframe --follow", &strings!["video", "reframe", input, blurred, "--aspect", "16:9", "--follow"], &blurred, 90, false);
             }
         }
         let piped = file(&format!("piped{name}.mp4"));
-        check("reverse", &strings!["video", "reverse", input, piped], &piped, 90, true);
+        check("reverse", &strings!["video", "reverse", input, piped], &piped, 90, false);
         fs::copy(&input, &under).unwrap();
-        check("reverse in place", &strings!["video", "reverse", under, under], &under, 90, true);
+        check("reverse in place", &strings!["video", "reverse", under, under], &under, 90, false);
         if has_model("faces") {
-            check("blur-faces", &strings!["video", "blur-faces", input, piped], &piped, 90, true);
+            check("blur-faces", &strings!["video", "blur-faces", input, piped], &piped, 90, false);
         }
         // In the background too.
         let later = file(&format!("background{name}.mp4"));
@@ -424,7 +439,7 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         let id = serde_json::from_str::<serde_json::Value>(&started.stdout).unwrap()["job"].as_str().unwrap().to_string();
         let done = run(how, &strings!["jobs", "wait", id], &[]);
         assert_eq!(done.code, 0, "background, {how}: {}", done.stderr);
-        assert_eq!(frame_count(&later), 30, "background, {how}");
+        assert_eq!(frame_count(&later), 120, "background, {how}");
     }
     // Left to the processor, the hardware is never asked.
     let output = file("processor.mp4");
@@ -485,28 +500,37 @@ fn finished_videos_look_the_same_whichever_encoder_writes_them() {
 }
 
 #[test]
-fn drawings_and_moving_grain_are_written_by_x264() {
-    let mut out = write_video(&file("drawn.mp4"), &VideoOptions { width: 640, height: 360, fps: 10.0, drawn: true, ..Default::default() }).unwrap();
+fn every_kind_of_picture_goes_to_the_encoder_that_is_best_for_it() {
+    let mut out = write_video(&file("drawn.mp4"), &VideoOptions { width: 640, height: 360, fps: 10.0, seconds: 1.0, drawn: true, ..Default::default() }).unwrap();
     out.write(&vec![128; 640 * 360 * 4]).unwrap();
     out.finish().unwrap();
     assert!(written_by_x264(&file("drawn.mp4")));
     if !has_gpu() {
         return skip("no graphics chip");
     }
-    let input = big_video();
-    let hardware = has_media_engine() || has_nvenc("h264");
-    for (args, x264) in [
-        (vec!["fx", "apply", "--effect", "bloom,grain"], true),
-        (vec!["fx", "apply", "--effect", "bloom"], !hardware),
-        (vec!["video", "effects", "--grain", "0.3"], true),
-        (vec!["video", "effects", "--vignette", "0.3"], !hardware),
+    let (short, long) = (big_video(), bigger_video());
+    let (apple, nvidia) = (has_media_engine(), has_nvenc("h264"));
+    for (input, args, hardware) in [
+        // Apple's media engine takes all but strong grain and short videos with grain, NVIDIA's encoder all but short videos without grain.
+        (&long, ["fx", "apply", "--effect", "bloom"], apple || nvidia),
+        (&short, ["fx", "apply", "--effect", "bloom"], apple),
+        (&long, ["fx", "apply", "--effect", "bloom,grain"], nvidia),
+        (&short, ["fx", "apply", "--effect", "grain"], nvidia),
+        (&short, ["fx", "apply", "--effect", "film"], nvidia),
+        (&long, ["fx", "apply", "--effect", "film"], apple || nvidia),
+        (&long, ["video", "effects", "--grain", "0.8"], nvidia),
+        (&short, ["video", "effects", "--grain", "0.4"], nvidia),
+        (&long, ["video", "effects", "--grain", "0.4"], apple || nvidia),
+        (&long, ["video", "effects", "--vignette", "0.3"], apple || nvidia),
     ] {
         let output = file("grainy.mp4");
-        let mut all = vec![args[0], args[1], &input, &output];
-        all.extend(&args[2..]);
-        ok(&all);
-        assert_eq!(written_by_x264(&output), x264, "{args:?}");
+        ok(&[args[0], args[1], input, &output, args[2], args[3]]);
+        assert_eq!(written_by_x264(&output), !hardware, "{args:?} on {input}");
     }
+    // As long as the part of it that is written, not as the video it comes from.
+    let part = file("part.mp4");
+    ok(&["video", "trim", &long, &part, "--start", "1", "--end", "2"]);
+    assert_eq!(written_by_x264(&part), !apple);
 }
 
 #[test]
@@ -527,6 +551,10 @@ fn colors_a_video_does_not_explain_are_read_like_players_read_them() {
         let made = |name: &str| file(&format!("untagged-{size}-{name}"));
         ok(&["video", "frame", &video, &made("still.png"), "--time", "0.5"]);
         near_color("video frame", &rgba(&made("still.png"), Some("1x1+20+20"))[..3]);
+        ok(&["video", "frame", &video, &made("still.jpg"), "--time", "0.5"]);
+        near_color("video frame .jpg", &image::open(made("still.jpg")).unwrap().to_rgb8().get_pixel(20, 20).0);
+        ok(&["video", "gif", &video, &made("moving.gif"), "--width", "320"]);
+        near_color("video gif", &frame(&made("moving.gif")));
         ok(&["video", "flip", &video, &made("flip.mp4"), "--direction", "horizontal"]);
         near_color("video flip", &frame(&made("flip.mp4")));
         ok(&["video", "reverse", &video, &made("reverse.mp4")]);
@@ -571,7 +599,7 @@ fn a_missing_output_path_is_said_to_be_missing() {
 
 #[test]
 fn frames_go_out_of_and_back_into_a_video() {
-    let mut out = write_video(&file("frames.mp4"), &VideoOptions { width: 64, height: 32, fps: 10.0, ..Default::default() }).unwrap();
+    let mut out = write_video(&file("frames.mp4"), &VideoOptions { width: 64, height: 32, fps: 10.0, seconds: 1.0, ..Default::default() }).unwrap();
     for i in 0..10 {
         out.write(&vec![if i < 5 { 0 } else { 255 }; 64 * 32 * 4]).unwrap();
     }
@@ -596,7 +624,7 @@ fn frames_go_out_of_and_back_into_a_video() {
 #[test]
 fn frames_of_no_pixels_are_refused_instead_of_read_forever() {
     // 512x2 read 64 wide is 0 pixels high: such a frame never uses up ffmpeg's output.
-    let mut out = write_video(&file("flat.mp4"), &VideoOptions { width: 512, height: 2, fps: 10.0, ..Default::default() }).unwrap();
+    let mut out = write_video(&file("flat.mp4"), &VideoOptions { width: 512, height: 2, fps: 10.0, seconds: 1.0, ..Default::default() }).unwrap();
     out.write(&vec![128; 512 * 2 * 4]).unwrap();
     out.finish().unwrap();
     let error = read_frames(&file("flat.mp4"), &FrameOptions { width: Some(64), ..Default::default() }).err().expect("refused");
@@ -845,7 +873,7 @@ fn videos_too_small_for_a_graphics_cards_encoder_are_made_too() {
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=0.5", &file("before-small.mp4")]);
     ok(&["video", "resize", &file("before-small.mp4"), &file("small.mp4"), "--width", "64"]);
     assert_eq!(probe(&file("small.mp4")).unwrap().video().unwrap().width, 64);
-    let mut writer = write_video(&file("tiny.mp4"), &VideoOptions { width: 64, height: 36, fps: 10.0, ..Default::default() }).unwrap();
+    let mut writer = write_video(&file("tiny.mp4"), &VideoOptions { width: 64, height: 36, fps: 10.0, seconds: 1.0, ..Default::default() }).unwrap();
     for _ in 0..3 {
         writer.write(&[200; 64 * 36 * 4]).unwrap();
     }
@@ -862,7 +890,7 @@ fn colours_survive_frame_passes_tagged_bt709_so_players_show_them_the_same() {
     for i in 0..width * height {
         bars[i * 4..i * 4 + 3].copy_from_slice(&colours[(i % width) / 64]);
     }
-    let size = VideoOptions { width: width as u32, height: height as u32, fps: 10.0, ..Default::default() };
+    let size = VideoOptions { width: width as u32, height: height as u32, fps: 10.0, seconds: 1.0, ..Default::default() };
     let mut first = write_video(&file("bars-1.mp4"), &size).unwrap();
     for _ in 0..5 {
         first.write(&bars).unwrap();
@@ -925,6 +953,8 @@ fn every_video_written_is_tagged_bt709_and_playable_everywhere() {
     assert_eq!(bt709(&["-i", "a.mp4", "-c:v", "copy", "out.mp4"]).join(" "), "-i a.mp4 -c:v copy out.mp4");
     assert_eq!(bt709(&["-i", "a.mp4", "out.wav"]).join(" "), "-i a.mp4 out.wav");
     assert!(!bt709(&["-i", "a.png", "out.webm"]).contains(&"-x264-params".to_string()));
+    // A picture's colors are rounded right on every processor (Intel's and AMD's quick way is up to 3 levels too dark).
+    assert_eq!(bt709(&["-i", "a.mp4", "out.png"]).join(" "), "-i a.mp4 -sws_flags bicubic+accurate_rnd+full_chroma_int out.png");
     // A command's own choices stay: its pixel format (an input's -pix_fmt is not the output's), preset and codec.
     let chosen = bt709(&["-f", "rawvideo", "-pix_fmt", "rgba", "-i", "-", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "o.mkv"]);
     assert_eq!(chosen.iter().filter(|a| *a == "-pix_fmt").count(), 2, "{chosen:?}");
@@ -984,7 +1014,7 @@ fn hdr_video_is_tone_mapped_to_the_sdr_colors_everywhere() {
     for i in 0..256 * 64 {
         bars[i * 4..i * 4 + 3].copy_from_slice(&colours[(i % 256) / 64]);
     }
-    let mut sdr = write_video(&file("sdr-bars.mp4"), &VideoOptions { width: 256, height: 64, fps: 10.0, ..Default::default() }).unwrap();
+    let mut sdr = write_video(&file("sdr-bars.mp4"), &VideoOptions { width: 256, height: 64, fps: 10.0, seconds: 1.0, ..Default::default() }).unwrap();
     for _ in 0..10 {
         sdr.write(&bars).unwrap();
     }
@@ -1143,7 +1173,7 @@ fn many_threads_reading_and_writing_frames_at_once_never_hang() {
         std::thread::spawn(move || {
             for round in 0..5 {
                 let name = file(&format!("threads-{thread}-{round}.mkv"));
-                let mut out = write_video(&name, &VideoOptions { width: 32, height: 32, fps: 10.0, ..Default::default() }).unwrap();
+                let mut out = write_video(&name, &VideoOptions { width: 32, height: 32, fps: 10.0, seconds: 1.0, ..Default::default() }).unwrap();
                 for _ in 0..5 {
                     out.write(&[128u8; 32 * 32 * 4]).unwrap();
                 }
@@ -1164,7 +1194,7 @@ fn many_threads_reading_and_writing_frames_at_once_never_hang() {
 fn frames_can_be_decoded_ahead_and_encoded_behind_with_the_same_result() {
     setup();
     // The same edit (invert every frame) in lockstep and overlapped: the frames that come out are identical.
-    let options = VideoOptions { width: 320, height: 240, fps: 30.0, ..Default::default() };
+    let options = VideoOptions { width: 320, height: 240, fps: 30.0, seconds: 1.0, ..Default::default() };
     let mut plain = write_video(&file("lockstep.mkv"), &options).unwrap();
     for frame in read_frames(&file("in.mp4"), &FrameOptions::default()).unwrap() {
         let mut pixels = frame.unwrap().pixels;
@@ -1345,7 +1375,7 @@ fn video_with_sound_is_written_to_webm_and_gif() {
     setup();
     let frame = vec![200u8; 64 * 48 * 4];
     for (name, sound) in [("sound.webm", Some("opus")), ("sound.gif", None), ("sound.mkv", Some("pcm_s16le")), ("sound-aac.mp4", Some("aac"))] {
-        let options = VideoOptions { width: 64, height: 48, fps: 10.0, audio: Some(file("sound.mp3")), ..Default::default() };
+        let options = VideoOptions { width: 64, height: 48, fps: 10.0, seconds: 1.0, audio: Some(file("sound.mp3")), ..Default::default() };
         let mut writer = write_video(&file(name), &options).unwrap();
         for _ in 0..10 {
             writer.write(&frame).unwrap();
@@ -1397,7 +1427,7 @@ fn an_svg_drawn_bigger_stays_sharp() {
 fn frame_pipeline_speed() {
     let clip = file("bench-1080.mp4");
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=10", "-c:v", "libx264", "-preset", "ultrafast", &clip]);
-    let options = VideoOptions { width: 1920, height: 1080, fps: 30.0, ..Default::default() };
+    let options = VideoOptions { width: 1920, height: 1080, fps: 30.0, seconds: 1.0, ..Default::default() };
     let work = |pixels: &mut [u8]| {
         std::thread::sleep(std::time::Duration::from_millis(6));
         pixels[0] = 255 - pixels[0];
@@ -1422,4 +1452,34 @@ fn frame_pipeline_speed() {
     out.finish().unwrap();
     let overlapped = started.elapsed().as_secs_f64();
     eprintln!("lockstep {lockstep:.2} s, overlapped {overlapped:.2} s ({:.2}x)", lockstep / overlapped);
+}
+
+// On Windows a file that a program has open cannot be replaced.
+#[test]
+fn a_finished_file_waits_for_a_held_one_or_uses_it_when_it_is_the_same() {
+    let (new, old) = (file("place-new.txt"), file("place-old.txt"));
+    let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
+    fs::write(&new, "new").unwrap();
+    fs::write(&old, "old").unwrap();
+    assert!(move_into_place(&new, &old, || false).unwrap());
+    assert_eq!((read(&old).as_str(), read(&new).as_str()), ("new", ""));
+
+    // Held the whole time: the same thing is used as it is, another one stops with a word about why.
+    fs::write(&new, "new").unwrap();
+    let Some(held) = hold(std::slice::from_ref(&old)) else { return };
+    assert!(!move_into_place(&new, &old, || same_bytes(&new, &old)).unwrap());
+    assert_eq!((read(&old).as_str(), read(&new).as_str()), ("new", ""));
+    fs::write(&new, "newer").unwrap();
+    let error = move_into_place(&new, &old, || same_bytes(&new, &old)).unwrap_err().to_string();
+    assert!(error.contains("open in another program"), "{error}");
+    assert_eq!((read(&old).as_str(), read(&new).as_str()), ("new", "newer"));
+
+    // Let go after a while: replaced then.
+    let let_go = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        drop(held);
+    });
+    assert!(move_into_place(&new, &old, || same_bytes(&new, &old)).unwrap());
+    let_go.join().unwrap();
+    assert_eq!(read(&old), "newer");
 }

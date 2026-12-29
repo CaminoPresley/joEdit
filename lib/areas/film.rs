@@ -2695,7 +2695,9 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
     let (id, key) = (random_id(8), project.plan_key());
     // A name of its own (a movie.json here is the agent's), beside film.json, so its paths start there too.
     let movie_file = project.path(MOVIE_FILE);
-    fs::write(&movie_file, json_pretty(&compiled.movie))?;
+    let written = temporary_sibling(&movie_file); // (another render of this film never reads half of it)
+    fs::write(&written, json_pretty(&compiled.movie))?;
+    move_into_place(&written, &movie_file, || same_bytes(&written, &movie_file))?;
 
     let output = if output.is_empty() { project.path(if draft { "draft.mp4" } else { "film.mp4" }) } else { path_string(std::path::absolute(output)?) };
     make_folder(&output)?;
@@ -2714,7 +2716,7 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
             return Err(error);
         }
     };
-    fs::rename(&aside, &output).with_context(|| format!("Could not write {output}"))?;
+    move_into_place(&aside, &output, || same_bytes(&aside, &output))?;
 
     let placed: Vec<Placed> = project.film.shots.iter().zip(&time.slots).zip(&compiled.pictures).map(|((shot, slot), picture)| Placed { id: shot.id.clone(), start: round_to(slot.start, 4), end: round_to(slot.end, 4), picture: picture.clone() }).collect();
     let (faults, _) = without_allowed(&project.film, faults);
@@ -3588,7 +3590,7 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
     }
     let aside = format!("{kept}.part");
     fs::copy(&render.file, &aside)?;
-    fs::rename(&aside, &kept).with_context(|| format!("Could not write {kept}"))?;
+    move_into_place(&aside, &kept, || same_bytes(&aside, &kept))?;
 
     let this = Reviewed { round, draft: render.draft, folder: format!("review/round-{round}"), p0: count(&faults, "P0"), p1: count(&faults, "P1"), p2: count(&faults, "P2") };
     let before = project.state.reviews.iter().rev().find(|r| r.round < round).cloned();

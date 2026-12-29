@@ -42,8 +42,6 @@ pub struct VideoInfo {
     #[serde(skip)]
     pub alpha: bool, // see-through
     #[serde(skip)]
-    pub plain_yuv: bool, // the graphics chip can take its frames as they are
-    #[serde(skip)]
     pub picture_duration: f64, // how long the picture lasts (the sound can be longer); 0 when unknown
     #[serde(skip)]
     pub steady: Option<(Vec<String>, String)>, // see shared's steady_size
@@ -135,7 +133,6 @@ pub fn info(input: &str) -> Result<VideoInfo> {
         vfr: !raw && video.is_some_and(Stream::is_vfr),
         hdr: video.is_some_and(Stream::is_hdr),
         alpha: video.is_some_and(Stream::has_alpha),
-        plain_yuv: video.is_some_and(Stream::is_plain_yuv),
         codec: video.map(|v| v.codec_name.clone()).unwrap_or_default(),
         pix_fmt: video.and_then(|v| v.pix_fmt.clone()).unwrap_or_default(),
         audio_codec: data.audio().map(|a| a.codec_name.clone()).unwrap_or_default(),
@@ -441,7 +438,7 @@ fn parts_together(source: &VideoInfo, [input, output]: [&str; 2], filters: &str,
         args.extend(encoder_args(output));
         args.extend(sound_args(source, output, false));
         args.push(output.to_string());
-        encode_from_pipe(&args, |mut pipe| {
+        encode_from_pipe(&args, None, |mut pipe| {
             std::thread::scope(|scope| {
                 let mut running = std::collections::VecDeque::new();
                 for part in 0..parts + workers {
@@ -463,9 +460,9 @@ fn parts_together(source: &VideoInfo, [input, output]: [&str; 2], filters: &str,
 }
 
 // Run ffmpeg on a picture that comes through a pipe (its input "-"): `feed` writes it there and answers how many frames it
-// is. Fails unless every one of them is in the result.
-fn encode_from_pipe(args: &[String], feed: impl FnOnce(fs::File) -> Result<u64>) -> Result<()> {
-    let args = best_encoder(bt709(&[&counted_ffmpeg(), args].concat()));
+// is. Fails unless every one of them is in the result. raw: see best_encoder.
+fn encode_from_pipe(args: &[String], raw: Option<([u32; 2], u64)>, feed: impl FnOnce(fs::File) -> Result<u64>) -> Result<()> {
+    let args = best_encoder(bt709(&[&counted_ffmpeg(), args].concat()), raw);
     let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
     let mut command = Process::new(FFMPEG.as_str());
     command.args(&args).stdout(stdout).stderr(stderr);
@@ -572,16 +569,17 @@ fn speed_at([picture, sound]: [&str; 2], output: &str, factor: f64, rate: &str) 
     let mut encode = strings!["-map", "0:v:0", "-vf", picture_chain(&source, &filters, output)];
     encode.extend(picture_encoder(&source, output));
     encode.extend(sound_args(&heard, output, true));
-    encode.push(output.to_string());
     // Only change the sound's speed when there is sound (a silent video has none); it ends with the picture. From the start
     // of the video on, so that a sound which begins later begins at the right moment.
     if !heard.has_audio || !takes_audio(output) {
+        encode.push(output.to_string());
         return ffmpeg(&[args, encode].concat());
     }
     let from_start = "aresample=async=1:first_pts=0";
     if factor >= 0.5 {
         let filters = format!("{from_start},{},atrim=end={}", tempo_filter(factor), round_to(heard.duration / factor, 4));
-        args.extend(strings!["-i", sound, "-map", "1:a:0", "-filter:a", filters.replace(",,", ",")]);
+        args.extend(strings!["-i", sound]);
+        encode.extend(strings!["-map", "1:a:0", "-filter:a", filters.replace(",,", ","), output]);
         return ffmpeg(&[args, encode].concat());
     }
     // Slower than atempo goes in one step.
@@ -593,7 +591,8 @@ fn speed_at([picture, sound]: [&str; 2], output: &str, factor: f64, rate: &str) 
         let mut file = std::io::BufWriter::new(fs::File::create(&slow)?);
         slow_sound(&samples, channels as usize, factor, |sample| file.write_all(&sample.to_le_bytes()))?;
         file.flush()?;
-        args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", channels, "-i", slow, "-map", "1:a:0"]);
+        args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", channels, "-i", slow]);
+        encode.extend(strings!["-map", "1:a:0", output]);
         ffmpeg(&[args, encode].concat())
     })
 }
@@ -914,10 +913,10 @@ pub fn frame(input: &str, output: &str, time: f64) -> Result<()> {
     if time < 0.0 || time > duration + 0.001 {
         bail!("--time {time} is outside the video (0 to {}s).", round(duration));
     }
-    // JPEG wants full-range colours; for PNG and the rest they are computed exactly, like read_frames does (ffmpeg's quick
+    // JPEG wants full-range BT.601 colours; for PNG and the rest they are computed exactly, like read_frames does (ffmpeg's quick
     // way is up to 5 steps of 255 off on Intel and AMD processors). Not with bicublin: from 10-bit 4:2:0 to the 16-bit
     // PNG it leads to, ffmpeg makes wrong colours with it.
-    let filters = if has_extension(output, &["jpg", "jpeg"]) { "scale=out_range=pc,format=yuvj420p" } else { "scale=flags=bicubic+accurate_rnd+full_chroma_int" };
+    let filters = if has_extension(output, &["jpg", "jpeg"]) { "scale=out_range=pc:out_color_matrix=bt601,format=yuvj420p" } else { "scale=flags=bicubic+accurate_rnd+full_chroma_int" };
     let chain = picture_chain(&source, filters, output);
     let _ = fs::remove_file(output); // so a missing frame is noticed below
     let frame_length = 1.0 / if source.fps > 0.0 { source.fps } else { 30.0 };
@@ -1035,7 +1034,7 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
         args.extend(strings!["-vf", picture_chain(&ready_made, "", output)]);
         args.extend(picture_encoder(&ready_made, output));
         args.push(output.to_string());
-        encode_from_pipe(&args, |mut into| {
+        encode_from_pipe(&args, Some(([width, height], frames + again)), |mut into| {
             // While a piece is encoded, the one before it is decoded.
             let last = (frames - 1) / together;
             let mut ready = Some(decode(last)?);
@@ -1197,22 +1196,27 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
 }
 
 // Writes a video whose frames the graphics chip moves. size: of the new frames. read: how to read the old ones. place: how a
-// frame (by its number) is drawn, None for one that stays as it is. Frames that hold BT.709 yuv go to the chip and to the
-// encoder as they are: nothing is converted, and one that stays is not touched at all.
+// frame (by its number) is drawn, None for one that stays as it is. Frames that hold 4:2:0 colour go to the chip as they are,
+// and in BT.709 yuv to the encoder: ffmpeg converts nothing, and a BT.709 frame that stays is not touched at all.
 fn move_frames<D: Fn(Picture) -> Result<Picture>>([input, output]: [&str; 2], source: &VideoInfo, [width, height]: [u32; 2], read: FrameOptions, mut place: impl FnMut(usize) -> Result<Option<D>>) -> Result<()> {
     let transparent = stays_see_through(source, output);
-    let yuv = !transparent && !has_extension(output, &["gif"]) && source.plain_yuv;
+    let own = if transparent || has_extension(output, &["gif"]) { None } else { probe(input)?.video().and_then(fx::own_yuv) };
+    let yuv = own.is_some();
+    // (Not `even`, which is for frames that stay where they are.)
+    let given = own.map_or(Format::RGBA, |own| Format { even: false, ..own });
     let format = if yuv { Format::video(Packing::Yuv420p, Colour::VIDEO) } else { Format::RGBA };
     let fps = edit_fps(source);
     let audio = source.has_audio.then(|| input.to_string());
     let audio_copy = sound_args(source, output, false).iter().any(|arg| arg == "copy");
-    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, audio_copy, transparent, yuv, ..Default::default() })?.behind(3);
+    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, audio_copy, seconds: source.duration, transparent, yuv, ..Default::default() })?.behind(3);
     let mut readback = Reader::new(width, height, &format, 3)?;
     let mut frames = read_frames(input, &FrameOptions { fps: Some(fps), on_screen: true, whole: true, yuv, ..read })?.ahead(3);
     let mut number = 0;
     while let Some(frame) = frames.next().transpose()? {
-        if let Some(draw) = place(number)? {
-            let picture = draw(Picture::from_frame(&frame.pixels, frame.width, frame.height, &format)?)?;
+        let draw = place(number)?;
+        if draw.is_some() || given != format {
+            let picture = Picture::from_frame(&frame.pixels, frame.width, frame.height, &given)?;
+            let picture = draw.map_or(Ok(picture.clone()), |draw| draw(picture))?;
             frames.recycle(frame.pixels);
             if let Some(pixels) = readback.read(&picture)? {
                 writer.write(pixels)?;
@@ -1737,7 +1741,7 @@ pub fn overlay(input: &str, layer: &str, output: &str, options: &OverlayOptions)
         [strings!["-itsoffset", at], before, strings!["-i", layer]].concat()
     };
     let scale = if width == 0.0 { "scale=iw:ih".to_string() } else { format!("scale={}:-2", even(f64::from(main.width) * width)) };
-    let mut look = vec![format!("{layer_one_size},{layer_sdr}{scale}"), "format=rgba".to_string()];
+    let mut look = vec![format!("{layer_one_size},{layer_sdr}{scale}:flags=bicubic{EXACT_COLOURS}"), "format=rgba".to_string()];
     if opacity < 1.0 {
         look.push(format!("colorchannelmixer=aa={opacity}"));
     }
@@ -1772,7 +1776,7 @@ pub fn gif(input: &str, output: &str, fps: f64, width: f64) -> Result<()> {
     if fps <= 0.0 || width < 2.0 {
         bail!("--fps must be more than 0 and --width at least 2.");
     }
-    let base = format!("{}fps={fps},scale={width}:-1:flags=lanczos", first_filters(&source));
+    let base = format!("[0:v]{}fps={fps},scale={width}:-1:flags=lanczos{EXACT_COLOURS}", first_filters(&source));
     // Build a color palette first so the GIF looks good.
     let filter = format!("{base},split[a][b];[a]palettegen[p];[b][p]paletteuse");
     ffmpeg(&[reads(&source, input), strings!["-filter_complex", filter, "-an", output]].concat())
@@ -2337,7 +2341,7 @@ pub fn effects(input: &str, output: &str, chosen: &Effects) -> Result<()> {
 // Every frame of a video (or one picture) through a look.
 fn run_look(input: &str, output: &str, look: &Look, letterbox: Option<f64>) -> Result<()> {
     let painter = look.prepare(1.0)?;
-    fx::on_every_frame(input, output, None, look.grain > 0.0, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
+    fx::on_every_frame(input, output, None, look.grain, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
     Ok(())
 }
 
@@ -2966,7 +2970,7 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     let audio = details.has_audio.then(|| input.to_string());
     // Decoding and encoding run on their own threads, so decoding, blurring and encoding overlap.
     // (read_frames tone-maps HDR footage itself.)
-    let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, transparent: stays_see_through(&details, output), ..Default::default() })?.behind(3);
+    let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, seconds: details.duration, transparent: stays_see_through(&details, output), ..Default::default() })?.behind(3);
     let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), on_screen: true, whole: true, ..Default::default() })?.ahead(3);
     let mut blurred = 0;
     for frame in frames {
@@ -3866,7 +3870,7 @@ fn frames_by_ai(
     encode.push(output.to_string());
     with_temp_dir(|folder| {
         let timed = with_times(input, &held, folder)?;
-        encode_from_pipe(&encode, |mut into| std::thread::scope(|scope| {
+        encode_from_pipe(&encode, None, |mut into| std::thread::scope(|scope| {
             let (send, receive) = std::sync::mpsc::sync_channel::<(Vec<String>, [String; 2])>(0);
             let sender = scope.spawn(move || -> Result<()> {
                 for (pictures, folders) in receive {
