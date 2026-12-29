@@ -264,12 +264,17 @@ fn measure_picture_length(input: &str) -> Option<f64> {
     }
 }
 
-// The last moment a frame can be read from (a frame before the picture's end).
-fn last_frame_time(input: &str, details: &video::VideoInfo) -> f64 {
-    let length = match picture_length(input) {
+// How long the picture lasts, or what the file says when that cannot be measured.
+fn shown_length(input: &str, details: &video::VideoInfo) -> f64 {
+    match picture_length(input) {
         0.0 => details.duration,
         length => length,
-    };
+    }
+}
+
+// The last moment a frame can be read from (a frame before the picture's end).
+fn last_frame_time(input: &str, details: &video::VideoInfo) -> f64 {
+    let length = shown_length(input, details);
     let frame = if details.fps > 0.0 { 1.0 / details.fps } else { 0.04 };
     (length - frame).max(0.0)
 }
@@ -1279,7 +1284,7 @@ fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<(Vec
         && let Some(first) = vectors.first()
     {
         let bytes: Vec<u8> = vectors.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-        fs::write(cache, json_text(&json!({ "names": names, "size": first.len(), "vectors": BASE64_STANDARD.encode(&bytes) })))?;
+        write_json_file(cache, &json!({ "names": names, "size": first.len(), "vectors": BASE64_STANDARD.encode(&bytes) }))?;
     }
     Ok((vectors, failed))
 }
@@ -1386,6 +1391,7 @@ struct Candidate {
     picture: String,
     file: String,
     time: Option<f64>,
+    span: (f64, f64), // the stretch of the video it stands for
 }
 
 /// Search a video, a picture or a folder by meaning: "a dog on a beach", "close-up of hands typing" (vision model).
@@ -1415,7 +1421,7 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     let mut skipped: Vec<Value> = Vec::new();
     for file in &files {
         if is_picture(file) {
-            candidates.push(Candidate { picture: file.clone(), file: file.clone(), time: None });
+            candidates.push(Candidate { picture: file.clone(), file: file.clone(), time: None, span: (0.0, 0.0) });
             continue;
         }
         match video_candidates(file, every, &cache_root) {
@@ -1426,7 +1432,9 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     }
 
     fs::create_dir_all(&cache_root)?;
-    let key = short_hash(&format!("2|{}", candidates.iter().map(|c| resolve(&c.picture)).collect::<Vec<_>>().join("|"))); // 2: how the pictures are made small for the model
+    // Which pictures, and as they are now: another picture may have taken a name. 3: how they are made small for the model.
+    let state = |c: &Candidate| format!("{}|{}|{}", resolve(&c.picture), fs::metadata(&c.picture).map_or(0, |file| file.len()), modified_ms(&c.picture));
+    let key = short_hash(&format!("3|{}", candidates.iter().map(state).collect::<Vec<_>>().join("|")));
     let pictures: Vec<String> = candidates.iter().map(|c| c.picture.clone()).collect();
     let (vectors, failed) = picture_vectors(&pictures, Some(&file_in(&cache_root, &format!("{key}.json"))))?;
     if !is_folder && let Some((_, error)) = failed.first() {
@@ -1471,9 +1479,7 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
         while last + 1 < candidates.len() && same_moment(last + 1) {
             last += 1;
         }
-        let start = round((candidates[first].time.unwrap_or(0.0) - every / 2.0).max(0.0));
-        let end = round(candidates[last].time.unwrap_or(0.0) + every / 2.0);
-        chosen.push((n, Some((start, end))));
+        chosen.push((n, Some((round(candidates[first].span.0), round(candidates[last].span.1)))));
     }
     let matches: Vec<Match> = chosen
         .iter()
@@ -1511,26 +1517,26 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     answer(result)
 }
 
-// The frames of a video to search: one small frame from the middle of every `every` seconds, cached in
-// .joedit-cache/find (made again when the video changes).
+// The frames of a video to search: one small frame from the middle of every `every` seconds (the last stretch may be
+// shorter), cached in .joedit-cache/find (made again when the video changes).
 fn video_candidates(file: &str, every: f64, cache_root: &Path) -> Result<Vec<Candidate>> {
-    let length = picture_length(file);
-    let folder = cache_root.join(short_hash(&format!("2|{}|{}|{every}", resolve(file), modified_ms(file))));
+    let details = require_video(file)?;
+    let length = shown_length(file, &details);
+    let spans: Vec<(f64, f64)> = (0..((length / every - 0.01).ceil() as usize).max(1)).map(|n| (n as f64 * every, length.min((n + 1) as f64 * every))).collect();
+    let times: Vec<f64> = spans.iter().map(|(start, end)| round_to((start + end) / 2.0, 3)).collect();
+    let folder = cache_root.join(short_hash(&format!("3|{}|{}|{every}", resolve(file), modified_ms(file))));
+    let picture = |n: usize| file_in(&folder, &format!("{n:05}.jpg"));
     if !folder.join("done").exists() {
         fs::create_dir_all(&folder)?;
-        ffmpeg(&strings!["-i", file, "-vf", format!("setpts=PTS-{}/TB,{},scale=384:-2", every / 2.0, fps_on_screen(1.0 / every)), "-q:v", "3", file_in(&folder, "%05d.jpg")])?;
+        for (n, frame) in frames_at(file, &times, frame_width(&details, 384))?.enumerate() {
+            if let Some(frame) = frame? {
+                save_picture(&picture_of(frame)?, &picture(n), 0)?;
+            }
+        }
         fs::write(folder.join("done"), "")?;
     }
-    let mut frames: Vec<String> = fs::read_dir(&folder)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".jpg")).collect();
-    frames.sort();
-    let mut candidates = Vec::new();
-    for (n, name) in frames.iter().enumerate() {
-        let time = round((n as f64 + 0.5) * every);
-        if time < length {
-            candidates.push(Candidate { picture: file_in(&folder, name), file: file.to_string(), time: Some(time) });
-        }
-    }
-    Ok(candidates)
+    let found = (0..times.len()).filter(|n| Path::new(&picture(*n)).exists());
+    Ok(found.map(|n| Candidate { picture: picture(n), file: file.to_string(), time: Some(round(times[n])), span: spans[n] }).collect())
 }
 
 // ---------- Things and faces ----------
@@ -1930,7 +1936,7 @@ pub fn objects(input: &str, options: &ObjectsOptions) -> Result<Answer> {
         }
         frames.push(Seen { time: frame.time, things: found.iter().map(|t| scale_thing(t, scale)).collect() });
     }
-    let seen = seen_moments(&frames, every);
+    let seen = seen_moments(&frames, every, shown_length(input, &require_video(input)?), 1);
     if let Some(draw) = &options.draw
         && !drawn.is_empty()
     {
@@ -1950,15 +1956,15 @@ pub fn objects(input: &str, options: &ObjectsOptions) -> Result<Answer> {
     answer(result)
 }
 
-// When each kind of thing is in view, and how many at once: [{ label, most, moments }] (gaps shorter than 1.5 checks are
-// joined).
-fn seen_moments(frames: &[Seen], every: f64) -> Vec<Value> {
+// When each kind of thing is seen: its moments, and how many at once at most. A moment lasts to the next check, or to the
+// video's end (`length`). least: in how many checks a moment must be seen to count.
+fn seen_moments(frames: &[Seen], every: f64, length: f64, least: usize) -> Vec<Value> {
     let mut labels: Vec<&str> = frames.iter().flat_map(|f| f.things.iter().map(|t| t.label.as_str())).collect();
     labels.sort_unstable();
     labels.dedup();
     let mut seen = Vec::new();
     for label in labels {
-        let mut moments: Vec<[f64; 2]> = Vec::new();
+        let mut moments: Vec<(f64, f64, usize)> = Vec::new(); // start, end, checks
         let mut most = 0;
         for frame in frames {
             let count = frame.things.iter().filter(|t| t.label == label).count();
@@ -1967,10 +1973,11 @@ fn seen_moments(frames: &[Seen], every: f64) -> Vec<Value> {
                 continue;
             }
             match moments.last_mut() {
-                Some(last) if frame.time - last[1] <= every * 1.5 => last[1] = round(frame.time + every),
-                _ => moments.push([frame.time, round(frame.time + every)]),
+                Some((_, end, checks)) if frame.time - *end <= every * 1.5 => (*end, *checks) = (round(frame.time + every), *checks + 1),
+                _ => moments.push((frame.time, round(frame.time + every), 1)),
             }
         }
+        let moments: Vec<[f64; 2]> = moments.into_iter().filter(|m| m.2 >= least).map(|(start, end, _)| [start, end.min(round(length)).max(start)]).collect();
         seen.push(json!({ "label": label, "most": most, "moments": moments }));
     }
     seen
@@ -2557,7 +2564,7 @@ pub fn read(input: &str, every: f64, draw: Option<&str>) -> Result<Answer> {
         let frame = frame?;
         checks.push((frame.time, reader.read(&frame, &details)?));
     }
-    answer(json!({ "every": every, "checked": checks.len(), "texts": shown_texts(&checks, every, picture_length(input)) }))
+    answer(json!({ "every": every, "checked": checks.len(), "texts": shown_texts(&checks, every, shown_length(input, &details)) }))
 }
 
 // How wide the read model wants a video's frames.
@@ -2715,17 +2722,16 @@ fn look_at_video(
             }
         }
     }
-    let steady = |value: &Value| -> Vec<[f64; 2]> { serde_json::from_value::<Vec<[f64; 2]>>(value.clone()).unwrap_or_default().into_iter().filter(|[start, end]| end - start > every * 1.5).collect() };
+    let length = shown_length(input, details);
     let result = |part: &'static str| {
         if let Some(error) = failed.remove(part) {
             return (part, Err(error));
         }
         if part == "text" {
-            let kept = shown_texts(&texts, every, picture_length(input)).into_iter().filter(|t| looks_like_text(&t.text));
+            let kept = shown_texts(&texts, every, length).into_iter().filter(|t| looks_like_text(&t.text));
             return (part, Ok(json!(kept.map(|t| json!({ "text": t.text, "start": t.start, "end": t.end })).collect::<Vec<_>>())));
         }
-        let kinds = seen_moments(seen.get(part).map_or(&[], Vec::as_slice), every);
-        let kinds: Vec<Value> = kinds.into_iter().map(|k| json!({ "label": k["label"], "most": k["most"], "moments": steady(&k["moments"]) })).collect();
+        let kinds = seen_moments(seen.get(part).map_or(&[], Vec::as_slice), every, length, 2);
         if part == "faces" {
             return (part, Ok(kinds.first().map_or(json!({ "most": 0, "moments": [] }), |k| json!({ "most": k["most"], "moments": k["moments"] }))));
         }
@@ -2912,9 +2918,9 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         }
         eprintln!(" {}s", round_to(started.elapsed().as_secs_f64(), 1));
         files.insert(name.clone(), Value::Object(record));
-        fs::write(&target, json_indent1(&json!({ "folder": resolved, "files": files })))?; // saved after each file, so a stop loses little
+        write_text_file(&target, &json_indent1(&json!({ "folder": resolved, "files": files })))?; // saved after each file, so a stop loses little
     }
-    fs::write(&target, json_indent1(&json!({ "folder": resolved, "files": files })))?;
+    write_text_file(&target, &json_indent1(&json!({ "folder": resolved, "files": files })))?;
     let missing: Vec<&str> = parts.iter().filter_map(|p| part_model(p)).filter(|m| !is_model_installed(m)).collect();
     let mut result = json!({ "output": target, "files": names.len(), "looked": looked, "reused": names.len() - looked });
     if !missing.is_empty() {
@@ -2980,10 +2986,7 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
     }
     every.map(seconds_between).transpose()?;
     let folder = run_folder("watch", input, output)?;
-    let length = match picture_length(input) {
-        0.0 => details.duration,
-        length => length,
-    };
+    let length = shown_length(input, &details);
     let mut out = json!({
         "file": input, "folder": folder, "duration": round(details.duration), "width": details.width, "height": details.height,
         "fps": round(details.fps), "hasAudio": details.has_audio,
@@ -4124,10 +4127,7 @@ pub fn review_cut(video: &str, shots: &[ReviewShot], folder: &str) -> Result<Val
     fs::create_dir_all(folder)?;
     let fps = steady_fps(video)?;
     let rate = fps.unwrap_or(if details.fps > 0.0 { details.fps } else { 30.0 });
-    let length = match picture_length(video) {
-        0.0 => details.duration,
-        length => length,
-    };
+    let length = shown_length(video, &details);
     let planned = !shots.is_empty();
     let plan_end = shots.last().map(|s| s.end);
     let shots: Vec<ReviewShot> = if planned {

@@ -1069,9 +1069,14 @@ pub fn read_json_as<T: DeserializeOwned>(path: &str) -> Result<T> {
 /// Write a JSON file in one step (a reader never sees half of it). Every write has a temporary file of its own, so
 /// threads and programs writing the same file at once never mix their text.
 pub fn write_json_file(path: impl AsRef<Path>, data: &impl Serialize) -> Result<()> {
+    write_text_file(path, &json_text(data))
+}
+
+/// Write a text file in one step, like write_json_file.
+pub fn write_text_file(path: impl AsRef<Path>, text: &str) -> Result<()> {
     let path = path.as_ref();
     let temporary = PathBuf::from(format!("{}.{}-{}.tmp", path.display(), std::process::id(), random_id(8)));
-    if let Err(error) = fs::write(&temporary, json_text(data)) {
+    if let Err(error) = fs::write(&temporary, text) {
         let _ = fs::remove_file(&temporary);
         return Err(anyhow!("Could not write {}: {error}", path.display()));
     }

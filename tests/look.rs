@@ -550,6 +550,29 @@ fn find_locates_the_moment_that_matches_a_description() {
 }
 
 #[test]
+fn find_sees_pictures_that_swapped_names_and_videos_of_one_frame() {
+    if !has_model("vision") {
+        return skip("vision model not installed");
+    }
+    let folder = file("swap");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let at = |name: &str| format!("{folder}/{name}");
+    paint(&at("a.png"), 320, 240, |x, y| if in_circle(x, y, 160.0, 120.0, 80.0) { RED } else { WHITE });
+    paint(&at("b.png"), 320, 240, |_, _| [22, 163, 74, 255]);
+    let best = || ok_json(&["look", "find", &folder, "--query", "a red ball", "--top", "1"])["matches"][0]["file"].as_str().unwrap().to_string();
+    assert!(best().ends_with("a.png"));
+    fs::rename(at("a.png"), at("c.png")).unwrap();
+    fs::rename(at("b.png"), at("a.png")).unwrap();
+    fs::rename(at("c.png"), at("b.png")).unwrap();
+    assert!(best().ends_with("b.png"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at("b.png"), "-frames:v", "1", "-pix_fmt", "yuv420p", &file("one-frame.mp4")]);
+    let one = ok_json(&["look", "find", &file("one-frame.mp4"), "--query", "a red ball"]);
+    assert_eq!(one["matches"].as_array().unwrap().len(), 1, "{one}");
+    assert!(one["matches"][0]["end"].as_f64().unwrap() <= 0.05, "{one}");
+}
+
+#[test]
 fn a_blurred_shop_window_is_no_face() {
     if !has_model("faces") {
         return skip("faces model not installed");
@@ -704,6 +727,21 @@ fn index_without_the_listening_parts_logs_a_folder_and_reuses_unchanged_files() 
 }
 
 #[test]
+fn the_index_is_replaced_in_one_step() {
+    let folder = footage("footage-step");
+    let index = format!("{folder}/index.json");
+    ok(&["look", "index", &folder, "--only", "colors"]);
+    // A second name for the old file: writing into it would change both, a new file in its place does not.
+    let old = file("old-index.json");
+    let _ = fs::remove_file(&old);
+    fs::hard_link(&index, &old).unwrap();
+    let before = fs::read_to_string(&old).unwrap();
+    ok(&["look", "index", &folder, "--only", "cuts"]);
+    assert_eq!(fs::read_to_string(&old).unwrap(), before);
+    assert_ne!(fs::read_to_string(&index).unwrap(), before);
+}
+
+#[test]
 fn index_looks_again_when_it_would_answer_in_another_way() {
     let folder = footage("footage-old");
     let index = format!("{folder}/index.json");
@@ -782,6 +820,23 @@ fn objects_and_track_follow_a_thing_moving_through_a_video() {
     let (first, last) = (&points[0], &points[points.len() - 1]);
     let speed = (last["x"].as_f64().unwrap() - first["x"].as_f64().unwrap()) / (last["time"].as_f64().unwrap() - first["time"].as_f64().unwrap());
     assert!(speed > 90.0 && speed < 150.0, "moves {speed} px/s");
+}
+
+#[test]
+fn what_is_seen_ends_with_the_film() {
+    if !has_model("objects") || !Path::new(ZEBRA).exists() {
+        return skip("objects model or macOS sample photo missing");
+    }
+    // 2.6 s, and the zebra comes in the last second: seen in the checks at 2 and 2.5 s only.
+    let clip = file("zebra-late.mp4");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=25:d=2.6", "-i", ZEBRA,
+        "-filter_complex", "[1]scale=220:220[z];[0][z]overlay=x=200:y=70:enable='gte(t,1.8)'", "-pix_fmt", "yuv420p", &clip,
+    ]);
+    let moments = |things: &serde_json::Value| -> Vec<[f64; 2]> { serde_json::from_value(things.as_array().unwrap().iter().find(|s| s["label"] == "zebra").unwrap_or_else(|| panic!("{things}"))["moments"].clone()).unwrap() };
+    assert_eq!(moments(&ok_json(&["look", "objects", &clip, "--every", "0.5"])["seen"]), [[2.0, 2.6]]);
+    let watched = ok_json(&["look", "watch", &clip, "--every", "0.5", "--output", &file("zebra-late")]);
+    assert_eq!(moments(&watched["objects"]), [[2.0, 2.6]]);
 }
 
 #[test]
