@@ -607,6 +607,9 @@ class Engine:
 
         return run
 
+    def rest(self):
+        """After a clip: nothing stays loaded."""
+
     def decode(self, model, latents):
         free()
         if model == "wan-5b":

@@ -1166,7 +1166,7 @@ fn talk_frames(args: &[String], folder: &std::path::Path, output: &str, speech: 
     let mut engine = spawn_safely(command.args(args).arg("--out-dir").arg(&frames).stdout(std::process::Stdio::null()).stderr(stderr))?;
     let total = js_round(duration * TALK_FPS);
     let encoded = (|| -> Result<usize> {
-        let mut video = write_video(output, &VideoOptions { width, height, fps: TALK_FPS, audio: Some(speech.to_string()), audio_end: Some(duration), drawn: true, ..Default::default() })?;
+        let mut video = write_video(output, &VideoOptions { width, height, fps: TALK_FPS, audio: Some(speech.to_string()), audio_end: Some(duration), seconds: duration, drawn: true, ..Default::default() })?;
         let file = |n: usize| frames.join(format!("talkinghead_video_{n:06}.rgb"));
         let mut n = 0;
         loop {

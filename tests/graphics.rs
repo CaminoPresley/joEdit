@@ -24,13 +24,13 @@ const PAGE: &str = r##"<!doctype html><html><body style="margin:0;background:#00
   };
 </script></body></html>"##;
 
-// The page, written once per test program.
+// The page, written once, whichever tests ask for it.
 fn page() -> String {
-    let path = file("page.html");
-    if !std::path::Path::new(&path).exists() {
-        fs::write(&path, PAGE).unwrap();
-    }
-    path
+    static WRITTEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        fs::write(file("page.html"), PAGE).unwrap();
+        file("page.html")
+    });
+    WRITTEN.clone()
 }
 
 // Width and height of a video, and its length.
@@ -131,7 +131,7 @@ fn canvas_runs_the_agents_draw_code_for_each_frame() {
     assert_eq!(result["frames"], 10);
     // A draw file with a mistake gives a clear error with its line.
     fs::write(file("bad.mjs"), "export default function draw(ctx) {\n  ctx.nope();\n}").unwrap();
-    let stderr = cli(&["graphics", "canvas", &file("bad.mjs"), &file("bad.png"), "--time", "0"]).stderr;
+    let stderr = cli(&["graphics", "canvas", &file("bad.mjs"), &file("bad-canvas.png"), "--time", "0"]).stderr;
     assert!(regex::Regex::new(r"nope.*bad\.mjs line 2").unwrap().is_match(&stderr), "{stderr}");
 }
 
