@@ -1176,7 +1176,7 @@ pub fn animate(input: &str, output: &str, options: &AnimateOptions) -> Result<Fr
     // batch stays under 64 MiB (one at a time at 8K), and each frame reuses the memory of one already written.
     let frame_bytes = width as usize * height as usize * 4;
     let batch = rayon::current_num_threads().min(8).min((64 << 20) / frame_bytes).max(1) as u32;
-    let mut writer = write_video(output, &VideoOptions { width, height, fps, ..Default::default() })?.behind(2);
+    let mut writer = write_video(output, &VideoOptions { width, height, fps, seconds: f64::from(frames) / fps, ..Default::default() })?.behind(2);
     for first in (0..frames).step_by(batch as usize) {
         let numbers = first..(first + batch).min(frames);
         let memory: Vec<Vec<u8>> = numbers.clone().map(|_| writer.spare(frame_bytes)).collect();
@@ -1857,7 +1857,7 @@ pub fn parallax(input: &str, output: &str, options: &ParallaxOptions) -> Result<
         // The chip hands over the encoder's own yuv (a GIF's palette needs the RGBA).
         let yuv = !has_extension(output, &["gif"]);
         let format = if yuv { gpu::Format::video(gpu::Packing::Yuv420p, gpu::Colour::VIDEO) } else { gpu::Format::RGBA };
-        let mut writer = write_video(output, &VideoOptions { width, height, fps, yuv, ..Default::default() })?;
+        let mut writer = write_video(output, &VideoOptions { width, height, fps, seconds: duration, yuv, ..Default::default() })?;
         let mut reader = gpu::Reader::new(width, height, &format, 2)?;
         let frames = js_round(duration * fps).max(1.0) as u32;
         for n in 0..frames {

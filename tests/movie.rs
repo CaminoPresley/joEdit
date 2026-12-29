@@ -993,14 +993,14 @@ fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
         ],
     });
     let movie = write(&dir, "keys.json", &film);
-    // The names CACHE_VERSION 12 gives this movie's cached parts and picture (a final and a draft), encoded
+    // The names CACHE_VERSION 13 gives this movie's cached parts and picture (a final and a draft), encoded
     // by the processor: a part made by NVIDIA's encoder has a name of its own.
     for args in [&["movie", "render", &movie, &at(&dir, "keys.mp4")][..], &["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]] {
         let run = cli_with(args, &[("JOEDIT_VIDEO_CPU", "1")]);
         assert_eq!(run.code, 0, "{}", run.stderr);
     }
-    for name in ["part-b88f32e821dc3446.mp4", "part-51cb236c1e292294.mp4", "picture-9fbe23124f20bddf.mp4", "part-ff679f42e2fe796f.mp4", "part-8c2c6e27b0e01071.mp4", "picture-cb827df2a870e312.mp4"] {
-        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 12");
+    for name in ["part-28eaa02a0950d499.mp4", "part-16608c8aa0eedd2f.mp4", "picture-bde1202fc011cebc.mp4", "part-7dbab0a68e72a556.mp4", "part-7366d35887e3c45d.mp4", "picture-fd951c44353100a7.mp4"] {
+        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 13");
     }
     // A movie written from the Rust types reads back as valid (fields not given are left out, not null).
     use joedit::areas::movie::{Movie, Scene, validate};
@@ -1903,6 +1903,65 @@ fn a_cached_part_or_picture_that_was_changed_is_made_again() {
             assert_eq!(result["rendered"] == 1, made == 0 && kind.starts_with("part"), "{damage}: {result}");
             same_frames(&first_pixels(&output), &good, 1);
         }
+    }
+}
+
+// Two renders of one film at the same time make the same cache files. On Windows neither can replace a file the other has
+// open, so it uses that one.
+#[test]
+fn a_cache_file_that_another_render_made_and_holds_is_used() {
+    let dir = folder("movie-held-cache", &[]);
+    brighter(&at(&dir, "clip.mp4"), 15);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 15, "scenes": [{ "video": "clip.mp4" }, { "color": "red", "duration": 1 }] }));
+    let output = at(&dir, "out.mp4");
+    ok(&["movie", "render", &movie, &output]);
+    let good = first_pixels(&output);
+    // The parts, the picture and the sound are there, but their cards are not yet: this render makes them all again.
+    let cache = at(&dir, ".joedit-cache");
+    let entries = || fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().path().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    let (cards, files): (Vec<_>, Vec<_>) = entries().into_iter().filter(|path| Path::new(path).is_file()).partition(|path| path.ends_with(".json"));
+    assert_eq!((cards.len(), files.len()), (4, 4), "{cards:?} {files:?}");
+    let texts: Vec<String> = cards.iter().map(|card| fs::read_to_string(card).unwrap()).collect();
+    cards.iter().for_each(|card| fs::remove_file(card).unwrap());
+    let Some(held) = hold(&files) else { return };
+    std::thread::scope(|scope| {
+        let render = scope.spawn(|| ok(&["movie", "render", &movie, &output]));
+        // The other render writes each card once this one is at work.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        for (card, text) in cards.iter().zip(&texts) {
+            fs::write(card, text).unwrap();
+        }
+        render.join().unwrap();
+    });
+    drop(held);
+    same_frames(&first_pixels(&output), &good, 1);
+}
+
+#[test]
+fn renders_of_one_film_at_the_same_time_all_end_whole() {
+    let dir = folder("movie-same-time", &[]);
+    brighter(&at(&dir, "clip.mp4"), 15);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at(&dir, "clip.mp4"), "-f", "lavfi", "-i", "sine=d=2", "-c:v", "copy", &at(&dir, "sounding.mp4")]);
+    let score = json!({ "tempo": 120, "bars": 2, "tracks": [{ "instrument": "piano", "chords": "C G" }] });
+    fs::write(at(&dir, "score.json"), score.to_string()).unwrap();
+    let mut film = json!({ "size": "64x64", "fps": 15, "scenes": [{ "video": "sounding.mp4" }, { "video": "clip.mp4", "transition": "fade" }], "sfx": [{ "type": "whoosh", "at": 1 }] });
+    if joedit::core::shared::is_asset_installed("instruments") {
+        film["music"] = json!({ "score": "score.json" });
+    }
+    for round in 0..3 {
+        film["scenes"][1]["speed"] = json!(1.0 + f64::from(round) / 10.0); // nothing of it is in the cache
+        let movie = write(&dir, "movie.json", &film);
+        let output = at(&dir, "out.mp4");
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| ok(&["movie", "render", &movie, &output]));
+            }
+        });
+        let alone = at(&dir, "alone.mp4");
+        ok(&["movie", "render", &movie, &alone]);
+        same_frames(&first_pixels(&output), &first_pixels(&alone), 1);
+        let left: Vec<String> = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(".joedit-") && name != ".joedit-cache").collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }
 

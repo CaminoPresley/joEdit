@@ -2052,7 +2052,7 @@ fn paint_frames<'a>(output: Out, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'
         let canvas = canvas();
         (canvas.width(), canvas.height())
     };
-    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), transparent: size.transparent, drawn: true, ..Default::default() };
+    let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), seconds: f64::from(frames) / size.fps, transparent: size.transparent, drawn: true, ..Default::default() };
     let mut writer = write_video(output, &options)?.behind(3);
     for n in 0..frames {
         paint(f64::from(n) / size.fps)?;
@@ -4150,6 +4150,11 @@ pub enum CaptionPicture<'a> {
 impl CaptionPainter {
     pub fn new(words: &[CaptionWord], options: &CaptionsOverlayOptions, layout: &CaptionLayout) -> Result<CaptionPainter> {
         Ok(CaptionPainter { captions: plan_captions(words, options, layout)?, canvas: Canvas2D::new(options.width, options.height)? })
+    }
+
+    /// How many captions there are.
+    pub fn groups(&self) -> usize {
+        self.captions.groups.len()
     }
 
     /// Everything on screen between two moments, with times from the first one: equal for equal pictures. Where the

@@ -495,7 +495,7 @@ const LAYER_KEYS: &[&str] = &[
 const KEY_VALUES: &[&str] = &["x", "y", "width", "scale", "rotate", "opacity", "amount"];
 const FX_KEYS: &[&str] = &["effect", "set", "amount", "lut", "keys"];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 12; // bump to throw away old cached parts after changing how films are drawn
+const CACHE_VERSION: u32 = 13; // bump to throw away old cached parts after changing how films are drawn
 
 // Flat moves (Ken Burns) and 2.5D moves that use the picture's depth.
 fn image_motions() -> Vec<String> {
@@ -673,23 +673,6 @@ fn lateness(stream: &Stream, file: &Probe) -> f64 {
     if late < 0.1 { 0.0 } else { late }
 }
 
-// Move a finished file into place: a rename, or onto another drive a copy that gets its name when it is whole.
-fn move_file(from: &str, to: &str) -> Result<()> {
-    match fs::rename(from, to) {
-        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
-        moved => return moved.with_context(|| format!("Could not write {to}")),
-    }
-    let part = temporary_sibling(to);
-    let mut copy = fs::File::create_new(&part).with_context(|| format!("Could not write {to}"))?;
-    let copied = std::io::copy(&mut fs::File::open(from)?, &mut copy).and_then(|_| fs::rename(&part, to));
-    if copied.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    copied.with_context(|| format!("Could not write {to}"))?;
-    let _ = fs::remove_file(from);
-    Ok(())
-}
-
 // What is written beside a cached part, picture or sound of the scenes: how to know the file again, and what the check saw
 // in the picture.
 #[derive(Debug, Serialize, Deserialize)]
@@ -709,11 +692,32 @@ fn keep_video(made: &str, file: &str, count: i64, ctx: &Ctx) -> Result<()> {
     keep(made, file)
 }
 
-// Put a file into the cache. Its card comes last: without one that fits, it is not cached.
+// Put a file into the cache. Its card comes last: without one that fits, it is not cached. Another render of the same film
+// can have made the same file meanwhile, and be using it: then that one stays.
 fn keep(made: &str, file: &str) -> Result<()> {
+    let there = || kept(file).is_some();
+    if there() {
+        let _ = fs::remove_file(made);
+        return Ok(());
+    }
     let sha256 = sha256_of(Path::new(made))?;
-    move_file(made, file)?;
-    write_json_file(card_of(file), &Kept { sha256, seen: None })
+    if move_into_place(made, file, there)? {
+        write_json_file(card_of(file), &Kept { sha256, seen: None }).or_else(|error| if there() { Ok(()) } else { Err(error) })?;
+    }
+    Ok(())
+}
+
+// Make a cached file that has no card, unless it is there. It gets its name when it is whole, so whatever has the name is
+// the same thing. Answers what `make` said, when it had to.
+fn make_once<T>(file: &str, ctx: &Ctx, make: impl FnOnce(&str) -> Result<T>) -> Result<Option<T>> {
+    if Path::new(file).exists() {
+        return Ok(None);
+    }
+    let name = Path::new(file).file_name().map(path_string).unwrap_or_default();
+    let partial = ctx.temp_file(&format!("{}-{name}", random_id(6)));
+    let made = make(&partial)?;
+    move_into_place(&partial, file, || true)?;
+    Ok(Some(made))
 }
 
 // The card of a cached file, when the file is there and still the one that was put there.
@@ -1842,7 +1846,7 @@ fn writer_args(output: &str, count: i64, footage: bool, cores: Option<usize>, ct
 
 // How a video's frames come out of ffmpeg, and what their numbers mean. Colours are worked out on the graphics chip,
 // from what the file says about itself (or what players take when it says nothing: Stream::matrix), not by ffmpeg.
-fn footage_format(stream: &Stream) -> Format {
+pub fn footage_format(stream: &Stream) -> Format {
     let kind = stream.pix_fmt.as_deref().unwrap_or("yuv420p");
     if ["rgb", "bgr", "gbr", "argb", "abgr", "pal8", "gray", "0rgb", "0bgr"].iter().any(|start| kind.starts_with(start)) {
         return Format::RGBA;
@@ -2221,11 +2225,7 @@ fn open_shot<'scope, 'env>(threads: Threads<'scope, 'env>, movie: &'env Movie, n
         let motion = motion.strip_prefix("parallax-").unwrap_or("dolly");
         let map = ctx.cache_file(&format!("depth-{}.png", fingerprint(file_stamp("", &file)?)));
         let _one = ctx.making[n].lock();
-        if !Path::new(&map).exists() {
-            let partial = ctx.temp_file(&format!("depth-{part}-{n}.png"));
-            picture::depth(&file, &partial)?;
-            move_file(&partial, &map)?;
-        }
+        make_once(&map, ctx, |map| picture::depth(&file, map))?;
         return Ok(Shot::Parallax(picture::Parallax::new(&file, &map, motion, 1.0, ctx.width, ctx.height)?, count));
     }
     if let Some(title) = &scene.title {
@@ -2239,13 +2239,11 @@ fn open_shot<'scope, 'env>(threads: Threads<'scope, 'env>, movie: &'env Movie, n
         let recipe = json!({ "page": scene_key(&page, 0.0, ctx)?, "render": render_key(ctx), "count": count });
         let file = ctx.cache_file(&format!("page-{}.mkv", fingerprint(json_text(&recipe))));
         let _one = ctx.making[n].lock();
-        if !Path::new(&file).exists() {
-            let partial = ctx.temp_file(&format!("page-{part}-{n}.mkv"));
+        make_once(&file, ctx, |file| {
             let options = graphics::RenderOptions { width: Some(ctx.width), height: Some(ctx.height), fps: Some(ctx.fps), duration, data: scene.data.clone(), ..Default::default() };
-            graphics::render(&path_from(&ctx.base, html), &partial, &options)?;
-            move_file(&partial, &file)?;
-        }
-        touch(&file)?;
+            graphics::render(&path_from(&ctx.base, html), file, &options)
+        })?;
+        touch(&file);
         let playing = Playing { file: &file, from: 0.0, reads: (count as f64 + 1.0) / ctx.fps, speed: 1.0, contain: false, crop: None };
         return Ok(Shot::Footage(Footage::open(threads, playing, skip, count, ctx)?));
     }
@@ -2967,7 +2965,7 @@ fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &Cap
         match file {
             Some(file) if kept(file).is_none() => wanted.push((n, file)),
             Some(file) => {
-                touch(file)?;
+                touch(file);
                 cached += 1;
             }
             None => cached += 1, // two transitions in a row leave nothing of its own
@@ -3152,7 +3150,7 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
     let key = fingerprint(json_text(&json!({ "scenes": recipe, "lengths": lengths, "cuts": cuts, "CACHE_VERSION": CACHE_VERSION })));
     let file = ctx.cache_file(&format!("sound-{key}.wav"));
     if kept(&file).is_some() {
-        touch(&file)?;
+        touch(&file);
         return Ok(file);
     }
     // -copyts (see reading_from) counts for everything one ffmpeg reads. So a clip that needs it is read by one of its own.
@@ -3277,7 +3275,7 @@ fn caption_words(movie: &Movie, scene_sound: &str, length: f64, spoken: Option<&
         } else {
             listen::transcribe(&speech, &partial, options.model.as_deref().unwrap_or("base"), "")?;
         }
-        move_file(&partial, &transcript)?;
+        move_into_place(&partial, &transcript, || words_of(&transcript).is_ok())?;
         forget_models(); // the pictures need the memory more
     }
     words_of(&transcript)
@@ -3324,10 +3322,9 @@ fn tidy_cache(cache: &str, scenes: usize) -> Result<()> {
     prune_cache(cache, "captions", "mov", 0, &[])
 }
 
-// Mark a cached file as used now (the clean-up keeps recently used ones).
-fn touch(file: &str) -> Result<()> {
-    fs::File::options().write(true).open(file)?.set_modified(SystemTime::now())?;
-    Ok(())
+// Mark a cached file as used now (the clean-up keeps recently used ones). One that another program holds stays as it is.
+fn touch(file: &str) {
+    let _ = fs::File::options().write(true).open(file).and_then(|file| file.set_modified(SystemTime::now()));
 }
 
 // How the captions are set (graphics' caption layout), from the movie's caption settings.
@@ -3532,11 +3529,7 @@ fn mix_sound(movie: &Movie, tracks: &[Track], lengths: &[f64], scene_sound: &str
 fn sfx_file(effect: &SfxSpec, ctx: &Ctx) -> Result<String> {
     let length_name = effect.duration.map_or("default".to_string(), num);
     let file = ctx.cache_file(&format!("sfx-{}-{length_name}.wav", effect.kind));
-    if !Path::new(&file).exists() {
-        let partial = ctx.temp_file(&format!("sfx-{}-{length_name}.wav", effect.kind));
-        sound::sfx(&partial, &effect.kind, effect.duration)?;
-        move_file(&partial, &file)?;
-    }
+    make_once(&file, ctx, |file| sound::sfx(file, &effect.kind, effect.duration))?;
     Ok(file)
 }
 
@@ -3588,8 +3581,9 @@ fn mux(picture: &str, sound: &str, output: &str, length: f64, ctx: &Ctx) -> Resu
 // Put picture and sound together, and look at the picture for the check meanwhile. A cached picture is looked at once: what
 // it showed is on its card. That goes for the film as long as its pictures are the same ones, byte for byte.
 fn finish_film(picture: &str, sound: &str, output: &str, count: i64, ctx: &Ctx) -> Result<PictureMoments> {
-    // A film that is there already stays until this one is whole.
-    let made = if Path::new(output).exists() { temporary_sibling(output) } else { output.to_string() };
+    // The film gets its name when it is whole: one that is there already stays until then, and another program can be
+    // writing it too. (A command's output has a name of its own until the end.)
+    let made = if final_output(output) == output { temporary_sibling(output) } else { output.to_string() };
     std::thread::scope(|scope| {
         let looked = scope.spawn(|| -> Result<PictureMoments> {
             let mut card: Kept = read_json_as(&card_of(picture))?;
@@ -3600,7 +3594,7 @@ fn finish_film(picture: &str, sound: &str, output: &str, count: i64, ctx: &Ctx) 
             Ok(card.seen.unwrap_or_default())
         });
         let film = mux(picture, sound, &made, count as f64 / ctx.fps, ctx).and_then(|()| made_whole(&made, count, ctx.fps, "ffmpeg", true));
-        let film = film.and_then(|film| if made == output { Ok(film) } else { move_file(&made, output).map(|()| film) });
+        let film = film.and_then(|film| if made == output { Ok(film) } else { move_into_place(&made, output, || same_bytes(&made, output)).map(|_| film) });
         if film.is_err() {
             let _ = fs::remove_file(&made); // half a film is none
         }
@@ -3625,10 +3619,9 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
         let score_file = path_from(&ctx.base, score_name);
         let file = ctx.cache_file(&format!("score-{}-{CACHE_VERSION}-v{}.wav", fingerprint(fs::read(&score_file)?), music::COMPOSE_VERSION));
         let score: music::Score = read_json_as(&score_file)?;
-        let beat_count = if Path::new(&file).exists() {
-            music::score_beats(&score)?
-        } else {
-            music::compose(&score_file, &file, None)?.get("beats").and_then(Value::as_f64).unwrap_or(0.0)
+        let beat_count = match make_once(&file, ctx, |file| music::compose(&score_file, file, None))? {
+            Some(made) => made.get("beats").and_then(Value::as_f64).unwrap_or(0.0),
+            None => music::score_beats(&score)?,
         };
         let seconds_per_beat = 60.0 / score.tempo.unwrap_or(120.0);
         let beats = (0..beat_count.ceil() as usize).map(|k| k as f64 * seconds_per_beat).collect();
@@ -3636,10 +3629,8 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
     }
     let Some(song) = &spec.song else { bail!("music: give exactly one of \"score\", \"song\" or \"file\".") };
     let file = ctx.cache_file(&format!("song-{}.wav", fingerprint(json_text(song))));
-    if !Path::new(&file).exists() {
-        let options = music::SongOptions { lyrics: song.lyrics.clone(), duration: song.duration, seed: song.seed, bpm: song.bpm, ..Default::default() };
-        music::song(&file, &song.prompt, &options)?;
-    }
+    let options = music::SongOptions { lyrics: song.lyrics.clone(), duration: song.duration, seed: song.seed, bpm: song.bpm, ..Default::default() };
+    make_once(&file, ctx, |file| music::song(file, &song.prompt, &options))?;
     Ok(Backing { file, beats: None })
 }
 
@@ -3656,13 +3647,16 @@ fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
     let file = ctx.cache_file(&format!("voice-{key}.wav"));
     let words_file = ctx.cache_file(&format!("voice-{key}.json"));
     if !Path::new(&file).exists() || read_json(&words_file).is_err() {
-        let made = voice::speak(&file, &spec.text, &voice::SpeakOptions { words: Some(words_file.clone()), ..spec.options() })?;
+        let (sound, times) = (ctx.temp_file("voice.wav"), ctx.temp_file("voice.json"));
+        let made = voice::speak(&sound, &spec.text, &voice::SpeakOptions { words: Some(times.clone()), ..spec.options() })?;
         // Kept with the words, so a render from the cache says it too.
         if let Some(warnings) = made.get("warnings") {
-            let mut words = read_json(&words_file)?;
+            let mut words = read_json(&times)?;
             words["warnings"] = warnings.clone();
-            write_json_file(&words_file, &words)?;
+            write_json_file(&times, &words)?;
         }
+        move_into_place(&times, &words_file, || read_json(&words_file).is_ok())?;
+        move_into_place(&sound, &file, || true)?;
     }
     let made = read_json(&words_file)?;
     let list = |key: &str| made.get(key).cloned().unwrap_or(json!([]));
@@ -3882,7 +3876,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
                     return Ok(0);
                 }
                 if picture_cached {
-                    touch(&picture_file)?;
+                    touch(&picture_file);
                     return Ok(movie.scenes.len());
                 }
                 let (parts, cached) = render_parts(movie, &plan, &keys, &words, ctx)?;
@@ -3922,7 +3916,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
 
         // 4. Picture and sound together, and the quality check of the finished file.
         let report = if sound_only {
-            move_file(&finished, output)?;
+            move_into_place(&finished, output, || same_bytes(&finished, output))?;
             check(output, None)?
         } else {
             let seen = finish_film(&picture_file, &finished, output, plan.total, &ctx)?;

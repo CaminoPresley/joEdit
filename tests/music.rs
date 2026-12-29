@@ -300,16 +300,16 @@ fn a_movie_can_use_composed_music_and_cut_on_its_beat() {
     if !has_instruments() {
         return skip("instruments asset missing");
     }
-    write_json("score.json", &score());
+    write_json("movie-score.json", &score());
     // A silent file where an older joEdit cached this score's music (its key was the score alone): it is not reused.
-    let old_key = &joedit::core::shared::sha256_of(std::path::Path::new(&file("score.json"))).unwrap()[..16];
+    let old_key = &joedit::core::shared::sha256_of(std::path::Path::new(&file("movie-score.json"))).unwrap()[..16];
     fs::create_dir_all(file(".joedit-cache")).unwrap();
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "10", &file(&format!(".joedit-cache/score-{old_key}.wav"))]);
     write_json(
         "music-movie.json",
         &json!({
             "size": "160x90",
-            "music": { "score": "score.json" },
+            "music": { "score": "movie-score.json" },
             "beatSync": true,
             "scenes": [{ "color": "red", "duration": 1.3 }, { "color": "blue", "duration": 1.8 }, { "color": "lime", "duration": 2 }]
         }),
