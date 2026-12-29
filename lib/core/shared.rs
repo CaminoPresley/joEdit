@@ -448,35 +448,6 @@ pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// `ffmpeg_in` for a video whose picture should last `seconds`, at about `rate` frames a second: fails when ffmpeg stopped
-/// before that, though it said all went well. An input that holds less than it says is told in the answer instead.
-pub fn ffmpeg_lasting<S: AsRef<str>>(args: &[S], cwd: Option<&str>, seconds: f64, rate: f64) -> Result<()> {
-    let Some(output) = args.last().map(AsRef::as_ref).filter(|output| has_extension(output, VIDEO_FILES)) else { return ffmpeg_in(args, cwd) };
-    let few = 0.25f64.max(2.0 / rate.max(1.0));
-    let frames = ffmpeg_counted(args, cwd)?.unwrap_or(0);
-    if frames > 0 && frames as f64 / rate.max(1.0) + few >= seconds {
-        return Ok(());
-    }
-    // Fewer frames than expected can be right (a picture that ends before the sound, a frame rate that changes): look
-    // into the files.
-    let (made, mut missing) = (packets(output).picture, 0.0);
-    for input in args.windows(2).filter(|pair| pair[0].as_ref() == "-i").map(|pair| pair[1].as_ref()) {
-        let Ok(probed) = probe(input) else { continue };
-        let Some(video) = probed.video().filter(|_| has_extension(input, VIDEO_FILES)) else { continue };
-        let held = packets(input);
-        missing += (video.duration.unwrap_or(probed.duration()) - held.picture).max(0.0);
-        if let Some(cut) = held.cut_off() {
-            note_damaged(input, &cut);
-        }
-    }
-    // (Half speed makes twice as much of what is missing.)
-    if frames == 0 || made + few < seconds - 2.0 * missing {
-        let encoder = args.windows(2).find(|pair| pair[0].as_ref() == "-c:v").map_or("it", |pair| pair[1].as_ref());
-        bail!("ffmpeg failed: {encoder} stopped after {} of {} seconds of the video.", round(made), round(seconds));
-    }
-    Ok(())
-}
-
 /// `ffmpeg_in`, answering how many frames it wrote (None: no picture track), which may be none.
 pub fn ffmpeg_counted<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<Option<u64>> {
     let mut all = COUNT_FRAMES.map(str::to_string).to_vec();
@@ -513,10 +484,10 @@ fn note_damaged(file: &str, why: &str) {
 }
 
 /// Tell about an input that ffmpeg could not read all of, from its messages: it starts those with the input's number, as
-/// in "[in#0/matroska,webm @ ...] File ended prematurely" and "[vist#0:0/h264 @ ...] Decoding error: ...".
+/// in "[in#0/matroska,webm @ ...] File ended prematurely" and "[vist#0:0/h264 @ ...] Decoding error: ..." ("aist": sound).
 pub fn note_damage<S: AsRef<str>>(args: &[S], messages: &str) {
     for line in messages.lines() {
-        let Some(rest) = line.strip_prefix("[in#").or_else(|| line.strip_prefix("[vist#")) else { continue };
+        let Some(rest) = ["[in#", "[vist#", "[aist#"].iter().find_map(|start| line.strip_prefix(start)) else { continue };
         let number: usize = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|digits| digits.parse().ok()).unwrap_or(0);
         if let Some(input) = args.windows(2).filter(|pair| pair[0].as_ref() == "-i").map(|pair| pair[1].as_ref()).nth(number) {
             note_damaged(input, line.rsplit("] ").next().unwrap_or(line).trim());
@@ -524,48 +495,27 @@ pub fn note_damage<S: AsRef<str>>(args: &[S], messages: &str) {
     }
 }
 
-// What a file really holds, in seconds.
-#[derive(Default)]
-struct Packets {
-    from: f64,    // where its picture begins
-    to: f64,      // where its picture ends
-    picture: f64, // how long its picture lasts
-    end: f64,     // where its last packet of any kind ends
-    says: f64,    // how long the file says it is
-}
-
-impl Packets {
-    // Why it is cut off, if it is.
-    fn cut_off(&self) -> Option<String> {
-        (self.end + 0.25 < self.says).then(|| format!("it is cut off after {} of {} seconds", round(self.end), round(self.says)))
-    }
-}
-
-// Read a file packet by packet, without decoding: about a second for an hour of video, so only when something is missing.
-fn packets(file: &str) -> Packets {
-    let list = run("ffprobe", &["-v", "error", "-show_entries", "packet=codec_type,pts_time,duration_time:format=start_time,duration", "-of", "csv", file]).unwrap_or_default();
-    let number = |text: Option<&str>| text.and_then(|text| text.trim().parse::<f64>().ok());
-    let mut held = Packets { from: f64::INFINITY, ..Packets::default() };
-    let mut start = 0.0;
+// Where a file's picture begins and ends, where the last packet of all its tracks ends, and how long the file says it is, in
+// seconds. Read packet by packet, without decoding: about a second for an hour of video, so only when frames are missing.
+fn packet_times(file: &str, stream: u32) -> (f64, f64, f64, f64) {
+    let list = run("ffprobe", &["-v", "error", "-show_entries", "packet=stream_index,pts_time,duration_time:format=start_time,duration", "-of", "csv", file]).unwrap_or_default();
+    let (mut from, mut to, mut end, mut start, mut says) = (f64::INFINITY, 0.0f64, 0.0f64, 0.0, 0.0);
     for line in list.lines() {
-        let fields: Vec<&str> = line.split(',').collect();
-        if fields[0] == "format" {
-            start = number(fields.get(1).copied()).unwrap_or(0.0);
-            held.says = number(fields.get(2).copied()).unwrap_or(0.0);
-        } else if let Some(time) = number(fields.get(2).copied()) {
-            let end = time + number(fields.get(3).copied()).unwrap_or(0.0);
-            held.end = held.end.max(end);
-            if fields.get(1) == Some(&"video") {
-                held.from = held.from.min(time);
-                held.to = held.to.max(end);
+        let numbers: Vec<Option<f64>> = line.split(',').skip(1).map(|text| text.trim().parse().ok()).collect();
+        match numbers[..] {
+            [first, length, ..] if line.starts_with("format") => (start, says) = (first.unwrap_or(0.0), length.unwrap_or(0.0)),
+            [Some(track), Some(time), length, ..] => {
+                let after = time + length.unwrap_or(0.0);
+                end = end.max(after);
+                if track == f64::from(stream) {
+                    (from, to) = (from.min(time), to.max(after));
+                }
             }
+            _ => {}
         }
     }
     // Times count from the file's start. (Frames before it are not shown.)
-    held.from = (held.from - start).max(0.0).min(held.to);
-    held.to = (held.to - start).max(held.from);
-    held.picture = held.to - held.from;
-    held
+    ((from - start).max(0.0), to - start, end, says)
 }
 
 /// ffmpeg's settings to say on its standard output how many frames it has written (see `check_encoded`).
@@ -1400,9 +1350,10 @@ pub struct FrameReader {
     // The most frames ffmpeg will give (FrameOptions.count): after the last one the reader stops by itself, without
     // waiting for the pipe to close.
     limit: Option<u64>,
-    // The file, and the seconds of video there should be (FrameOptions.whole; 0: unknown).
+    // The file and its video stream, and with FrameOptions.whole the seconds of video there should be.
     input: String,
-    wanted: f64,
+    stream: u32,
+    wanted: Option<f64>,
     finished: bool,
 }
 
@@ -1534,10 +1485,10 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     let (child, stdout) = spawn_with_frames(command, false).map_err(|error| not_installed("ffmpeg", error))?;
     let limit = options.count.filter(|c| *c != 0).map(u64::from);
     // (A file that does not say how long its picture is says how long it is in all.)
-    let wanted = if options.whole { video.duration.unwrap_or(probed.duration()) - options.start.unwrap_or(0.0) } else { 0.0 };
+    let wanted = options.whole.then(|| video.duration.unwrap_or(probed.duration()) - options.start.unwrap_or(0.0));
     let area = width as usize * height as usize;
     let size = if options.yuv { area * 3 / 2 } else { area * 4 };
-    Ok(FrameReader { child, stdout, messages, width, height, fps, size, start: options.start.unwrap_or(0.0), index: 0, limit, input: input.to_string(), wanted, finished: false })
+    Ok(FrameReader { child, stdout, messages, width, height, fps, size, start: options.start.unwrap_or(0.0), index: 0, limit, input: input.to_string(), stream: video.index, wanted, finished: false })
 }
 
 impl FrameReader {
@@ -1581,24 +1532,23 @@ impl FrameReader {
     }
 
     // ffmpeg has ended well: is the whole video read? It ends well too when the file is cut off, and may say nothing.
+    // A file that does not say how long it is: only what ffmpeg says counts.
     fn check_whole(&self) -> Result<()> {
+        let Some(wanted) = self.wanted else { return Ok(()) };
         let few = 0.25f64.max(2.0 / self.fps);
         let read = self.index as f64 / self.fps;
-        if read + few < self.wanted {
+        if read + few < wanted {
             // The picture may just end before the sound: look into the file.
-            let held = packets(&self.input);
-            let there = held.to - held.from.max(self.start);
-            if held.cut_off().is_some() || read + few < there {
-                let why = held.cut_off().map(|cut| format!(" ({cut})")).unwrap_or_default();
+            let (from, to, end, says) = packet_times(&self.input, self.stream);
+            let cut = if end + 0.25 < says { format!(" (it is cut off after {} of {} seconds)", round(end), round(says)) } else { String::new() };
+            if !cut.is_empty() || read + few < to - from.max(self.start) {
                 bail!(
-                    "ffmpeg failed: it read {} of {} seconds of \"{}\"{why}. If the file is damaged, {CLI} video convert <file> <new.mp4> keeps what can be read. {}",
-                    round(read), round(self.wanted), self.input, self.messages.read().trim()
+                    "ffmpeg failed: it read {} of {} seconds of \"{}\"{cut}. If the file is damaged, {CLI} video convert <file> <new.mp4> keeps what can be read. {}",
+                    round(read), round(wanted), self.input, self.messages.read().trim()
                 );
             }
         }
-        if self.wanted > 0.0 {
-            note_damage(&["-i", &self.input], &self.messages.read());
-        }
+        note_damage(&["-i", &self.input], &self.messages.read());
         Ok(())
     }
 

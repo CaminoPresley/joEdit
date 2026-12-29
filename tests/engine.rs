@@ -282,14 +282,45 @@ fn a_damaged_video_is_told_about_and_never_replaced() {
     }
     let result = ok_json(&["video", "resize", &cut, &made, "--width", "320"]);
     assert!(result["warnings"][0].as_str().unwrap_or_default().contains("is damaged"), "{result}");
-    // A healthy file is replaced, without a warning. And an ffmpeg that stops early without a word is found out.
-    let bad = BadFfmpeg::new("bad-ffmpeg-direct", &[]);
-    for command in [vec!["video", "resize", &whole, &made, "--width", "320"], vec!["video", "trim", &whole, &made, "--start", "1", "--end", "4"], vec!["video", "concat", &whole, &whole, &made]] {
-        let run = bad.cli("silent output", &command);
-        assert!(run.code == 1 && run.stderr.contains("stopped after 0.5"), "{command:?}: {} {}", run.stdout, run.stderr);
-    }
+    // Damaged sound counts too.
+    let (sound, noise) = (file("replace-sound.mp4"), file("replace-noise.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &whole, "-f", "lavfi", "-i", "sine=d=5", "-c:v", "copy", &sound]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &sound, "-c", "copy", "-bsf:a", "noise=amount=if(mod(n\\,40)\\,-1\\,3)", &noise]);
+    let before = fs::read(&noise).unwrap();
+    let run = cli(&["video", "speed", &noise, &noise, "--factor", "2"]);
+    assert!(run.code == 1 && run.stderr.contains("not replaced") && fs::read(&noise).unwrap() == before, "{} {}", run.stdout, run.stderr);
+    // A healthy file is replaced, without a warning.
     let result = ok_json(&["video", "resize", &whole, &whole, "--width", "320"]);
     assert_eq!((frame_count(&whole), &result["warnings"]), (120, &serde_json::Value::Null));
+}
+
+#[test]
+fn added_sound_may_end_before_the_picture_of_its_own_file() {
+    // 3 seconds of picture and 1 of sound: the result is as long as the sound.
+    let (whole, short, made) = (file("add.mp4"), file("add-short.mp4"), file("add-made.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=5", "-pix_fmt", "yuv420p", &whole]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3", "-f", "lavfi", "-i", "sine=d=1", "-pix_fmt", "yuv420p", &short]);
+    let result = ok_json(&["video", "add-audio", &whole, &made, "--audio", &short]);
+    assert_eq!(result["warnings"], serde_json::Value::Null);
+    near(result["made"]["duration"].as_f64().unwrap(), 1.0, 0.1);
+}
+
+#[test]
+fn a_second_longer_video_track_does_not_matter() {
+    for kind in ["mp4", "mkv"] {
+        let (two, made) = (file(&format!("tracks.{kind}")), file("tracks-made.mp4"));
+        run_ffmpeg(&[
+            "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3", "-f", "lavfi", "-i", "color=red:size=320x180:rate=24:duration=6", "-map", "0", "-map", "1", "-pix_fmt", "yuv420p", &two,
+        ]);
+        let mut commands = vec![vec!["fx", "apply", &two, &made, "--effect", "grain"], vec!["video", "resize", &two, &made, "--width", "320"], vec!["video", "trim", &two, &made, "--start", "0", "--end", "5"]];
+        if has_model("faces") {
+            commands.push(vec!["video", "blur-faces", &two, &made, "--every", "1"]);
+        }
+        for command in commands {
+            let result = ok_json(&command);
+            assert_eq!((frame_count(&made), &result["warnings"]), (72, &serde_json::Value::Null), "{command:?}");
+        }
+    }
 }
 
 #[test]
