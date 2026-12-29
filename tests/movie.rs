@@ -831,6 +831,33 @@ fn render_options_choose_codec_size_fps_quality_and_sound_only_outputs() {
     assert!(run.code == 1 && run.stderr.contains("--sheet needs a picture"), "{}", run.stderr);
 }
 
+// Black and still stretches are seen while the parts are encoded, and joined where they go on through a cut: the same
+// ones the check of any file finds.
+#[test]
+fn black_and_still_stretches_are_the_ones_the_check_finds_in_the_file() {
+    let dir = folder("movie-moments", &[]);
+    // Two seconds of something moving, then its last picture for three more; and a black film.
+    let still = "testsrc2=s=320x180:r=25:d=2,tpad=stop_mode=clone:stop_duration=3";
+    for (source, name) in [(still, "still.mp4"), ("color=black:s=320x180:r=25:d=2", "black.mp4")] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p", &at(&dir, name)]);
+    }
+    let scenes = json!([{ "video": "still.mp4" }, { "video": "black.mp4", "to": 1 }, { "video": "black.mp4", "to": 1.2 }, { "video": "still.mp4", "to": 1.5 }]);
+    let movie = write(&dir, "moments.json", &json!({ "size": "320x180", "fps": 25, "scenes": scenes }));
+    let found = |report: &Value| -> Vec<(String, String)> {
+        let lists = [&report["problems"], &report["expected"]];
+        let all = lists.into_iter().filter_map(Value::as_array).flatten();
+        let picture = all.filter(|p| p["problem"].as_str().is_some_and(|text| text.contains("black picture") || text.contains("frozen")));
+        picture.map(|p| (p["problem"].as_str().unwrap().split(' ').next().unwrap().to_string(), p["at"].as_str().unwrap().to_string())).collect()
+    };
+    for (codec, name) in [("h264", "a.mp4"), ("hevc", "b.mov"), ("prores", "c.mov")] {
+        let output = at(&dir, name);
+        let made = found(&ok_json(&["movie", "render", &movie, &output, "--codec", codec])["check"]);
+        let stretches = [("black", "0:05.0-0:07.2"), ("frozen", "0:02.0-0:05.0"), ("frozen", "0:05.0-0:07.2")];
+        assert_eq!(made, stretches.map(|(what, at)| (what.to_string(), at.to_string())), "{codec}");
+        assert_eq!(made, found(&ok_json(&["check", &output])), "{codec}");
+    }
+}
+
 // ---------- 3.2 review fixes ----------
 
 #[test]
@@ -846,10 +873,10 @@ fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
         ],
     });
     let movie = write(&dir, "keys.json", &film);
-    // The names joEdit 4.0 (CACHE_VERSION 11) gives this movie's cached parts and picture (a final and a draft).
+    // The names joEdit 4.1 (CACHE_VERSION 11; the finals' encoder settings are new since 4.0) gives this movie's cached parts and picture (a final and a draft).
     ok_json(&["movie", "render", &movie, &at(&dir, "keys.mp4")]);
     ok_json(&["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]);
-    for name in ["part-e72dc6fe48236163.mp4", "part-4680fbda5b016544.mp4", "picture-9f1f4f0e18d16337.mp4", "part-4af826e0debd878b.mp4", "part-79f577532c9795b3.mp4", "picture-49da23c1cbfc6432.mp4"] {
+    for name in ["part-e72dc6fe48236163.mp4", "part-4680fbda5b016544.mp4", "picture-9f1f4f0e18d16337.mp4", "part-6bea8d3fa97b0a2c.mp4", "part-99a7691e428dbd91.mp4", "picture-79a84654122b7c73.mp4"] {
         assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 11");
     }
     // A movie written from the Rust types reads back as valid (fields not given are left out, not null).
@@ -1289,7 +1316,7 @@ fn a_film_wide_video_goes_on_through_a_scene_cut() {
         let shown = |scenes: &[f64]| {
             let scenes: Vec<Value> = scenes.iter().map(|d| json!({ "color": "black", "duration": d })).collect();
             let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "scenes": scenes, "layers": [{ "video": "clip.mp4", "width": 1 }] }));
-            ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+            ok(&["movie", "render", &movie, &at(&dir, "out.mp4"), "--quality", "0"]);
             first_pixels(&at(&dir, "out.mp4"))
         };
         let (one, three) = (shown(&[2.0]), shown(&[0.7, 0.6, 0.7]));
