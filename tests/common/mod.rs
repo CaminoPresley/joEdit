@@ -472,3 +472,38 @@ pub fn wait_until(seconds: f64, mut done: impl FnMut() -> bool) -> bool {
     }
     done()
 }
+
+/// Files that cannot be replaced or deleted until this is dropped: what an open file is on Windows, and a locked one on a
+/// Mac. None on Linux, where only the system's owner can do that.
+pub struct Held {
+    #[cfg(windows)]
+    _open: Vec<std::fs::File>,
+    #[cfg(target_os = "macos")]
+    locked: Vec<String>,
+}
+
+pub fn hold(files: &[String]) -> Option<Held> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Shared for reading and writing, but not for deleting: as ffmpeg opens a file.
+        Some(Held { _open: files.iter().map(|file| std::fs::OpenOptions::new().read(true).share_mode(3).open(file).expect("open")).collect() })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(Command::new("chflags").arg("uchg").args(files).status().expect("chflags").success());
+        Some(Held { locked: files.to_vec() })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = files;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = Command::new("chflags").arg("nouchg").args(&self.locked).status();
+    }
+}

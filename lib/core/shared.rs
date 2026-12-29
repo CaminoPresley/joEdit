@@ -1095,17 +1095,62 @@ fn put_in_place(temporary: &Path, path: &Path) -> std::io::Result<()> {
     })
 }
 
+// A file could not be moved or replaced: another program has it open (or it is locked).
+fn in_use(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied || cfg!(windows) && error.raw_os_error() == Some(32)
+}
+
 fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         let Err(error) = fs::rename(from, to) else { return Ok(()) };
-        let in_use = error.kind() == std::io::ErrorKind::PermissionDenied || cfg!(windows) && error.raw_os_error() == Some(32);
-        if !in_use || tries == 50 {
+        if !in_use(&error) || tries == 50 {
             return Err(error);
         }
         tries += 1;
         sleep_ms(20);
     }
+}
+
+/// Give a finished file its name: a rename, or onto another drive a copy that gets its name when it is whole. On Windows
+/// nobody can replace a file while a program has it open. When that is another joEdit that made the same thing, its file is
+/// as good: `same` says whether the one that is there is. Otherwise this waits, for a few seconds. Answers whether the
+/// file was put there; when not, the one that was there is used, and `from` is gone.
+pub fn move_into_place(from: &str, to: &str, same: impl Fn() -> bool) -> Result<bool> {
+    let mut part = from.to_string();
+    let mut tries = 0;
+    let put = loop {
+        let Err(error) = rename_when_free(Path::new(&part), Path::new(to)) else { break Ok(true) };
+        if error.kind() == std::io::ErrorKind::CrossesDevices && part == from {
+            part = temporary_sibling(to);
+            let copied = fs::File::create_new(&part).and_then(|mut copy| std::io::copy(&mut fs::File::open(from)?, &mut copy));
+            if let Err(error) = copied {
+                break Err(error);
+            }
+            continue;
+        }
+        if Path::new(to).is_file() && same() {
+            break Ok(false);
+        }
+        tries += 1;
+        if tries == 5 || !in_use(&error) {
+            break Err(error);
+        }
+    };
+    if part != from {
+        let _ = fs::remove_file(&part); // (gone already when it got its name)
+    }
+    let put = put.map_err(|error| if in_use(&error) { anyhow!("Could not write {to}: {error}. Is it locked, or open in another program?") } else { anyhow!("Could not write {to}: {error}") })?;
+    if part != from || !put {
+        let _ = fs::remove_file(from);
+    }
+    Ok(put)
+}
+
+/// Whether two files hold the same bytes.
+pub fn same_bytes(a: &str, b: &str) -> bool {
+    let size = |file: &str| fs::metadata(file).map(|meta| meta.len()).ok();
+    size(a).is_some() && size(a) == size(b) && matches!((sha256_of(Path::new(a)), sha256_of(Path::new(b))), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Write a command's output with `write`, then give it and `others` (new file, its real name) their names together: all
@@ -3093,7 +3138,7 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
         }
         if let (Some(temporary), Some(output), Some(target)) = (&temporary, &output, &target) {
             if Path::new(temporary).exists() {
-                fs::rename(temporary, target).with_context(|| format!("Could not write {output}"))?;
+                move_into_place(temporary, target, || same_bytes(temporary, target))?;
                 forget_probe(Path::new(target));
             }
             // Files named after the output get the real name too: "voice.wav.consent.txt", "voice.words.json".
@@ -3103,7 +3148,8 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
             for entry in fs::read_dir(shown).into_iter().flatten().flatten() {
                 let other = entry.file_name().to_string_lossy().into_owned();
                 if let Some(rest) = other.strip_prefix(stem).filter(|rest| rest.starts_with(['.', '-'])) {
-                    fs::rename(entry.path(), format!("{}{rest}", without_extension(target)))?;
+                    let (from, to) = (path_string(entry.path()), format!("{}{rest}", without_extension(target)));
+                    move_into_place(&from, &to, || same_bytes(&from, &to))?;
                 }
             }
             *TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = None;

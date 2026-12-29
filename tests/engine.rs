@@ -1270,3 +1270,33 @@ fn frame_pipeline_speed() {
     let overlapped = started.elapsed().as_secs_f64();
     eprintln!("lockstep {lockstep:.2} s, overlapped {overlapped:.2} s ({:.2}x)", lockstep / overlapped);
 }
+
+// On Windows a file that a program has open cannot be replaced.
+#[test]
+fn a_finished_file_waits_for_a_held_one_or_uses_it_when_it_is_the_same() {
+    let (new, old) = (file("place-new.txt"), file("place-old.txt"));
+    let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
+    fs::write(&new, "new").unwrap();
+    fs::write(&old, "old").unwrap();
+    assert!(move_into_place(&new, &old, || false).unwrap());
+    assert_eq!((read(&old).as_str(), read(&new).as_str()), ("new", ""));
+
+    // Held the whole time: the same thing is used as it is, another one stops with a word about why.
+    fs::write(&new, "new").unwrap();
+    let Some(held) = hold(std::slice::from_ref(&old)) else { return };
+    assert!(!move_into_place(&new, &old, || same_bytes(&new, &old)).unwrap());
+    assert_eq!((read(&old).as_str(), read(&new).as_str()), ("new", ""));
+    fs::write(&new, "newer").unwrap();
+    let error = move_into_place(&new, &old, || same_bytes(&new, &old)).unwrap_err().to_string();
+    assert!(error.contains("open in another program"), "{error}");
+    assert_eq!((read(&old).as_str(), read(&new).as_str()), ("new", "newer"));
+
+    // Let go after a while: replaced then.
+    let let_go = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        drop(held);
+    });
+    assert!(move_into_place(&new, &old, || same_bytes(&new, &old)).unwrap());
+    let_go.join().unwrap();
+    assert_eq!(read(&old), "newer");
+}
