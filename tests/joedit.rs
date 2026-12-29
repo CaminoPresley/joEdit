@@ -752,6 +752,15 @@ fn a_program_that_got_a_crashed_workers_id_is_left_alone() {
     other.wait().unwrap();
 }
 
+#[test]
+fn stopping_a_program_spares_older_ones_whose_parent_had_its_id() {
+    use joedit::core::shared::{Program, with_descendants};
+    let program = |id, parent, started| Program { id, parent, started };
+    // 7 is a stranger: the program that started it had id 5 before this one, which came later.
+    let programs = [program(5, Some(1), 100), program(6, Some(5), 100), program(7, Some(5), 40), program(8, Some(6), 130), program(9, Some(7), 200)];
+    assert_eq!(with_descendants(5, &programs), [5, 6, 8]);
+}
+
 // Idle workers of these tests leave after 20 seconds anyway.
 const QUICK_IDLE: (&str, &str) = ("JOEDIT_WORKER_IDLE", "20");
 
