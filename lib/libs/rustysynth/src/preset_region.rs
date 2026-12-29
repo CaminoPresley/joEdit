@@ -5,6 +5,7 @@ use crate::generator::Generator;
 use crate::generator_type::GeneratorType;
 use crate::instrument::Instrument;
 use crate::soundfont_math::SoundFontMath;
+use crate::modulator::Modulator;
 use crate::zone::Zone;
 
 fn set_parameter(gs: &mut [i16; GeneratorType::COUNT], generator: &Generator) {
@@ -23,6 +24,7 @@ fn set_parameter(gs: &mut [i16; GeneratorType::COUNT], generator: &Generator) {
 pub struct PresetRegion {
     pub(crate) gs: [i16; GeneratorType::COUNT],
     pub(crate) instrument: usize,
+    pub(crate) modulators: Vec<Modulator>, // joEdit
 }
 
 impl PresetRegion {
@@ -54,6 +56,7 @@ impl PresetRegion {
 
         Ok(Self {
             gs,
+            modulators: Modulator::of_preset(&global.modulators, &local.modulators),
             instrument: instrument_id,
         })
     }

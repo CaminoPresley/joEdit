@@ -28,6 +28,9 @@ warnings.filterwarnings("ignore")
 # base can also add a track to existing music (sing); xl is the 4-billion-parameter sft (best, biggest).
 MODELS = {"turbo": "acestep-v15-turbo", "sft": "acestep-v15-sft", "base": "acestep-v15-base", "xl": "acestep-v15-xl-sft"}
 STEPS = {"turbo": 8, "sft": 32, "base": 32, "xl": 32}
+# How much of the work goes into a song's outline (the noisy first steps) rather than its detail: ACE-Step's own
+# setting for every model in its app and its server.
+SHIFT = 3.0
 
 parser = argparse.ArgumentParser()
 parser.add_argument("folder")
@@ -73,22 +76,25 @@ def load(downloading=False):
     # vLLM is the fast engine on Linux NVIDIA; Windows has no vLLM, so it uses plain PyTorch ("pt"); Macs use MLX.
     backend = "pt" if sys.platform == "win32" else resolve_lm_backend(None, gpu)
 
-    turns = joedit_pack.Turns() if offload and torch.cuda.is_available() else None
+    device = "mps" if apple else "cuda" if torch.cuda.is_available() else "cpu"
+    models = {"dit": light_handler() if apple else AceStepHandler(), "model": None, "llm": LLMHandler(), "lm": lm_model, "backend": backend if lm_model else None,
+              "offload": offload, "offload_dit": gpu.offload_dit_to_cpu_default, "tier": gpu.tier, "device": device,
+              "turns": joedit_pack.Turns() if offload and device == "cuda" else None}
     load_quickly()
-    llm = LLMHandler()
+    # The music model first: loading it takes more memory than keeping it does.
+    use_model(models, "turbo")
     if lm_model:
-        status, ok = llm.initialize(
+        status, ok = models["llm"].initialize(
             checkpoint_dir=CHECKPOINTS, lm_model_path=lm_model, backend=backend, device="auto", offload_to_cpu=offload, dtype=None,
         )
         if not ok:
             raise SystemExit(f"ACE-Step language model failed to load: {status}")
-    device = "mps" if apple else "cuda" if torch.cuda.is_available() else "cpu"
-    models = {"dit": AceStepHandler(), "model": None, "llm": llm, "lm": lm_model, "backend": backend if lm_model else None,
-              "offload": offload, "offload_dit": gpu.offload_dit_to_cpu_default, "tier": gpu.tier, "device": device, "turns": turns}
-    if turns and models["backend"] == "pt":
+    if models["turns"] and models["backend"] == "pt":
+        turns, llm = models["turns"], models["llm"]
         turns.add("llm", llm.llm, os.path.join(CHECKPOINTS, lm_model))
         llm._load_model_context = lambda: turn(turns, "llm")
-    use_model(models, "turbo")
+    if apple:
+        torch.mps.empty_cache()  # what loading left behind
     return models
 
 
@@ -131,6 +137,75 @@ def turn(turns, name):
             turns.give(working[-1], beside=1.2)
 
 
+def light_handler():
+    """ACE-Step's handler for Macs, lighter: ACE-Step runs the music model in MLX but keeps PyTorch's copy of it too, and
+    everything in 32-bit, which fills a 24 GB Mac. Here that copy goes once MLX has it, and the models run in bfloat16,
+    the precision they are published in (and run in on NVIDIA)."""
+    import gc
+
+    import mlx.core as mx
+    import torch
+    from acestep.handler import AceStepHandler
+    from mlx.utils import tree_map
+
+    half = lambda value: value.astype(mx.bfloat16)
+    # The decoder that makes the sound runs in float16: half the memory at its peak, and what that changes is 51 dB
+    # under the music (its own error is 14 dB under it).
+    os.environ.setdefault("ACESTEP_MLX_VAE_FP16", "1")
+
+    def failed(**_):
+        # ACE-Step calls this while it handles the error that stopped MLX: that one is told.
+        error = sys.exc_info()[1]
+        reason = f"{type(error).__name__}: {error}"
+        if any(word in reason.lower() for word in ("memory", "malloc", "allocat")):
+            raise RuntimeError(f"the music model ran out of memory: close other programs, or make a shorter song ({reason})")
+        raise RuntimeError(f"the music model stopped ({reason})")
+
+    class LightHandler(AceStepHandler):
+        def _load_main_model_from_checkpoint(self, **options):
+            self.dtype = torch.bfloat16
+            return super()._load_main_model_from_checkpoint(**options)
+
+        def _init_mlx_dit(self, compile_model=False):
+            if not super()._init_mlx_dit(compile_model):
+                return False
+            decoder, rope = self.mlx_decoder, self.mlx_decoder.rotary_emb
+            self.model.decoder = None
+            self.model.generate_audio = failed  # what ACE-Step tries when MLX fails: PyTorch's copy, which is gone
+            decoder.update(tree_map(half, decoder.parameters()))
+            rope._cos, rope._sin = half(rope._cos), half(rope._sin)
+            mx.eval(decoder.parameters(), rope._cos, rope._sin)
+            # The time of each step is worked out in 32-bit, then used in 16-bit.
+            for name in ("time_embed", "time_embed_r"):
+                setattr(decoder, name, lambda t, embed=getattr(decoder, name): tuple(half(value) for value in embed(t)))
+
+            def step(hidden_states, timestep, timestep_r, encoder_hidden_states, context_latents, **options):
+                velocity, cache = decoder(half(hidden_states), timestep, timestep_r, half(encoder_hidden_states), half(context_latents), **options)
+                return velocity.astype(mx.float32), cache
+
+            self.mlx_decoder = step
+            # What stays shares its blocks of memory with the copy that went: only moving it out and back frees them.
+            staying = [self.model, self.text_encoder, self.vae]
+            for part in staying:
+                part.to("cpu")
+            gc.collect()
+            torch.mps.empty_cache()
+            mx.clear_cache()
+            for part in staying:
+                part.to("mps")
+            return True
+
+        def _mlx_run_diffusion(self, **options):
+            # The finished song's latents stay in 32-bit for the decoder that makes the sound.
+            self.dtype = torch.float32
+            try:
+                return super()._mlx_run_diffusion(**options)
+            finally:
+                self.dtype = torch.bfloat16
+
+    return LightHandler()
+
+
 def use_model(models, name):
     """Load this music model (one at a time: switching swaps it, the language model stays)."""
     if models["model"] == name:
@@ -158,7 +233,7 @@ def use_model(models, name):
         import gc
         gc.collect()
         raise ValueError(f'The "{name}" song model does not fit in this computer\'s free memory '
-                         "(xl needs about 20 GB on Apple Silicon, where it runs in 32-bit, and about 10 GB on NVIDIA). "
+                         "(xl needs about 10 GB for itself). "
                          "Use --model turbo or sft, or close other programs.")
     if not ok:
         raise SystemExit(f"ACE-Step music model {name} failed to load: {status}")
@@ -232,7 +307,7 @@ def make(models, args, progress):
 
     lyrics = args.lyrics.strip()
     common = dict(caption=args.prompt, bpm=args.bpm, inference_steps=args.steps or STEPS[name], seed=args.seed, guidance_scale=args.guidance,
-                  keyscale=args.key, timesignature=args.time)
+                  keyscale=args.key, timesignature=args.time, shift=SHIFT)
     if args.task == "song":
         params = GenerationParams(
             task_type="text2music", thinking=bool(models["lm"]),  # the language model plans the song first when there is one

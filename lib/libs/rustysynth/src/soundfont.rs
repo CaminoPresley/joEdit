@@ -70,6 +70,10 @@ impl SoundFont {
         // https://github.com/sinshu/rustysynth/pull/51
         for instrument in &self.instruments {
             for region in &instrument.regions {
+                // joEdit: a sample that was left out (it has no length) is never played.
+                if region.sample_end <= region.sample_start {
+                    continue;
+                }
                 let start = region.get_sample_start();
                 let end = region.get_sample_end();
                 let start_loop = region.get_sample_start_loop();
