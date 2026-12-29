@@ -12,7 +12,7 @@
 | sound effects and ambience from words | `sfx` (4 GB, about half a minute a sound), or `stable-audio` (1.7 GB, seconds a sound, up to 2 minutes long, stereo; its licence has conditions) |
 | songs from words | `song` (about 10 GB) |
 | composed music | `instruments` |
-| captions, transcripts, cutting by what is said, filler removal | `speech` (870 MB with the `whisper` it brings; 25 European languages). Other languages: `whisper` alone is enough, `whisper-turbo` is better |
+| captions, transcripts, cutting by what is said, filler removal | `speech` (880 MB with the `whisper` it brings; 25 European languages). Other languages: `whisper` alone is enough, `whisper-turbo` is better |
 | voice-overs; a voice that takes direction, laughs and speaks 7 languages | `kokoro` (330 MB); `expressive` (1.7 GB) |
 | a photo that speaks a recording, with consent | `talk` (195 MB) |
 | cloned voices, with consent | `clone` (brings `watermark`) |
@@ -27,7 +27,7 @@
 
 `image`, `videogen` and `song` are Python packs: they need `uv` (`doctor` says how to add it) and Apple Silicon or an NVIDIA GPU with 8 GB or more. Nothing else needs `uv`.
 
-- `joedit packs` lists everything with its licence, whether it is `installed`, and whether it is `supported` on this system. `joedit doctor` shows the whole computer: tools, memory, GPU, free disk, and the command for anything missing.
+- `joedit packs` lists everything with its licence (and `credit`: whom to name, where a licence asks for it), whether it is `installed`, and whether it is `supported` on this system. `joedit doctor` shows the whole computer: tools, memory, GPU, free disk, and the command for anything missing.
 - Models whose licence has conditions print their terms and wait for `--accept-licence`. Show the terms to the user: it is their agreement.
 - Models bring the add-on that runs them: `onnxruntime`, or `audio` (audio.cpp, for `sfx`, `stable-audio`, `expressive` and `talk`; there is none for Linux on ARM). Add-ons live in `libs/` (`ffmpeg`, `onnxruntime`, `audio`, `raylib`, `three`), models in `.models/`, assets in `.assets/`, packs in `.packs/`.
 

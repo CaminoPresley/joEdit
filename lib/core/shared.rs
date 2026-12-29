@@ -1148,6 +1148,8 @@ pub struct Stream {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Disposition {
     pub attached_pic: u8, // 1 = cover art inside a music file (not a real video)
+    #[serde(default)]
+    pub default: u8, // 1 = players take this track when a file has several
 }
 
 /// The ffmpeg filters that turn HDR video (PQ or HLG, BT.2020) into the SDR BT.709 picture every other step and
@@ -1269,7 +1271,7 @@ pub fn probe(input: &str) -> Result<Probe> {
             r_frame_rate: text(&s["r_frame_rate"]).unwrap_or_else(|| "0/1".to_string()),
             sample_rate: text(&s["sample_rate"]),
             channels: s["channels"].as_u64().map(|c| c as u32),
-            disposition: Disposition { attached_pic: s["disposition"]["attached_pic"].as_u64().unwrap_or(0) as u8 },
+            disposition: Disposition { attached_pic: s["disposition"]["attached_pic"].as_u64().unwrap_or(0) as u8, default: s["disposition"]["default"].as_u64().unwrap_or(0) as u8 },
             avg_frame_rate: text(&s["avg_frame_rate"]).filter(|rate| rate != "0/0").unwrap_or_default(),
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
             start_time: s["start_time"].as_str().map(js_number).filter(|start| start.is_finite()),
@@ -3949,8 +3951,12 @@ pub struct AiModel {
     pub license: &'static str,
     /// The repo's commit the files come from: "main" (the newest), or a pinned commit.
     pub revision: &'static str,
-    /// Another model that is installed with this one (clone: the watermark it puts on every voice).
-    pub with: Option<&'static str>,
+    /// The SHA-256 of each file, in order; a download that differs is refused. Empty: not checked.
+    pub sums: &'static [&'static str],
+    /// Who made it and what was changed, for licences that ask to say so.
+    pub credit: Option<&'static str>,
+    /// Other models that are installed with this one (clone: the watermark it puts on every voice).
+    pub with: &'static [&'static str],
     /// The add-on that runs it: "onnxruntime", or "audio" (audio.cpp: sounds, the expressive voice, talking photos).
     pub engine: &'static str,
 }
@@ -3964,7 +3970,7 @@ fn whisper_files(encoder: &str) -> Vec<String> {
 
 /// Every AI model joEdit can add, by name.
 pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(|| {
-    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license, revision: "main", with: None, engine: "onnxruntime" };
+    let model = |repo, files: Vec<String>, does, license| AiModel { repo, files, does, license, revision: "main", sums: &[], credit: None, with: &[], engine: "onnxruntime" };
     IndexMap::from([
         ("whisper", model("onnx-community/whisper-base_timestamped", whisper_files("encoder_model"), "listen transcribe, captions: speech to text with the time of every word (~100 languages). 210 MB", "MIT")),
         ("whisper-tiny", model("onnx-community/whisper-tiny_timestamped", whisper_files("encoder_model"), "transcribe --model tiny: fastest, rougher. 120 MB", "MIT")),
@@ -3973,10 +3979,17 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
         (
             "speech",
             // NVIDIA's Parakeet TDT 0.6B v3 as ONNX, in 8 bits. Whisper comes with it: it says which language is spoken,
-            // and hears the languages this one does not.
+            // and hears the languages this one does not. So does the model that hears where somebody speaks: it finds
+            // speech that got no words.
             AiModel {
                 revision: "14bad591109f9512ad41f964d38c55b3c5d4a67e",
-                with: Some("whisper"),
+                sums: &[
+                    "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+                    "9aae7296cc0207f48dab8f983a8a359ec21cf7bdc224d0e70af1a817681cc441",
+                    "4a4a463225c6fb65618ce2d26b4a38e825a372a170b7dcbc1cd23a3e6d6dc5b0",
+                ],
+                credit: Some("Parakeet TDT 0.6B v3 by NVIDIA (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changed: converted to ONNX and to 8 bits by istupakov"),
+                with: &["whisper", "speaker-turns"],
                 ..model(
                     "istupakov/parakeet-tdt-0.6b-v3-onnx",
                     strings!["vocab.txt", "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx"],
@@ -4054,7 +4067,9 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
             // WeSpeaker's ResNet34-LM (voice prints), with pyannote's segmentation (which voice speaks at every moment).
             AiModel {
                 revision: "6a61a1833ff2583aabeba044f5c8221f00b67ceb",
-                with: Some("speaker-turns"),
+                sums: &["3955447b0499dc9e0a4541a895df08b03c69098eba4e56c02b5603e9f7f4fcbb"],
+                credit: Some("WeSpeaker ResNet34-LM by the WeSpeaker project (https://github.com/wenet-e2e/wespeaker), CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changed: converted to ONNX by onnx-community"),
+                with: &["speaker-turns"],
                 ..model("onnx-community/wespeaker-voxceleb-resnet34-LM", strings!["onnx/model.onnx"], "listen speakers: who speaks when, also when two talk at once (WeSpeaker and pyannote). 33 MB", "CC-BY-4.0")
             },
         ),
@@ -4062,13 +4077,15 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
             "speaker-turns",
             AiModel {
                 revision: "733a93b6473d019a773298e08cefa686894b1854",
-                ..model("onnx-community/pyannote-segmentation-3.0", strings!["onnx/model.onnx"], "listen speakers: where each voice speaks (installed with speakers). 6 MB", "MIT")
+                sums: &["057ee564753071c0b09b5b611648b50ac188d50846bff5f01e9f7bbf1591ea25"],
+                ..model("onnx-community/pyannote-segmentation-3.0", strings!["onnx/model.onnx"], "listen speakers, transcribe: where each voice speaks (installed with speakers and speech). 6 MB", "MIT")
             },
         ),
         (
             "beats",
             AiModel {
                 revision: "1677583e5382330c61ea206c5b84a1460f5cbe0a",
+                sums: &["74b5d843cf6ace5fd67045b3fa3825a1ed1d4c04ccc6063631484efa2455846d"],
                 ..model("openmirlab/beat-this-onnx", strings!["beat_this_small0.onnx"], "listen beats, beatSync: the beats and bars of any music, also without drums (Beat This!). 11 MB", "MIT")
             },
         ),
@@ -4087,7 +4104,7 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
                 // Resemble AI's Chatterbox, exported to ONNX by onnx-community (pinned: voice.rs reads one table of
                 // embed_tokens.onnx_data at a fixed place).
                 revision: "3cab09af388d3f02bba43443fce88c1f4525ac43",
-                with: Some("watermark"),
+                with: &["watermark"],
                 ..model(
                     "onnx-community/chatterbox-ONNX",
                     ["tokenizer.json", "onnx/speech_encoder.onnx", "onnx/embed_tokens.onnx", "onnx/language_model.onnx", "onnx/conditional_decoder.onnx"]
@@ -4200,7 +4217,7 @@ pub fn is_model_installed(name: &str) -> bool {
     if LICENCE_CONDITIONS.iter().any(|(n, _)| *n == name) && !is_licence_accepted(name, &MODELS.join("licences.json")) {
         return false;
     }
-    model.files.iter().all(|file| folder.join(file).exists()) && model.with.is_none_or(is_model_installed)
+    model.files.iter().all(|file| folder.join(file).exists()) && model.with.iter().all(|with| is_model_installed(with))
 }
 
 /// The model's folder, or a clear message saying how to add it.
@@ -4211,9 +4228,16 @@ pub fn require_model(name: &str) -> Result<PathBuf> {
     model_folder(name)
 }
 
-/// Every model: { name, does, license, installed }.
+/// Every model: { name, does, license, credit?, installed }.
 pub fn list_models() -> Vec<Value> {
-    AI_MODELS.iter().map(|(name, m)| json!({ "name": name, "does": m.does, "license": m.license, "installed": is_model_installed(name) })).collect()
+    let entry = |(name, m): (&&str, &AiModel)| {
+        let mut entry = json!({ "name": name, "does": m.does, "license": m.license, "installed": is_model_installed(name) });
+        if let Some(credit) = m.credit {
+            entry["credit"] = json!(credit);
+        }
+        entry
+    };
+    AI_MODELS.iter().map(entry).collect()
 }
 
 /// Download a file for an install (models, assets and updates; commands never do this).
@@ -4268,16 +4292,22 @@ fn install_model(name: &str, accept_licence: bool) -> Result<Answer> {
     if !(find_add_on(model.engine)?.current)() && !is_source_checkout() {
         install_add_on(model.engine)?;
     }
-    if let Some(with) = model.with {
+    for with in model.with {
         install_model(with, false)?; // its own conditions are asked on their own
     }
-    for file in &model.files {
+    for (n, file) in model.files.iter().enumerate() {
         let target = folder.join(file);
-        if target.exists() {
+        let is_right = || model.sums.get(n).is_none_or(|sum| sha256_of(&target).is_ok_and(|have| have == *sum));
+        if target.exists() && is_right() {
             continue;
         }
         eprintln!("Adding {name}: {file}");
-        download(&format!("https://huggingface.co/{}/resolve/{}/{file}", model.repo, model.revision), &target)?;
+        let url = format!("https://huggingface.co/{}/resolve/{}/{file}", model.repo, model.revision);
+        download(&url, &target)?;
+        if !is_right() {
+            fs::remove_file(&target)?;
+            bail!("{url} is not the file joEdit {VERSION} knows (its checksum differs), so it was not kept.");
+        }
     }
     answer(json!({ "model": name, "installed": true }))
 }

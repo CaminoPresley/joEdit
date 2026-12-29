@@ -76,3 +76,8 @@ Every command is `joedit <area> <command>` and prints one line of JSON. The guid
 ## License
 
 GPL-3.0-or-later (joEdit's ffmpeg add-on is a GPL build of FFmpeg). The built-in fonts are under the SIL Open Font License; each add-on (raylib: zlib, ONNX Runtime and Three.js: MIT, audio.cpp: Apache-2.0), model and pack shows its own license in `packs`.
+
+Two optional models are under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and were converted to ONNX by others:
+
+- [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA (`install speech`), converted and reduced to 8 bits by [istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx).
+- [WeSpeaker ResNet34-LM](https://github.com/wenet-e2e/wespeaker) by the WeSpeaker project (`install speakers`), converted by [onnx-community](https://huggingface.co/onnx-community/wespeaker-voxceleb-resnet34-LM).
