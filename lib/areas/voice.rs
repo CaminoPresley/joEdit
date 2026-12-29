@@ -591,7 +591,7 @@ fn word_times(speech: &str, text: &str, language: &str, output: &str) -> Result<
     let transcript = Transcript { language: heard.language, text: script.join(" "), words, segments };
     let format = extension(output);
     if format == "srt" || format == "vtt" {
-        std::fs::write(output, listen::subtitle_text(&transcript.words, &format, 42))?;
+        std::fs::write(output, listen::subtitle_text(&transcript.words, &format, 42, listen::length_of(speech)?))?;
     } else {
         std::fs::write(output, json_pretty(&transcript))?;
     }

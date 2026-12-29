@@ -3333,7 +3333,8 @@ struct Spoken {
 
 // Speak the voice-over (cached like scenes).
 fn make_voiceover(spec: &Voiceover, ctx: &Ctx) -> Result<Spoken> {
-    let key = fingerprint(json_text(&spec.recipe()?));
+    // (With the model that hears its words, so words kept by an older joEdit are made again.)
+    let key = fingerprint(json_text(&json!([spec.recipe()?, listen::hearing_model("")])));
     let file = ctx.cache_file(&format!("voice-{key}.wav"));
     let words_file = ctx.cache_file(&format!("voice-{key}.json"));
     if !Path::new(&file).exists() || !Path::new(&words_file).exists() {

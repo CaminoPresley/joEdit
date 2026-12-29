@@ -722,9 +722,9 @@ fn languages_without_spaces_get_short_timed_phrases_and_the_right_model() {
 fn the_caches_of_heard_words_know_which_model_hears() {
     // Films and movies put this name into the key of the words they keep.
     let usual = hearing_model("");
-    assert_eq!(usual, if has_model("speech") { "speech" } else { "base" });
+    assert_eq!(usual, if has_model("speech") { "speech 4.1" } else { "base 4.1" });
     assert_eq!(hearing_model("auto"), usual);
-    assert_eq!(hearing_model("turbo"), "turbo");
+    assert_eq!(hearing_model("turbo"), "turbo 4.1"); // (words made before 4.1 are heard again)
 }
 
 #[test]
@@ -763,4 +763,98 @@ fn speech_that_the_speech_model_writes_nothing_for_is_heard_again() {
     // It is written down, or the answer says that somebody speaks there.
     let written = saved["words"].as_array().unwrap().iter().any(|w| (from + 1.0..to - 1.0).contains(&w["start"].as_f64().unwrap()));
     assert!(written || result["note"].as_str().unwrap_or("").contains("Somebody speaks"), "{result}");
+}
+
+#[test]
+fn a_word_after_a_long_silence_is_heard_where_it_is_and_nothing_is_made_up() {
+    if !has_model("speech") || !has_model("speaker-turns") || !cfg!(target_os = "macos") {
+        return skip("speech or speaker-turns model not installed (or not macOS)");
+    }
+    for voice in ["Samantha", "Fred"] {
+        let status = std::process::Command::new("say").args(["-v", voice, "-o", &file("stop.aiff"), "Stop!"]).status().unwrap();
+        assert!(status.success());
+        let length = probe(&file("stop.aiff")).unwrap().duration();
+        for after in [0, 10] {
+            run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("stop.aiff"), "-af", &format!("aresample=16000,adelay=32000:all=1,apad=pad_dur={after}"), &file("stop.wav")]);
+            let result = ok_json(&["listen", "transcribe", &file("stop.wav"), &file("stop.json")]);
+            assert_eq!(result["words"], 1, "{voice}, {after} s after: {result}");
+            assert!(result["text"].as_str().unwrap().to_lowercase().starts_with("stop"), "{voice}, {after} s after: {result}");
+            let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("stop.json")).unwrap()).unwrap();
+            let [start, end] = ["start", "end"].map(|key| saved["words"][0][key].as_f64().unwrap());
+            assert!(start > 31.9 && start < 32.2 && end < 32.0 + length + 0.05, "{voice}, {after} s after: {saved}");
+        }
+    }
+}
+
+#[test]
+fn short_soft_clicks_are_beats_and_no_words() {
+    let pulse = "aevalsrc=0.71716*sin(0.42*mod(n+5440\\,8000))*max(0\\,1-mod(n+5440\\,8000)/160):s=16000:d=24";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", pulse, "-c:a", "pcm_s16le", &file("pulse.wav")]);
+    let beats = ok_json(&["listen", "beats", &file("pulse.wav")]);
+    near(beats["bpm"].as_f64().unwrap(), 120.0, 0.2);
+    assert_eq!((beats["beats"].as_array().unwrap().len(), beats["bars"].as_u64().unwrap()), (48, 12), "{beats}");
+    if has_model("speech") && has_model("speaker-turns") {
+        assert_eq!(ok_json(&["listen", "transcribe", &file("pulse.wav"), &file("pulse.json")])["words"], 0);
+    }
+}
+
+// A little piece for piano and drums: a kick on the first beat of a bar, a snare on the others, `hats` hi-hats a beat.
+fn little_piece(tempo: u32, in_a_bar: u32, bars: u32, hats: u32) -> serde_json::Value {
+    let piano: Vec<_> = (0..in_a_bar).map(|beat| serde_json::json!([if beat == 0 { "C3" } else { "G3" }, beat, 0.48, if beat == 0 { 110 } else { 75 }])).collect();
+    let mut drums = Vec::new();
+    for beat in 0..in_a_bar {
+        drums.push(serde_json::json!([if beat == 0 { 36 } else { 38 }, beat, 0.16, if beat == 0 { 118 } else { 95 }]));
+        drums.extend((0..hats).map(|hat| serde_json::json!([42, f64::from(beat) + f64::from(hat) / f64::from(hats), 0.08, 70])));
+    }
+    let track = |instrument: &str, notes: Vec<serde_json::Value>| serde_json::json!({ "instrument": instrument, "notes": notes, "repeat": bars, "length": in_a_bar });
+    serde_json::json!({ "tempo": tempo, "beatsPerBar": in_a_bar, "bars": bars, "tracks": [track("piano", piano), track("drums", drums)] })
+}
+
+#[test]
+fn beats_of_composed_music_are_those_of_the_score() {
+    if !has_asset("instruments") {
+        return skip("instruments asset not installed");
+    }
+    // (Whether it goes in two or in four nobody can hear in the second one: both are right.)
+    for (tempo, in_a_bar, bars, hats, heard) in [(96, 2, 12, 3, &[2][..]), (120, 2, 24, 2, &[2, 4]), (120, 3, 16, 1, &[3]), (160, 4, 12, 2, &[4]), (132, 4, 12, 1, &[4])] {
+        fs::write(file("piece.json"), little_piece(tempo, in_a_bar, bars, hats).to_string()).unwrap();
+        ok(&["music", "compose", &file("piece.json"), &file("piece.wav")]);
+        let beats = ok_json(&["listen", "beats", &file("piece.wav")]);
+        near(beats["bpm"].as_f64().unwrap(), f64::from(tempo), 0.5);
+        let bar_lines: Vec<f64> = beats["downbeats"].as_array().unwrap().iter().map(|t| t.as_f64().unwrap()).collect();
+        let beat = 60.0 / f64::from(tempo);
+        let count = ((bar_lines[1] - bar_lines[0]) / beat).round() as u32;
+        assert!(heard.contains(&count), "{tempo} BPM in {in_a_bar}: bars of {count}");
+        near(bar_lines[0], 0.0, 0.1);
+        assert!(bar_lines.windows(2).all(|pair| (pair[1] - pair[0] - f64::from(count) * beat).abs() < 0.05), "{tempo} BPM in {in_a_bar}: {bar_lines:?}");
+    }
+    // A whole song: the model knows its beat, whatever repeats in the loudness.
+    for tempo in [80, 150] {
+        ok(&["music", "starter", "rock", &file("rock.json")]);
+        let mut rock: serde_json::Value = serde_json::from_str(&fs::read_to_string(file("rock.json")).unwrap()).unwrap();
+        rock["tempo"] = tempo.into();
+        fs::write(file("rock.json"), rock.to_string()).unwrap();
+        ok(&["music", "compose", &file("rock.json"), &file("rock.wav")]);
+        if has_model("beats") {
+            near(ok_json(&["listen", "beats", &file("rock.wav")])["bpm"].as_f64().unwrap(), f64::from(tempo), 0.5);
+        }
+    }
+}
+
+#[test]
+fn a_moment_of_digital_silence_is_silence() {
+    for length in ["0.05", "0.2", "0.45"] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", length, &file("nothing.wav")]);
+        let heard = ok_json(&["listen", "hear", &file("nothing.wav"), "--output", &file("heard-nothing")]);
+        assert_eq!(heard["sounds"][0]["kind"], "silence", "{length} s: {heard}");
+    }
+}
+
+#[test]
+fn no_subtitle_stays_up_past_the_end_of_the_file() {
+    setup();
+    fs::write(file("short-cue.json"), r#"{"duration":2.0,"words":[{"word":"Go.","start":1.7,"end":1.9}]}"#).unwrap();
+    ok(&["listen", "subtitles", &file("short-cue.json"), &file("short-cue.srt")]);
+    let srt = fs::read_to_string(file("short-cue.srt")).unwrap();
+    assert!(srt.contains("--> 00:00:02,000"), "{srt}");
 }
