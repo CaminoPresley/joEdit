@@ -91,8 +91,8 @@ fn every_video_layout_keeps_its_values() {
     if !has_gpu() {
         return;
     }
-    let (width, height) = (62, 38);
-    for (packing, colour) in [
+    // The chip packs sides of whole 8-pixel blocks in another way than other sizes.
+    let layouts = [
         (Packing::Yuv420p, Colour::VIDEO),
         (Packing::Nv12, Colour::VIDEO),
         (Packing::Yuva420p, Colour { matrix: Matrix::Bt601, ..Colour::VIDEO }),
@@ -102,7 +102,8 @@ fn every_video_layout_keeps_its_values() {
         (Packing::Yuv444p10, Colour::HLG),
         (Packing::Yuva444p10, Colour { gamut: Gamut::P3, ..Colour::VIDEO }),
         (Packing::Rgba16, Colour::SRGB),
-    ] {
+    ];
+    for ((packing, colour), (width, height)) in layouts.into_iter().flat_map(|layout| [(layout, (62, 38)), (layout, (64, 40))]) {
         let format = Format { dither: false, ..Format::video(packing, colour) };
         // Smooth colours, all inside the gamut: a ramp of light.
         let light: Vec<f32> = (0..width * height).flat_map(|n| [(n % width) as f32 / 80.0 + 0.1, (n / width) as f32 / 60.0 + 0.15, 0.4, 1.0]).collect();
@@ -111,7 +112,7 @@ fn every_video_layout_keeps_its_values() {
         assert_eq!(bytes.len(), packing.bytes(width, height), "{packing:?}");
         let back = Picture::from_frame(&bytes, width, height, &format).unwrap().to_numbers().unwrap();
         let worst = light.iter().zip(&back).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-        assert!(worst < 0.05, "{packing:?} {colour:?}: off by {worst}");
+        assert!(worst < 0.05, "{packing:?} {colour:?} {width}x{height}: off by {worst}");
         // ffmpeg reads the layout the same way.
         if colour == Colour::VIDEO {
             std::fs::write(file("gpu.raw"), &bytes).unwrap();
@@ -123,7 +124,7 @@ fn every_video_layout_keeps_its_values() {
             let theirs = rgba(&file("gpu-raw.png"), None);
             let ours = picture.to_frame(&Format { dither: false, ..Format::RGBA }).unwrap();
             let worst = theirs.iter().zip(&ours).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-            assert!(worst <= 6, "{packing:?}: ffmpeg sees it {worst} levels off");
+            assert!(worst <= 6, "{packing:?} {size}: ffmpeg sees it {worst} levels off");
         }
     }
 }

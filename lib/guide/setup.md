@@ -43,7 +43,7 @@ Everything works the same on all three; `doctor` gives each fix for this system.
 - **Which chip does what:** films, looks and effects are drawn on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can (on Windows: an NVIDIA card, which also finds pictures and sounds by meaning and splits stems), and the processor when they can't;
   `JOEDIT_AI_CPU=1` keeps the first five, searches and stems on the processor. The other models run on the processor.
 - **Who writes the video:** the finished H.264 of `video` and `fx` commands, `picture animate` and `picture parallax` is written by the video hardware where there is some, as sharp as x264 or sharper, with the processor free: Apple's media engine on Macs with Apple Silicon (files mostly 20 to 95% bigger), NVIDIA's encoder on Windows and Linux (about a third bigger).
-  Films (`movie`, `film`) use NVIDIA's encoder too, for H.264 and HEVC (`--codec hevc`, two thirds bigger), and x264 and x265 on Macs. x264 also writes what it does better or quicker: drawings (`graphics`), talking photos, small pictures (under 640 pixels wide on Macs, 240 with NVIDIA) and those over 4096, on Macs strong moving grain (the `grain` effect, `--grain` from 0.5), and with NVIDIA a few seconds of video without grain.
+  Films (`movie`, `film`) use NVIDIA's encoder too, for H.264 and HEVC (`--codec hevc`, two thirds bigger), and x264 and x265 on Macs. x264 also writes what it does better or quicker: drawings (`graphics`), talking photos, small pictures (under 640 pixels wide on Macs, 240 with NVIDIA) and those over 4096, on Macs strong moving grain (the `grain` effect, `--grain` from 0.5) and a few seconds of lighter grain, and with NVIDIA a few seconds of video without grain.
   If the hardware fails, the processor does the same work again by itself. `JOEDIT_VIDEO_CPU=1` leaves all video to the processor, for the smallest files. Videos are always read by the processor.
 
 ## Long work
@@ -56,8 +56,8 @@ Everything works the same on all three; `doctor` gives each fix for this system.
 - **How fast is this computer?** `bench` runs one fixed job per pack (and for `clone`) twice: cold (loading the models) and warm. Use it before planning heavy work. Measured on a 24 GB Mac with an M5 Pro: a 768x768 picture 8 s cold and 6 s warm, a
   1920x1080 one with one to three references 29 to 64 s, an edit at 1024x1024 21 s, a 5 s clip from a still 8 to 10 minutes with the 14B model (`--draft` 2.5 minutes), one from words with the 5B model 104 s (`--draft` 37 s), a sound 26 to 32 s, a line in the expressive
   voice 6 to 14 s, a talking face 1 to 1.5 s for each second of speech. With joEdit 3.2 on a 24 GB Apple Silicon laptop: a 30 s song 98 s cold and 47 s warm, a cloned sentence 8 s cold and 4 s warm.
-  On a Windows PC with an NVIDIA RTX 4060 (8 GB) and 32 GB of RAM: a 1280x720 picture 9 s, a 1920x1080 one 17 s (27 s from two references), a line in the expressive voice 6 s, a generated sound 20 s, a talking face 17 s for 6 s of speech,
-  a 5 s clip 107 s with the 5B model, and with the 14B model 3.2 minutes for 2.5 s, 6.6 minutes for 4.8 s (1280x720, drawn at 480p). Models there take about 25 GB for pictures and 51 GB for video with `--extra 14b`.
+  On a Windows PC with an NVIDIA RTX 4060 (8 GB) and 32 GB of RAM: a 1280x720 picture 7 s (10 s from a reference), a 1920x1080 one 16 s, a 30 s song 13 s, a line in the expressive voice 6 s, a generated sound 20 s, a talking face 17 s for 6 s of speech,
+  a 5 s clip 30 s with the 5B model (starting a pack adds 15 to 30 s), and with the 14B model 3.2 minutes for 2.5 s, 6.6 minutes for 4.8 s (1280x720, drawn at 480p). Models there take about 25 GB for pictures and 51 GB for video with `--extra 14b`.
 
 ```
 doctor                                      tools, libraries, machine (RAM, GPU memory, free disk), and what can be added
