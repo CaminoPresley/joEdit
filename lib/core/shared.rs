@@ -1056,6 +1056,9 @@ pub struct Stream {
     /// The file has its picture turned or mirrored when it is shown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turned: bool,
+    /// The ffmpeg filter that does that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upright: Option<String>,
     /// How the picture's light is stored: "bt709", "smpte2084" (HDR10, PQ), "arib-std-b67" (HLG: iPhone HDR) ...
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_transfer: Option<String>,
@@ -1200,6 +1203,7 @@ pub fn probe(input: &str) -> Result<Probe> {
             start_time: s["start_time"].as_str().map(js_number).filter(|start| start.is_finite()),
             frames: s["nb_frames"].as_str().and_then(|frames| frames.parse().ok()),
             turned: s["side_data_list"].as_array().into_iter().flatten().any(|side| !side["displaymatrix"].is_null()),
+            upright: s["side_data_list"].as_array().into_iter().flatten().find_map(|side| side["displaymatrix"].as_str()).and_then(upright_filter),
             color_transfer: text(&s["color_transfer"]).filter(|t| t != "unknown"),
             color_primaries: text(&s["color_primaries"]).filter(|p| p != "unknown"),
             color_space: text(&s["color_space"]).filter(|p| p != "unknown"),
@@ -1286,10 +1290,44 @@ pub fn fps_on_screen(fps: f64) -> String {
     format!("settb=AVTB,setpts=PTS-1000,fps={fps}:start_time=0:round=up:eof_action=pass,trim=start=0")
 }
 
+// The filter that turns a picture as a display matrix says (ffprobe's text: three lines of "00000000:  0  65536  0").
+fn upright_filter(matrix: &str) -> Option<String> {
+    let numbers: Vec<i64> = matrix.lines().filter_map(|line| line.split_once(':')).flat_map(|(_, row)| row.split_whitespace().filter_map(|number| number.parse().ok())).collect();
+    let [a, b, _, c, d, ..] = numbers[..] else { return None };
+    // (a, b): where its right side goes; (c, d): where its bottom goes.
+    let (across, down) = ((a as f64).hypot(c as f64), (b as f64).hypot(d as f64));
+    let filter = match (a.signum(), b.signum(), c.signum(), d.signum()) {
+        (1, 0, 0, 1) => "null",
+        (-1, 0, 0, 1) => "hflip",
+        (1, 0, 0, -1) => "vflip",
+        (-1, 0, 0, -1) => "hflip,vflip",
+        (0, 1, -1, 0) => "transpose=clock",
+        (0, -1, 1, 0) => "transpose=cclock",
+        (0, 1, 1, 0) => "transpose=cclock_flip",
+        (0, -1, -1, 0) => "transpose=clock_flip",
+        // Some other angle: the frame keeps its size.
+        _ => return Some(format!("rotate={}", (b as f64 / down).atan2(a as f64 / across))),
+    };
+    Some(filter.to_string())
+}
+
+/// `same_size` for turned video too: ffmpeg's settings (before -i) and the first filters. ffmpeg would turn a turned video
+/// before any filter, which fails when the size changes, so here it is turned after it has its one size. None: the file does
+/// not say its pixel format.
+pub fn steady_size(stream: &Stream) -> Option<(Vec<String>, String)> {
+    let before = strings!["-reinit_filter", "0"];
+    if !stream.turned {
+        return Some((before, same_size(stream)?));
+    }
+    let upright = stream.upright.as_ref()?;
+    let (width, height) = if upright.contains("transpose") { (stream.height, stream.width) } else { (stream.width, stream.height) };
+    let as_stored = Stream { width, height, turned: false, ..stream.clone() };
+    Some(([before, strings!["-noautorotate"]].concat(), format!("{},{upright}", same_size(&as_stored)?)))
+}
+
 /// Footage can change size on its way (a shared screen, joined clips). ffmpeg then starts its filters again, and frames are
 /// repeated or lost where it does. So `-reinit_filter 0` (before -i) and this first filter: every frame at the size the
-/// file says (frames that have it pass through untouched). None when that is not possible: ffmpeg turns a turned video before
-/// the first filter, which fails when the size changes.
+/// file says (frames that have it pass through untouched). None for turned video: see `steady_size`.
 pub fn same_size(stream: &Stream) -> Option<String> {
     let format = stream.pix_fmt.as_ref().filter(|_| !stream.turned)?.replace("yuvj", "yuv");
     Some(format!("scale={}:{},format={format}", stream.width, stream.height))
@@ -1344,8 +1382,8 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(start) = options.start.filter(|s| *s != 0.0) {
         args.extend(strings!["-ss", start]);
     }
-    if options.graph.is_none() && let Some(same_size) = same_size(video) {
-        args.extend(strings!["-reinit_filter", "0"]);
+    if options.graph.is_none() && let Some((before, same_size)) = steady_size(video) {
+        args.extend(before);
         filters.insert(0, same_size);
     }
     args.extend(strings!["-i", input]);

@@ -529,6 +529,47 @@ fn slow_filters_keep_the_time_of_every_frame_in_trimmed_files_with_gaps() {
 }
 
 #[test]
+fn turned_footage_may_change_size_too() {
+    use joedit::core::shared::{FFMPEG, FrameOptions, read_frames};
+    // Every way a file can turn or mirror its picture looks as ffmpeg shows it.
+    let plain = file("turn.mp4");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=0.2", "-pix_fmt", "yuv420p", &plain]);
+    // The same colour at another size in the middle of a clip.
+    let mut joined = Vec::new();
+    for (colour, size) in [("red", "640x360"), ("lime", "320x240"), ("blue", "640x360")] {
+        let part = file("turn-part.hevc");
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color={colour}:s={size}:r=25:d=1"), "-pix_fmt", "yuv420p", "-c:v", "libx265", "-preset", "ultrafast", "-bf", "0", "-f", "hevc", &part]);
+        joined.extend(std::fs::read(&part).unwrap());
+    }
+    std::fs::write(file("turn-joined.hevc"), joined).unwrap();
+    let changing = file("turn-changing.mp4");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "hevc", "-framerate", "25", "-i", &file("turn-joined.hevc"), "-c", "copy", "-bsf:v", "setts=pts=N/25/TB:dts=N/25/TB:duration=1/25/TB", &changing]);
+    for degrees in ["0", "90", "180", "270", "30"] {
+        for mirror in [&[][..], &["-display_hflip"], &["-display_vflip"]] {
+            let name = format!("{degrees}{}", mirror.concat());
+            let turned = |input: &str| {
+                let path = file(&format!("turned{name}.mp4"));
+                run_ffmpeg(&[&["-loglevel", "error", "-y", "-display_rotation", degrees][..], mirror, &["-i", input, "-c", "copy", &path]].concat());
+                path
+            };
+            let clip = turned(&plain);
+            let size = if ["90", "270"].contains(&degrees) { "scale=180:320,format=rgba" } else { "scale=320:180,format=rgba" };
+            let shown = std::process::Command::new(FFMPEG.as_str()).args(["-v", "error", "-i", &clip, "-vf", size, "-f", "rawvideo", "-"]).output().unwrap().stdout;
+            let ours: Vec<u8> = read_frames(&clip, &FrameOptions::default()).unwrap().flat_map(|frame| frame.unwrap().pixels).collect();
+            assert!(ours == shown, "{name}: not as ffmpeg turns it");
+            let (clip, made) = (turned(&changing), file("turned-made.mp4"));
+            ok(&["fx", "apply", &clip, &made, "--effect", "grain"]);
+            // (Turned by 30 degrees the corners are black, which the mean colour does not mind.)
+            assert_eq!(colours(&made), "25 red, 25 green, 25 blue", "{name}");
+        }
+    }
+    if has_model("faces") {
+        ok(&["video", "blur-faces", &file("turned90-display_hflip.mp4"), &file("turned-faces.mp4")]);
+        assert_eq!(colours(&file("turned-faces.mp4")), "25 red, 25 green, 25 blue");
+    }
+}
+
+#[test]
 fn a_video_without_a_frame_is_an_error() {
     let output = file("nothing.mp4");
     let error = joedit::core::shared::ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=320x180:d=1", "-vf", "trim=start=5", &output]).unwrap_err();
