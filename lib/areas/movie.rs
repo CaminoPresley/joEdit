@@ -495,7 +495,7 @@ const LAYER_KEYS: &[&str] = &[
 const KEY_VALUES: &[&str] = &["x", "y", "width", "scale", "rotate", "opacity", "amount"];
 const FX_KEYS: &[&str] = &["effect", "set", "amount", "lut", "keys"];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 11; // bump to throw away old cached parts after changing how films are drawn
+const CACHE_VERSION: u32 = 12; // bump to throw away old cached parts after changing how films are drawn
 
 // Flat moves (Ken Burns) and 2.5D moves that use the picture's depth.
 fn image_motions() -> Vec<String> {
@@ -1740,15 +1740,17 @@ impl Footage {
     fn open<'scope>(threads: Threads<'scope, '_>, play: Playing, skip: i64, count: i64, ctx: &Ctx) -> Result<Footage> {
         let probed = probe(play.file)?;
         let stream = probed.video().with_context(|| format!("{} has no picture.", play.file))?;
-        let mut format = footage_format(stream);
-        let decoder = nvidia_decoder(stream);
-        if !decoder.is_empty() {
-            format.packing = if format.packing == Packing::Yuv420p { Packing::Nv12 } else { Packing::P010 }; // as the card gives them
-        }
+        let format = footage_format(stream);
         let mut size = (stream.width, stream.height);
         // Reading starts at the key frame before `from` (at times below 0): the frame on screen at `from` may have
         // begun before it, and is all there is when `to` comes before the next one.
-        let mut filters = vec![format!("trim=end={}", num(round_to(play.reads, 4)))];
+        let mut args = strings!["-hide_banner", "-loglevel", "error"];
+        let mut filters = Vec::new();
+        if let Some(same_size) = same_size(stream) {
+            args.extend(strings!["-reinit_filter", "0"]);
+            filters.push(same_size);
+        }
+        filters.push(format!("trim=end={}", num(round_to(play.reads, 4))));
         let (crop, folder) = play.crop.unzip();
         filters.extend(crop);
         if play.speed != 1.0 {
@@ -1767,8 +1769,6 @@ impl Footage {
             filters.push("scale=in_range=pc:out_range=pc".into());
         }
         filters.push(format!("format={}", format.packing.ffmpeg()));
-        let mut args = strings!["-hide_banner", "-loglevel", "error"];
-        args.extend(decoder);
         args.extend(strings!["-noaccurate_seek", "-ss", num(play.from), "-i", play.file]);
         args.extend(strings!["-map", format!("0:{}", stream.index), "-vf", filters.join(","), "-frames:v", count - skip, "-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
         let bytes = format.packing.bytes(size.0, size.1);

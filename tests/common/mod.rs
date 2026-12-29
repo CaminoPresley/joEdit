@@ -64,6 +64,22 @@ pub fn ok_json(args: &[&str]) -> serde_json::Value {
     serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {out}"))
 }
 
+/// What a video shows, frame by frame, when every frame has one colour: "25 red, 25 green, 25 blue".
+pub fn colours(video: &str) -> String {
+    let filters = "scale=1:1:flags=area,format=rgb24";
+    let output = Command::new(FFMPEG.as_str()).args(["-loglevel", "error", "-i", video, "-map", "0:v", "-fps_mode", "passthrough", "-vf", filters, "-f", "rawvideo", "-"]).output().expect("run ffmpeg");
+    let mut runs: Vec<(usize, &str)> = Vec::new();
+    for pixel in output.stdout.chunks_exact(3) {
+        let brightest = pixel.iter().max().copied().unwrap_or(0);
+        let colour = if brightest < 60 { "black" } else { ["red", "green", "blue"][pixel.iter().position(|value| *value == brightest).unwrap_or(0)] };
+        match runs.last_mut() {
+            Some((count, last)) if *last == colour => *count += 1,
+            _ => runs.push((1, colour)),
+        }
+    }
+    runs.iter().map(|(count, colour)| format!("{count} {colour}")).collect::<Vec<_>>().join(", ")
+}
+
 /// Run joEdit's ffmpeg.
 pub fn run_ffmpeg(args: &[&str]) {
     let output = Command::new(FFMPEG.as_str()).args(args).output().expect("run ffmpeg");

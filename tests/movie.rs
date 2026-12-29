@@ -855,8 +855,48 @@ fn every_frame_keeps_its_time_where_parts_join() {
 }
 
 #[test]
-fn footage_looks_the_same_whichever_chip_decodes_it() {
-    // Full HD HEVC, which an NVIDIA card decodes where there is one: 8 bits, and 10 bits as phones record HDR.
+fn footage_that_changes_size_keeps_every_frame() {
+    // A second of red in full HD, one of green in a small size and one of blue in full HD, in one stream. An NVIDIA card's
+    // decoder gave 50 red frames and no green one, without an error; ffmpeg's filters, started again, repeat some.
+    let dir = folder("movie-changing-size", &[]);
+    for (codec, stream, middle) in [("libsvtav1", "obu", "320x240"), ("libsvtav1", "obu", "64x64"), ("libx265", "hevc", "320x240")] {
+        let name = format!("{stream}-{middle}");
+        let mut joined = Vec::new();
+        for (colour, size) in [("red", "1920x1080"), ("lime", middle), ("blue", "1920x1080")] {
+            let part = at(&dir, "part.raw");
+            run_ffmpeg(&[
+                "-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color={colour}:s={size}:r=25:d=1"), "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-c:v", codec, "-bf", "0", "-preset", if codec == "libx265" { "ultrafast" } else { "10" }, "-f", stream, &part,
+            ]);
+            joined.extend(fs::read(&part).unwrap());
+        }
+        fs::write(at(&dir, "joined.raw"), joined).unwrap();
+        let clip = at(&dir, &format!("{name}.mp4"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", stream, "-framerate", "25", "-i", &at(&dir, "joined.raw"), "-c", "copy", "-bsf:v", "setts=pts=N/25/TB:dts=N/25/TB:duration=1/25/TB", &clip]);
+        assert_eq!(colours(&clip), "25 red, 25 green, 25 blue", "{name}: the test's own clip");
+
+        let made = at(&dir, &format!("{name}-fx.mp4"));
+        ok(&["fx", "apply", &clip, &made, "--effect", "grain"]);
+        assert_eq!(colours(&made), "25 red, 25 green, 25 blue", "{name}: fx");
+        let movie = write(&dir, &format!("{name}.json"), &json!({ "size": "640x360", "fps": 25, "scenes": [{ "video": format!("{name}.mp4") }] }));
+        let made = at(&dir, &format!("{name}-movie.mp4"));
+        ok(&["movie", "render", &movie, &made]);
+        assert_eq!(colours(&made), "25 red, 25 green, 25 blue", "{name}: movie");
+        if has_model("faces") {
+            let made = at(&dir, &format!("{name}-faces.mp4"));
+            ok(&["video", "blur-faces", &clip, &made]);
+            assert_eq!(colours(&made), "25 red, 25 green, 25 blue", "{name}: blur-faces");
+        }
+        // Turned as well: ffmpeg turns it before any filter of ours.
+        let turned = at(&dir, "turned.mp4");
+        run_ffmpeg(&["-loglevel", "error", "-y", "-display_rotation", "90", "-i", &clip, "-c", "copy", &turned]);
+        ok(&["fx", "apply", &turned, &at(&dir, "turned-fx.mp4"), "--effect", "grain"]);
+    }
+}
+
+#[test]
+fn footage_looks_the_same_whichever_chip_encodes_it() {
+    // Full HD HEVC: 8 bits, and 10 bits as phones record HDR.
     let dir = folder("movie-decoders", &[]);
     for (name, pixels, tags) in [("sdr", "yuv420p", ["bt709", "bt709", "bt709"]), ("hdr", "yuv420p10le", ["bt2020nc", "bt2020", "arib-std-b67"])] {
         run_ffmpeg(&[
@@ -890,14 +930,14 @@ fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
         ],
     });
     let movie = write(&dir, "keys.json", &film);
-    // The names joEdit 4.0 (CACHE_VERSION 11) gives this movie's cached parts and picture (a final and a draft), encoded
+    // The names CACHE_VERSION 12 gives this movie's cached parts and picture (a final and a draft), encoded
     // by the processor: a part made by NVIDIA's encoder has a name of its own.
     for args in [&["movie", "render", &movie, &at(&dir, "keys.mp4")][..], &["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]] {
         let run = cli_with(args, &[("JOEDIT_VIDEO_CPU", "1")]);
         assert_eq!(run.code, 0, "{}", run.stderr);
     }
-    for name in ["part-e72dc6fe48236163.mp4", "part-4680fbda5b016544.mp4", "picture-9f1f4f0e18d16337.mp4", "part-4af826e0debd878b.mp4", "part-79f577532c9795b3.mp4", "picture-49da23c1cbfc6432.mp4"] {
-        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 11");
+    for name in ["part-b88f32e821dc3446.mp4", "part-51cb236c1e292294.mp4", "picture-9fbe23124f20bddf.mp4", "part-ff679f42e2fe796f.mp4", "part-8c2c6e27b0e01071.mp4", "picture-cb827df2a870e312.mp4"] {
+        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 12");
     }
     // A movie written from the Rust types reads back as valid (fields not given are left out, not null).
     use joedit::areas::movie::{Movie, Scene, validate};

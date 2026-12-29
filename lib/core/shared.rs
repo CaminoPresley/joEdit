@@ -469,7 +469,8 @@ static NVENC_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// True when NVIDIA's encoder makes this codec ("h264" or "hevc") on this computer: its driver is there and has encoded
 /// a small test video (tried once, and remembered in .models/nvenc.json until the driver changes).
-/// JOEDIT_VIDEO_CPU=1 leaves all encoding and decoding to the processor.
+/// JOEDIT_VIDEO_CPU=1 leaves all encoding to the processor. Decoding always is the processor's: with footage that changes
+/// size, an NVIDIA card gave the frames before the change again, and ffmpeg reported no error.
 pub fn has_nvenc(codec: &str) -> bool {
     static CPU_ONLY: LazyLock<bool> = LazyLock::new(|| std::env::var("JOEDIT_VIDEO_CPU").is_ok_and(|v| !v.is_empty()));
     static READY: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
@@ -529,21 +530,6 @@ pub fn nvenc(codec: &str, quality: f64) -> Vec<String> {
 pub fn nvenc_takes(codec: &str, width: u32, height: u32) -> bool {
     let most = if codec == "h264" { 4096 } else { 8192 };
     (146..=most).contains(&width) && (50..=most).contains(&height)
-}
-
-/// ffmpeg's settings (before -i) to decode a video on an NVIDIA card, where that is faster; empty: the processor does it.
-/// The frames are the same bit for bit, as nv12 or p010. Measured on an RTX 4060 beside a 6-core Ryzen 5: 10 s of 4K HEVC
-/// from a phone in 1.6 s instead of 3.1, with a fifth of the processor's work; 4K AV1 in half the time, HEVC in 1080p
-/// and H.264 in 4K a little sooner, and H.264 in 1080p later (starting the card takes 0.25 s).
-pub fn nvidia_decoder(stream: &Stream) -> Vec<String> {
-    let pixels = match stream.codec_name.as_str() {
-        "hevc" | "av1" => 1920 * 1080,
-        "h264" => 3840 * 2160,
-        _ => return Vec::new(),
-    };
-    let format = stream.pix_fmt.as_deref().unwrap_or("");
-    let known = format == "yuv420p" || (format == "yuv420p10le" && stream.codec_name != "h264");
-    if known && stream.width * stream.height >= pixels && has_nvenc("h264") { strings!["-hwaccel", "cuda"] } else { Vec::new() }
 }
 
 // The same ffmpeg command with x264 in place of NVIDIA's encoder (None: it does not use it).
@@ -1025,6 +1011,15 @@ pub struct Stream {
     /// This stream's own length in seconds, when the file says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// When it starts in its file, in seconds (sound and picture can start apart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<f64>,
+    /// How many frames it has, when the file says (.mp4 and .mov do).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u64>,
+    /// The file has its picture turned or mirrored when it is shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turned: bool,
     /// How the picture's light is stored: "bt709", "smpte2084" (HDR10, PQ), "arib-std-b67" (HLG: iPhone HDR) ...
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_transfer: Option<String>,
@@ -1166,6 +1161,9 @@ pub fn probe(input: &str) -> Result<Probe> {
             disposition: Disposition { attached_pic: s["disposition"]["attached_pic"].as_u64().unwrap_or(0) as u8 },
             avg_frame_rate: text(&s["avg_frame_rate"]).filter(|rate| rate != "0/0").unwrap_or_default(),
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
+            start_time: s["start_time"].as_str().map(js_number).filter(|start| start.is_finite()),
+            frames: s["nb_frames"].as_str().and_then(|frames| frames.parse().ok()),
+            turned: s["side_data_list"].as_array().into_iter().flatten().any(|side| !side["displaymatrix"].is_null()),
             color_transfer: text(&s["color_transfer"]).filter(|t| t != "unknown"),
             color_primaries: text(&s["color_primaries"]).filter(|p| p != "unknown"),
             color_space: text(&s["color_space"]).filter(|p| p != "unknown"),
@@ -1239,6 +1237,15 @@ pub fn fps_on_screen(fps: f64) -> String {
     format!("settb=AVTB,setpts=PTS-1000,fps={fps}:start_time=0:round=up:eof_action=pass,trim=start=0")
 }
 
+/// Footage can change size on its way (a shared screen, joined clips). ffmpeg then starts its filters again, and frames are
+/// repeated or lost where it does. So `-reinit_filter 0` (before -i) and this first filter: every frame at the size the
+/// file says (frames that have it pass through untouched). None when that is not possible: ffmpeg turns a turned video before
+/// the first filter, which fails when the size changes.
+pub fn same_size(stream: &Stream) -> Option<String> {
+    let format = stream.pix_fmt.as_ref().filter(|_| !stream.turned)?.replace("yuvj", "yuv");
+    Some(format!("scale={}:{},format={format}", stream.width, stream.height))
+}
+
 /// Read a video's frames (see `FrameOptions`).
 pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     let probed = probe(input)?;
@@ -1288,9 +1295,9 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(start) = options.start.filter(|s| *s != 0.0) {
         args.extend(strings!["-ss", start]);
     }
-    // A few frames are here before the card has started.
-    if options.count.is_none() {
-        args.extend(nvidia_decoder(video));
+    if options.graph.is_none() && let Some(same_size) = same_size(video) {
+        args.extend(strings!["-reinit_filter", "0"]);
+        filters.insert(0, same_size);
     }
     args.extend(strings!["-i", input]);
     for file in &options.inputs {
@@ -2742,11 +2749,11 @@ fn known_flags(usage: &str) -> Vec<String> {
     known
 }
 
-// Run a command. When NVIDIA's video encoder or decoder fails (too many videos at once, a size it does not take), it runs again
+// Run a command. When NVIDIA's video encoder fails (too many videos at once, a size it does not take), it runs again
 // with the processor's; when an AI model fails on the GPU (out of memory), it runs again on the processor.
 fn run_command(command: &Command, args: &Args) -> Result<Answer> {
     let result = try_command(command, args);
-    let by_nvenc = |error: &Error| ["_nvenc", "cuda", "cuvid"].iter().any(|name| format!("{error:#}").contains(name));
+    let by_nvenc = |error: &Error| format!("{error:#}").contains("_nvenc");
     if result.as_ref().is_err_and(by_nvenc) && !NVENC_OFF.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return try_command(command, args);
     }
