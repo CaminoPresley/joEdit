@@ -404,14 +404,11 @@ const CLOCK_JS: &str = r##"((info, fonts) => {
     try { await window.joedit.render(t); } finally { done = true; }
   };
 
-  // Show a moment of a video, and wait until Chrome has it on the page: on a busy computer that is well after "seeked".
-  const unseen = new WeakSet(); // the videos Chrome does not show (they are hidden): waited for once
+  // Show a moment of a video.
   const seek = async (v, time) => {
     const found = new Promise((r) => v.addEventListener("seeked", r, { once: true }));
-    const shown = new Promise((r) => v.requestVideoFrameCallback(() => r(true)));
     v.currentTime = time;
     await Promise.race([found, pause(2000)]);
-    if (!unseen.has(v) && !(await Promise.race([shown, pause(1000)]))) unseen.add(v);
   };
   // Put a video at the clock's time. drawn: joedit.render has run since: what it moved itself stays there, and what it
   // added is shown too.
@@ -441,7 +438,7 @@ const CLOCK_JS: &str = r##"((info, fonts) => {
   // Between two screenshots Chrome may take up only the first new picture of a video. So a screenshot is taken when a
   // video had another one before, and then it shows its picture once more (a hair further, or it would not be a new one).
   let fresh = [];
-  window.__joeditShow = () => Promise.all(fresh.splice(0).map(async (v) => {
+  window.__joeditShow = (last) => Promise.all((last ? fresh.splice(0) : [...fresh]).map(async (v) => {
     const at = v.currentTime, near = at + (at + 0.0001 > v.duration ? -0.0001 : 0.0001);
     for (const time of [near, at, near]) { // (more than once: on a very busy computer the first may still come too early)
       await seek(v, time);
@@ -520,8 +517,11 @@ impl Page {
         let answer = self.evaluate(&format!("window.__joeditSeek({time}, {photo})"))?;
         if answer == "fresh" {
             // (see `fresh` in the clock script)
-            self.screenshot("jpeg")?;
-            self.evaluate("window.__joeditShow()")?;
+            // (Twice: on a slow computer the first screenshot can still come before the video's older picture.)
+            for last in [false, true] {
+                self.screenshot("jpeg")?;
+                self.evaluate(&format!("window.__joeditShow({last})"))?;
+            }
         }
         Ok(answer == true)
     }
