@@ -368,3 +368,27 @@ fn a_video_keeps_its_colours_and_frames_whatever_its_yuv_is() {
         assert_eq!(joedit::areas::video::info(&result).unwrap().duration, 2.0, "{name}");
     }
 }
+
+#[test]
+fn footage_with_more_colour_than_yuv420p_keeps_its_fine_colour() {
+    // Coloured lines two pixels wide, as RGB, 4:4:4, 4:2:2 and a see-through picture: changed by nothing (--amount 0), they
+    // are as good as ffmpeg makes them itself.
+    let lines = "color=black:s=320x180:r=10:d=0.5,format=gbrp,geq=r='if(lt(mod(X+Y,5),2),230,40)':g='90':b='if(lt(mod(X+Y,5),2),40,230)'";
+    let small = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
+    let kinds = [("rgb.mkv", "libx264rgb", "rgb24"), ("full.mkv", "ffv1", "yuv444p"), ("half.mkv", "ffv1", "yuv422p"), ("clear.mov", "qtrle", "argb")];
+    for (name, encoder, format) in kinds {
+        let (clip, made) = (file(&format!("fine-{name}")), file(&format!("fine-{name}.mp4")));
+        let mut args = strings!["-loglevel", "error", "-y", "-f", "lavfi", "-i", lines, "-c:v", encoder, "-pix_fmt", format];
+        if format.starts_with("yuv") {
+            args.extend(strings!["-vf", "scale=out_color_matrix=bt709:out_range=tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
+        }
+        args.push(clip.clone());
+        run_ffmpeg(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        ok(&["fx", "apply", &clip, &made, "--effect", "vignette", "--amount", "0"]);
+        let compare = format!("[0]setpts=N[a];[1]{small},setpts=N[b];[a][b]psnr");
+        let compared = std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-hide_banner", "-i", &made, "-i", &clip, "-lavfi", &compare, "-f", "null", "-"]).output().unwrap();
+        let text = String::from_utf8_lossy(&compared.stderr).into_owned();
+        let colour = |name: &str| text.split(&format!(" {name}:")).nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|number| number.parse::<f64>().ok()).unwrap_or(0.0);
+        assert!(colour("u") > 34.0 && colour("v") > 34.0, "{name}: u {} dB, v {} dB", colour("u"), colour("v"));
+    }
+}
