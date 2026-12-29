@@ -644,6 +644,17 @@ fn may_be_replaced(file: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where the picture of a file really ends, whatever it says, in seconds from its start. That a file is cut off is told, as
+/// other damage is.
+pub fn real_picture_end(file: &str) -> Option<f64> {
+    let data = probe(file).ok()?;
+    let held = held(file, &data).ok()?;
+    if let Some(cut) = cut_off(file, &data, &held) {
+        note_damaged(file, &cut);
+    }
+    Some(held.picture).filter(|end| *end > 0.0)
+}
+
 /// The settings an ffmpeg command starts with that says only errors, and on its standard output how many frames it has
 /// written (see `check_encoded`).
 pub fn counted_ffmpeg() -> Vec<String> {
@@ -1321,13 +1332,36 @@ pub fn read_json_as<T: DeserializeOwned>(path: &str) -> Result<T> {
 /// Write a JSON file in one step (a reader never sees half of it). Every write has a temporary file of its own, so
 /// threads and programs writing the same file at once never mix their text.
 pub fn write_json_file(path: impl AsRef<Path>, data: &impl Serialize) -> Result<()> {
-    let path = path.as_ref();
-    let temporary = PathBuf::from(format!("{}.{}-{}.tmp", path.display(), std::process::id(), random_id(8)));
-    if let Err(error) = fs::write(&temporary, json_text(data)) {
-        let _ = fs::remove_file(&temporary);
-        return Err(anyhow!("Could not write {}: {error}", path.display()));
+    write_text_file(path, &json_text(data))
+}
+
+/// Write a text file in one step, like write_json_file. As with any other write, a link stays a link (the file it points
+/// at gets the text), the file keeps its permissions, and a read-only file is left alone.
+pub fn write_text_file(path: impl AsRef<Path>, text: &str) -> Result<()> {
+    let path = PathBuf::from(link_target(&path_string(path)));
+    let failed = |error: std::io::Error| anyhow!("Could not write {}: {error}", path.display());
+    let now = fs::metadata(&path).ok().map(|file| file.permissions());
+    // Whether this user may write it only the system knows (its owner, groups, access lists), so it is asked first.
+    if now.is_some() && fs::OpenOptions::new().write(true).open(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
+        bail!("Could not write {}: the file is read-only.", path.display());
     }
-    put_in_place(&temporary, path).map_err(|error| anyhow!("Could not write {}: {error}", path.display()))
+    let temporary = PathBuf::from(format!("{}.{}-{}.tmp", path.display(), std::process::id(), random_id(8)));
+    let write = || {
+        let mut file = fs::File::create(&temporary)?;
+        if let Some(now) = &now {
+            fs::set_permissions(&temporary, now.clone())?; // before the text, which not everyone may read
+        }
+        file.write_all(text.as_bytes())
+    };
+    match write() {
+        Ok(()) => put_in_place(&temporary, &path).map_err(failed),
+        // The folder takes no new files, but this one may be written.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && now.is_some() => fs::write(&path, text).map_err(failed),
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            Err(failed(error))
+        }
+    }
 }
 
 // Give a file written under a temporary name its real one. Windows refuses while another program (a virus scanner, say)
@@ -1962,6 +1996,8 @@ pub struct Frame {
 /// on_screen (with start and fps): frame n is the one on screen at start + n / fps, also when it began before `start`
 /// (normally the first frame is the first one that begins there). So a clip read in two goes gives the frames it gives
 /// in one, and a clip shorter than a frame still gives its one picture.
+/// pick (instead of fps): a filter that goes first and chooses the frames; those before `start` reach it too, at times
+/// below 0.
 /// yuv: the frames in 4:2:0 as the video holds them, not RGBA, for the graphics chip to read: `Stream::yuv_frames`, which only
 /// some videos have. Width and height are even (an odd row or column of the video is left out).
 /// whole: every frame to the end is needed (with fps): fails when ffmpeg stops early, or the file is cut off.
@@ -1976,6 +2012,7 @@ pub struct FrameOptions {
     pub graph: Option<String>,
     pub inputs: Vec<String>,
     pub on_screen: bool,
+    pub pick: Option<String>,
     pub yuv: bool,
     pub whole: bool,
 }
@@ -2089,6 +2126,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(f) = on_screen {
         filters.push(fps_on_screen(f));
     }
+    filters.extend(options.pick.clone());
     if let Some(f) = options.fps.filter(|_| on_screen.is_none()) {
         filters.push(format!("fps={f}"));
     }
@@ -2112,7 +2150,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     }
     filters.push(format!("format={}", yuv.unwrap_or("rgba")));
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
-    if on_screen.is_some() {
+    if on_screen.is_some() || options.pick.is_some() {
         args.push("-noaccurate_seek".to_string());
     }
     if let Some(start) = options.start.filter(|s| *s != 0.0) {
@@ -4822,16 +4860,18 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
         ),
         (
             "read",
-            model(
-                "onnx-community/Florence-2-base-ft",
-                strings![
-                    "config.json", "generation_config.json", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json",
-                    "special_tokens_map.json", "added_tokens.json", "vocab.json", "merges.txt",
-                    "onnx/vision_encoder.onnx", "onnx/embed_tokens.onnx", "onnx/encoder_model_q4.onnx", "onnx/decoder_model_merged_q4.onnx"
-                ],
-                "look read, look index: read the text in pictures and video, with where it is (Florence-2). 620 MB",
-                "MIT",
-            ),
+            AiModel {
+                revision: "b8f84f0b80c529de40b4fbb3544b84fa7233a513",
+                with: &["read-boxes"],
+                ..model("PaddlePaddle/PP-OCRv6_small_rec_onnx", strings!["inference.onnx", "inference.yml"], "look read, look watch, look index, look review: read the text in pictures and video, with where it is, in 50 languages (PP-OCRv6). 31 MB", "Apache-2.0")
+            },
+        ),
+        (
+            "read-boxes",
+            AiModel {
+                revision: "28fe5895c24fd108c19eb3e8479f4ab385fbfc62",
+                ..model("PaddlePaddle/PP-OCRv6_small_det_onnx", strings!["inference.onnx"], "look read: where the lines of text are (installed with read). 10 MB", "Apache-2.0")
+            },
         ),
         (
             "speakers",
@@ -5126,8 +5166,7 @@ pub fn forget_models() {
 const GPU_MODELS: &[(&str, &str)] = &[
     ("depth", "onnx/model.onnx"),            // 127 → 59
     ("objects", "onnx/model.onnx"),          // 42 → 21
-    ("read", "onnx/vision_encoder.onnx"),    // 375 → 194
-    ("read", "onnx/encoder_model_q4.onnx"),  // 100 → 27
+    ("read-boxes", "inference.onnx"),        // reading a whole 16 s film: 1510 → 1000
     ("whisper", "onnx/encoder_model.onnx"),  // 77 → 35
     ("speakers", "onnx/model.onnx"),         // `listen speakers` on 26 minutes of talk: 31.8 s → 9.2 s
 ];

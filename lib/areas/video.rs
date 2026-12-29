@@ -4364,7 +4364,7 @@ pub fn commands() -> Commands {
             Command::new("blur-faces <input> <output> [--every 0.2] [--strength 1] [--pad 0.3] [--min 0.6]  (needs: install faces)", |a| {
                 let (input, output) = in_out(a)?;
                 let options = BlurFacesOptions {
-                    every: Some(optional_number_flag(a, "every", 0.2)?),
+                    every: Some(look::seconds_between(optional_number_flag(a, "every", 0.2)?)?),
                     strength: Some(optional_number_flag(a, "strength", 1.0)?),
                     pad: Some(optional_number_flag(a, "pad", 0.3)?),
                     min: a.number("min")?,
@@ -4392,7 +4392,7 @@ pub fn commands() -> Commands {
                     let (input, output) = in_out(a)?;
                     let width = a.number("width")?;
                     if a.is_true("follow") {
-                        let (every, smooth) = (optional_number_flag(a, "every", 0.5)?, optional_number_flag(a, "smooth", 2.0)?);
+                        let (every, smooth) = (look::seconds_between(optional_number_flag(a, "every", 0.5)?)?, optional_number_flag(a, "smooth", 2.0)?);
                         return reframe_follow_to(&input, &output, &string_flag(a, "aspect")?, every, smooth, width);
                     }
                     reframe_to(&input, &output, &string_flag(a, "aspect")?, optional_number_flag(a, "x", 0.5)?, optional_number_flag(a, "y", 0.5)?, width)?;

@@ -466,6 +466,7 @@ pub struct Placed {
     pub id: String,
     pub start: f64,
     pub end: f64,
+    pub under: f64, // seconds it goes on under the next shot's transition
     pub picture: String, // clip, still, footage, image, canvas, html, 3d, color, continued or card
 }
 
@@ -2067,6 +2068,7 @@ pub fn check(folder: &str, engines: &Engines) -> Result<Answer> {
     let time = project.timeline();
     let shots: Vec<Value> = project.film.shots.iter().zip(&time.slots).map(|(shot, slot)| json!({ "shot": shot.id, "start": round(slot.start), "end": round(slot.end), "beat": shot.beat })).collect();
     let mut out = answer(json!({ "counts": counts(&faults), "faults": faults, "length": round(time.length), "shots": shots, "unseen": PLAN_UNSEEN }))?;
+    out.extend(not_read());
     if time.estimated {
         out.insert("estimated".into(), json!("some lines are not spoken yet, so their lengths are guesses"));
     }
@@ -2992,7 +2994,7 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
         Ok(rendered)
     })?;
 
-    let placed: Vec<Placed> = project.film.shots.iter().zip(&time.slots).zip(&compiled.pictures).map(|((shot, slot), picture)| Placed { id: shot.id.clone(), start: round_to(slot.start, 4), end: round_to(slot.end, 4), picture: picture.clone() }).collect();
+    let placed: Vec<Placed> = project.film.shots.iter().zip(&time.slots).zip(&compiled.pictures).map(|((shot, slot), picture)| Placed { id: shot.id.clone(), start: round_to(slot.start, 4), end: round_to(slot.end, 4), under: round_to(slot.under, 4), picture: picture.clone() }).collect();
     let (faults, _) = without_allowed(&project.film, faults);
     let record = Rendered { id, stamp: stamp_of(&output), file: output.clone(), draft, plan: key, length: round(time.length), shots: placed, faults: faults.clone(), at: iso_now(), review: None };
     write_json_file(project.rendered_plan(&record.id), &project.raw)?;
@@ -3269,6 +3271,7 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
     }
     let board = project.board()?;
     let mut out = answer(json!({ "made": made, "board": board }))?;
+    out.extend(not_read());
     if !choose.is_empty() {
         let mut pairs = Vec::new();
         for id in &choose {
@@ -3294,6 +3297,11 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
     }
     out.insert("next".into(), json!(next_step(&project, engines)));
     Ok(out)
+}
+
+// The words in stills, takes and the film are only checked with the reading model: an answer without it says so.
+fn not_read() -> Option<(String, Value)> {
+    look::reading_left_out().map(|why| ("notRead".to_string(), json!(why)))
 }
 
 // What can be measured about a still.
@@ -3676,6 +3684,7 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
         }
     }
     let mut out = answer(json!({ "made": made, "lines": spoken }))?;
+    out.extend(not_read());
     if !faults.is_empty() {
         out.insert("faults".into(), json!(faults));
     }
@@ -3823,7 +3832,7 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
             let words: Vec<String> = shot.texts().into_iter().map(|t| t.words).collect();
             // A plain card holds its words: that is dead time only after DEAD_TIME, as in check.
             let hold = if placed.picture == "color" { Some(shot.hold.unwrap_or(0.0).max(DEAD_TIME)) } else { shot.hold };
-            ReviewShot { id: placed.id.clone(), start: placed.start, end: placed.end, see: shot.see, hold, text: Some(words.join("\n")).filter(|t| !t.is_empty()) }
+            ReviewShot { id: placed.id.clone(), start: placed.start, end: placed.end + placed.under, see: shot.see, hold, text: Some(words.join("\n")).filter(|t| !t.is_empty()) }
         })
         .collect();
     job_progress("film: measuring the cut");

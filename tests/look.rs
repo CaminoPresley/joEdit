@@ -37,6 +37,250 @@ fn sheet_makes_a_labelled_grid_of_frames() {
 }
 
 #[test]
+fn sheet_fills_a_page_and_no_more() {
+    setup();
+    for (name, shape) in [("wide", "1920x1080"), ("upright", "1080x1920")] {
+        let (video, sheet) = (file(&format!("{name}-page.mp4")), file(&format!("{name}-page.png")));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=s={shape}:r=10:d=2"), "-pix_fmt", "yuv420p", &video]);
+        ok(&["look", "sheet", &video, &sheet]);
+        let (width, height) = size(&sheet);
+        assert!(width.max(height) <= 1544 && width.max(height) > 1400, "{name}: {width}x{height}");
+    }
+}
+
+#[test]
+fn sheet_shows_the_frame_of_each_time() {
+    setup();
+    // A new grey every 0.5 s, at 24 frames a second.
+    let steps: Vec<String> = (0..8).map(|n| format!("color=c=0x{0:02x}{0:02x}{0:02x}:s=320x180:r=24:d=0.5[g{n}]", 20 + 30 * n)).collect();
+    let joined: String = (0..8).map(|n| format!("[g{n}]")).collect();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", &format!("{};{joined}concat=n=8:v=1:a=0,format=yuv420p[v]", steps.join(";")), "-map", "[v]", &file("greys.mp4")]);
+    ok(&["look", "strip", &file("greys.mp4"), &file("greys.png"), "--start", "0.02", "--end", "3.52", "--count", "8", "--width", "100"]);
+    let strip = image::open(file("greys.png")).unwrap().to_rgb8();
+    let seen: Vec<u8> = (0..8).map(|n| strip.get_pixel(8 + 108 * n + 50, strip.height() - 50).0[0]).collect();
+    assert!(seen.iter().enumerate().all(|(n, grey)| (i32::from(*grey) - 20 - 30 * n as i32).abs() < 8), "{seen:?}");
+}
+
+// How bright (0 to 255) the middle of each frame of a strip is.
+fn strip_brightness(input: &str, start: f64, end: f64, count: usize, width: usize) -> Vec<u8> {
+    let output = format!("{input}-strip.png");
+    ok(&["look", "strip", input, &output, "--start", &start.to_string(), "--end", &end.to_string(), "--count", &count.to_string(), "--width", &width.to_string()]);
+    let strip = image::open(&output).unwrap().to_rgb8();
+    let middle = (strip.height() - 30) / 2 + 15;
+    let row = (0..count).map(|n| strip.get_pixel((8 + (8 + width) * n + width / 2) as u32, middle).0[1]);
+    row.collect()
+}
+
+#[test]
+fn a_long_video_can_be_looked_at_many_times() {
+    setup();
+    // Twenty minutes with another grey every two seconds, looked at that often.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=64x64:r=2:d=1200,format=gray,geq=lum='30*mod(floor(N/4),7)',format=yuv420p", "-crf", "10", &file("long.mp4")]);
+    let seen = strip_brightness(&file("long.mp4"), 0.0, 1198.0, 600, 16);
+    let wrong: Vec<_> = seen.iter().enumerate().filter(|(n, light)| (i32::from(**light) - 30 * (*n as i32 % 7)).abs() > 8).collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+    // Four minutes of 24 frames a second.
+    let folder = file("long-footage");
+    fs::create_dir_all(&folder).unwrap();
+    let inside = |name: &str| Path::new(&folder).join(name).to_string_lossy().into_owned();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=gray:s=64x64:r=24:d=240", "-pix_fmt", "yuv420p", &inside("four.mp4")]);
+    let watched = ok_json(&["look", "watch", &inside("four.mp4"), "--every", "2", "--output", &file("watched-four")]);
+    assert_eq!(watched["checkedEvery"], 2, "{watched}");
+    if has_model("faces") {
+        ok(&["look", "index", &folder, "--only", "faces"]);
+        let log = logged(&inside("index.json"));
+        assert!(log["four.mp4"].get("error").is_none() && log["four.mp4"]["faces"]["most"] == 0, "{}", log["four.mp4"]);
+    }
+}
+
+#[test]
+fn a_picture_that_starts_after_its_sound_is_seen_when_a_player_shows_it() {
+    setup();
+    // Sound from 0, a picture from 1 s to 4 s, white (a title, when text can be read) from 2 s to 3 s.
+    let late = |picture: &str, name: &str| {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-itsoffset", "1", "-i", &file(picture), "-f", "lavfi", "-i", "sine=f=300:d=4", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", &file(name)]);
+    };
+    let white = "color=black:s=640x360:r=24:d=3,drawbox=c=white:t=fill:enable='between(t,0.99,1.98)'";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", white, "-pix_fmt", "yuv420p", &file("white-later.mp4")]);
+    late("white-later.mp4", "late.mp4");
+    late("white-later.mp4", "late.mkv");
+    for name in ["late.mp4", "late.mkv"] {
+        let late = file(name);
+        let length = look::picture_length(&late);
+        assert!((length - 4.0).abs() < 0.05, "{name}: the picture ends at {length}");
+        let seen = strip_brightness(&late, 0.5, 3.5, 7, 100);
+        assert_eq!(seen.iter().map(|light| *light > 128).collect::<Vec<_>>(), [false, false, false, true, true, false, false], "{name}: {seen:?}");
+        let watched = ok_json(&["look", "watch", &late, "--every", "1", "--output", &file("watched-late")]);
+        assert_eq!(watched["scenes"], serde_json::json!([{ "start": 0, "end": 2 }, { "start": 2, "end": 3 }, { "start": 3, "end": 4 }]), "{name}: {watched}");
+    }
+    if has_model("read") {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x334455:s=960x540", "-frames:v", "1", &file("late-card.png")]);
+        write_text(&file("late-card.png"), &file("late-title.png"), "GRAND OPENING", 100.0, 200.0, 90.0);
+        run_ffmpeg(&[
+            "-loglevel", "error", "-y", "-loop", "1", "-r", "24", "-t", "3", "-i", &file("late-card.png"), "-loop", "1", "-r", "24", "-t", "3", "-i", &file("late-title.png"),
+            "-filter_complex", "[0][1]overlay=enable='between(t,0.99,1.98)'", "-pix_fmt", "yuv420p", &file("title-later.mp4"),
+        ]);
+        late("title-later.mp4", "late-title.mp4");
+        let read = ok_json(&["look", "read", &file("late-title.mp4")]);
+        let watched = ok_json(&["look", "watch", &file("late-title.mp4"), "--every", "1", "--output", &file("watched-late-title")]);
+        for text in [&read["texts"][0], &watched["text"][0]] {
+            assert_eq!([&text["text"], &text["start"], &text["end"]], [&serde_json::json!("GRAND OPENING"), &serde_json::json!(2), &serde_json::json!(3)], "{read} {watched}");
+        }
+    }
+}
+
+#[test]
+fn frames_of_a_video_with_uneven_times_are_found_by_their_own_times() {
+    setup();
+    // 13 black frames over 4 s, but the one from 0.5 s to 0.6 s is white.
+    let times = "if(lt(N,1),0,if(lt(N,2),350,if(lt(N,3),500,600+(N-3)*340)))";
+    let frames = format!("color=black:s=320x180:r=10:d=1.3,drawbox=c=white:t=fill:enable='eq(n,2)',settb=1/1000,setpts='{times}'");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", &frames, "-fps_mode", "vfr", "-enc_time_base", "1/1000", "-video_track_timescale", "1000", "-pix_fmt", "yuv420p",
+        &file("uneven.mp4"),
+    ]);
+    let seen = strip_brightness(&file("uneven.mp4"), 0.1, 1.0, 10, 100);
+    assert_eq!(seen.iter().map(|light| *light > 128).collect::<Vec<_>>(), [false, false, false, false, true, false, false, false, false, false], "{seen:?}");
+}
+
+#[test]
+fn a_video_that_does_not_say_how_long_it_is_is_looked_at_to_its_end() {
+    setup();
+    // As a live recording leaves it: 16 s without a length anywhere.
+    let live = |name: &str, seconds: u32| {
+        let source = format!("testsrc2=s=320x180:r=24:d={seconds}");
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source, "-pix_fmt", "yuv420p", "-f", "matroska", "-live", "1", &file(name)]);
+        file(name)
+    };
+    let video = live("live.mkv", 16);
+    let length = look::picture_length(&video);
+    assert!((length - 16.0).abs() < 0.05, "{length}");
+    let sheet = ok_json(&["look", "sheet", &video, &file("live.png"), "--count", "4"]);
+    assert_eq!(sheet["times"], serde_json::json!([2, 6, 10, 14]), "{sheet}");
+    let watched = ok_json(&["look", "watch", &live("live-short.mkv", 3), "--output", &file("watched-live")]);
+    assert_eq!([&watched["duration"], &watched["scenes"][0]["end"]], [3, 3], "{watched}");
+    if has_model("faces") {
+        assert_eq!(ok_json(&["look", "faces", &video, "--every", "6"])["checked"], 3);
+    }
+    if has_model("read") {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=0x334455:s=960x540", "-frames:v", "1", &file("live-card.png")]);
+        write_text(&file("live-card.png"), &file("live-title.png"), "GRAND OPENING", 100.0, 200.0, 90.0);
+        run_ffmpeg(&["-loglevel", "error", "-y", "-loop", "1", "-r", "24", "-t", "2", "-i", &file("live-title.png"), "-pix_fmt", "yuv420p", "-f", "matroska", "-live", "1", &file("live-title.mkv")]);
+        let text = ok_json(&["look", "read", &file("live-title.mkv")])["texts"][0].clone();
+        assert_eq!([&text["start"], &text["end"]], [0, 2], "{text}");
+    }
+}
+
+#[test]
+fn footage_that_is_odd_in_two_ways_is_seen_as_a_player_shows_it() {
+    setup();
+    // A second of red, one of green in a smaller size and one of blue in the first size, in one stream.
+    let mut joined = Vec::new();
+    for (color, size) in [("red", "640x360"), ("lime", "320x240"), ("blue", "640x360")] {
+        let part = file("odd-part.hevc");
+        run_ffmpeg(&[
+            "-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color={color}:s={size}:r=25:d=1"), "-pix_fmt", "yuv420p", "-c:v", "libx265", "-preset", "ultrafast",
+            "-x265-params", "log-level=error", "-bf", "0", "-f", "hevc", &part,
+        ]);
+        joined.extend(fs::read(&part).unwrap());
+    }
+    fs::write(file("odd-joined.hevc"), joined).unwrap();
+    let times = "setts=pts=N/25/TB:dts=N/25/TB:duration=1/25/TB";
+    let sizes = file("odd-sizes.mp4");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "hevc", "-framerate", "25", "-i", &file("odd-joined.hevc"), "-c", "copy", "-bsf:v", times, &sizes]);
+    // Its picture is turned on its side, starts a second after the sound, and the file does not say how long it is.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-display_rotation", "90", "-i", &sizes, "-c", "copy", &file("odd-turned.mp4")]);
+    let late = ["-loglevel", "error", "-y", "-itsoffset", "1", "-display_rotation", "90", "-i", &sizes, "-f", "lavfi", "-i", "sine=f=300:d=4", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac"];
+    run_ffmpeg(&[&late[..], &[&file("odd-late.mp4")]].concat());
+    run_ffmpeg(&[&late[..], &["-f", "matroska", "-live", "1", &file("odd-late-live.mkv")]].concat());
+    let colors = |input: &str, times: &[f64]| -> Vec<&str> {
+        let output = format!("{input}.png");
+        let color = |time: &f64| {
+            ok(&["look", "strip", input, &output, "--start", &time.to_string(), "--end", &(time + 0.01).to_string(), "--count", "2", "--width", "100"]);
+            let strip = image::open(&output).unwrap().to_rgb8();
+            let [r, g, b] = strip.get_pixel(58, (strip.height() - 30) / 2 + 15).0;
+            ["red", "lime", "blue"][[r, g, b].iter().enumerate().max_by_key(|(_, light)| **light).unwrap().0]
+        };
+        times.iter().map(color).collect()
+    };
+    for (name, late, turned) in [("odd-sizes.mp4", 0.0, false), ("odd-turned.mp4", 0.0, true), ("odd-late.mp4", 1.0, true), ("odd-late-live.mkv", 1.0, true)] {
+        let input = file(name);
+        let length = look::picture_length(&input);
+        assert!((length - 3.0 - late).abs() < 0.05, "{name}: {length}");
+        let at = [0.2, late + 0.8, late + 1.2, late + 1.8, late + 2.2, late + 2.9];
+        assert_eq!(colors(&input, &at), ["red", "red", "lime", "lime", "blue", "blue"], "{name}");
+        let watched = ok_json(&["look", "watch", &input, "--count", "4", "--output", &file("watched-odd")]);
+        let cuts: Vec<f64> = watched["scenes"].as_array().unwrap().iter().skip(1).map(|scene| scene["start"].as_f64().unwrap() - late).collect();
+        assert!(cuts.len() == 2 && (cuts[0] - 1.0).abs() < 0.05 && (cuts[1] - 2.0).abs() < 0.05, "{name}: {watched}");
+        assert!(watched.get("warnings").is_none(), "{name}: {watched}");
+        let (width, height) = (watched["width"].as_u64().unwrap(), watched["height"].as_u64().unwrap());
+        assert_eq!((width, height), if turned { (360, 640) } else { (640, 360) }, "{name}");
+        // Its frames stand upright, 100 px wide.
+        let strip = size(&format!("{input}.png"));
+        assert_eq!(strip.1 > 170, turned, "{name}: {strip:?}");
+    }
+}
+
+#[test]
+fn a_file_that_is_cut_off_is_looked_at_to_its_real_end() {
+    setup();
+    // Twelve seconds in greys that change each second, the picture a second after the sound. Then only its first part.
+    let (whole, sound) = (file("cut-whole.mp4"), ["-f", "lavfi", "-i", "sine=f=300:d=13"]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:s=320x180:r=24:d=12,format=gray,geq=lum='30*mod(floor(N/24),7)+random(1)*8',format=yuv420p", "-g", "24", &whole]);
+    let late = [&["-loglevel", "error", "-y", "-itsoffset", "1", "-i", &whole][..], &sound, &["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart"]].concat();
+    for kind in ["mp4", "mkv"] {
+        let (healthy, cut) = (file(&format!("cut-healthy.{kind}")), file(&format!("cut-off.{kind}")));
+        run_ffmpeg(&[&late[..], &[&healthy]].concat());
+        assert!((look::picture_length(&healthy) - 13.0).abs() < 0.05, "{kind}");
+        assert!(ok_json(&["look", "scenes", &healthy]).get("warnings").is_none(), "{kind}");
+        let bytes = fs::read(&healthy).unwrap();
+        fs::write(&cut, &bytes[..bytes.len() * 6 / 10]).unwrap();
+        let length = look::picture_length(&cut);
+        assert!((4.0..11.0).contains(&length), "{kind}: {length}");
+        let watched = ok_json(&["look", "watch", &cut, "--count", "4", "--output", &file("watched-cut")]);
+        assert!((watched["scenes"].as_array().unwrap().last().unwrap()["end"].as_f64().unwrap() - length).abs() < 0.02, "{kind}: {length} {watched}");
+        assert!(watched["sheetTimes"][3].as_f64().unwrap() < length, "{kind}: {watched}");
+        // The picture that is there, at its own times.
+        let last = length - 0.5;
+        let seen = strip_brightness(&cut, last - 3.0, last, 4, 100);
+        let wanted = (0..4).map(|n| 30 * ((last - 3.0 + f64::from(n) - 1.0) as i32 % 7) + 4);
+        assert!(seen.iter().zip(wanted).all(|(light, wanted)| (i32::from(*light) - wanted).abs() < 10), "{kind}: {seen:?} up to {last}");
+        for command in [vec!["look", "scenes", &cut], vec!["look", "sheet", &cut, &file("cut-sheet.png")]] {
+            for answer in [&watched, &ok_json(&command)] {
+                assert!(answer["warnings"][0].as_str().is_some_and(|text| text.contains("cut off after")), "{kind}, {command:?}: {answer}");
+            }
+        }
+    }
+}
+
+#[test]
+fn seconds_between_checks_are_a_number_above_zero() {
+    setup();
+    fs::create_dir_all(file("every")).unwrap();
+    fs::copy(file("silent.mp4"), Path::new(&file("every")).join("silent.mp4")).unwrap();
+    let (video, folder, out) = (file("silent.mp4"), file("every"), file("every.json"));
+    let mut commands = vec![vec!["look", "watch", &video]];
+    commands.extend([("objects", "objects"), ("faces", "faces"), ("read", "read")].iter().filter(|(_, model)| has_model(model)).map(|(command, _)| vec!["look", *command, &video]));
+    if has_model("faces") {
+        commands.push(vec!["look", "index", &folder, "--only", "faces"]);
+        commands.push(vec!["video", "blur-faces", &video, &out]);
+    }
+    if has_model("objects") {
+        commands.push(vec!["look", "track", &video, &out]);
+        commands.push(vec!["video", "reframe", &video, &out, "--aspect", "9:16", "--follow"]);
+    }
+    if has_model("vision") {
+        commands.push(vec!["look", "find", &video, "--query", "a dog"]);
+    }
+    for command in &commands {
+        for every in ["--every=0", "--every=-1", "--every=inf", "--every=nan"] {
+            let run = cli(&[command.as_slice(), &[every]].concat());
+            assert!(run.code == 1 && run.stderr.contains("--every") && !run.stderr.contains("panicked"), "{command:?} {every}: {} {}", run.stdout, run.stderr);
+        }
+    }
+}
+
+#[test]
 fn sheet_explains_that_sound_files_have_no_picture() {
     setup();
     let result = cli(&["look", "sheet", &file("sound.mp3"), &file("x.png")]);
@@ -152,6 +396,166 @@ fn scenes_finds_the_cut_between_two_clips() {
 }
 
 #[test]
+fn scenes_finds_a_dissolve_and_no_cut_in_a_flash() {
+    setup();
+    let film = |name: &str, graph: &str| {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", graph, "-map", "[v]", "-pix_fmt", "yuv420p", &file(name)]);
+        ok_json(&["look", "scenes", &file(name)])["cuts"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect::<Vec<f64>>()
+    };
+    let dissolve = film("dissolve.mp4", &format!("{MOVING},settb=1/24[a];{OTHER},settb=1/24[b];[a][b]xfade=transition=fade:duration=0.5:offset=2.5[v]"));
+    assert!(dissolve.len() == 1 && (2.4..3.1).contains(&dissolve[0]), "{dissolve:?}");
+    let flash = film("flash.mp4", &format!("{MOVING},drawbox=color=white:t=fill:enable='between(n,36,37)'[v]"));
+    assert!(flash.is_empty(), "{flash:?}");
+}
+
+#[test]
+fn a_quick_zoom_is_no_cut() {
+    setup();
+    // One picture: a second still, half a second in which it gets 2.5 times as big, and a second still.
+    let part = "clip((on/30-1)/0.5\\,0\\,1)";
+    let zoom = format!("zoompan=z='pow(2.5\\,{part}*{part}*(3-2*{part}))':x='(iw-iw/zoom)*0.4':y='(ih-ih/zoom)*0.6':d=75:s=640x360:fps=30,format=yuv420p");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080", "-frames:v", "1", &file("zoom.png")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("zoom.png"), "-vf", &zoom, &file("zoom.mp4")]);
+    let found = ok_json(&["look", "scenes", &file("zoom.mp4")]);
+    assert_eq!(found["count"], 0, "{found}");
+}
+
+// The cuts of a film made by an ffmpeg graph that ends in [v].
+fn cuts_of(name: &str, graph: &str) -> Vec<f64> {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", graph, "-map", "[v]", "-pix_fmt", "yuv420p", &file(name)]);
+    look::scenes(&file(name), 0.3).unwrap().cuts
+}
+
+#[test]
+fn a_fast_pan_is_no_cut() {
+    setup();
+    // The camera swings over one wide picture in 0.8 s, 2.3 times the width of the frame: to the right, to the left, and
+    // down with a shaking hand.
+    let part = "clip((t-0.6)/0.8,0,1)";
+    let shaking = format!("crop=320:180:x='100+3*sin(t*37)':y='420*{part}+3*sin(t*41)'");
+    for (name, crop) in [
+        ("pan-right", format!("crop=320:180:x='740*{part}':y=200")),
+        ("pan-left", format!("crop=320:180:x='740*(1-{part})':y=200")),
+        ("pan-down", shaking),
+    ] {
+        let clip = format!("{name}.mp4");
+        assert!(cuts_of(&clip, &format!("mandelbrot=s=1060x610:r=25,trim=start_frame=30:end_frame=31,loop=49:1,setpts=N/25/TB,{}[v]", crop.replace(',', "\\,"))).is_empty(), "{name}");
+        let take = ok_json(&["look", "take", &file(&clip), "--output", &file(name)]);
+        assert!(!codes(&take).iter().any(|code| code.contains("unasked-cut")), "{take}");
+    }
+}
+
+#[test]
+fn a_jump_in_a_moving_shot_is_a_cut() {
+    // A pan that leaves out five frames, and one that is suddenly a quarter closer.
+    let jump = file("jump-in-pan.mp4");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=768x432:r=30:d=3",
+        "-vf", "crop=384:216:'30+8*clip(n-20,0,23)':108,select='not(between(n,30,34))',setpts=N/(30*TB)", "-frames:v", "60", "-pix_fmt", "yuv420p", "-crf", "15", &jump,
+    ]);
+    assert_eq!(look::scenes(&jump, 0.3).unwrap().cuts, [1.0]);
+    let punch = file("punch-in-pan.mp4");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-filter_complex",
+        "mandelbrot=s=1280x720:r=30,trim=start_frame=30:end_frame=31,loop=59:1,setpts=N/30/TB,split[a][b];[a]crop=480:270:'60+6*n':200,trim=end_frame=30[wide];[b]crop=384:216:'108+6*n':227,scale=480:270,trim=start_frame=30,setpts=PTS-STARTPTS[close];[wide][close]concat",
+        "-pix_fmt", "yuv420p", "-crf", "15", &punch,
+    ]);
+    assert_eq!(look::scenes(&punch, 0.3).unwrap().cuts, [1.0]);
+}
+
+#[test]
+fn light_that_comes_on_and_stays_is_a_cut_and_a_flash_is_none() {
+    let filmed = |name: &str, lit: &str| {
+        let film = file(name);
+        let filter = format!("loop=loop=-1:size=1:start=0,format=gray,{lit},format=yuv420p");
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=384x216:r=30:d=2", "-vf", &filter, "-t", "2", "-crf", "14", &film]);
+        look::scenes(&film, 0.3).unwrap().cuts
+    };
+    assert_eq!(filmed("light-on.mp4", "lutyuv=y='(val-16)*0.2+16':enable='lt(t,1)',drawbox=x=30:y=100:w=32:h=20:c=white:t=fill:enable='gte(t,1)'"), [1.0]);
+    assert!(filmed("light-flash.mp4", "lutyuv=y='val*0.3+165':enable='between(t,1,1.09)'").is_empty());
+}
+
+#[test]
+fn a_fast_zoom_out_is_no_cut_at_any_frame_rate() {
+    if !Path::new(ZEBRA).exists() {
+        return skip("macOS sample photo missing");
+    }
+    for rate in [30, 50, 60, 120] {
+        let film = file(&format!("zoom-out-{rate}.mp4"));
+        let zoom = format!("scale=1536:864,zoompan=z='1+0.85*max(0,1-abs(on/{rate}-1.2)/0.7)':d={}:s=384x216:fps={rate},format=yuv420p", rate * 3);
+        run_ffmpeg(&["-loglevel", "error", "-y", "-i", ZEBRA, "-vf", &zoom, &film]);
+        let cuts = look::scenes(&film, 0.3).unwrap().cuts;
+        assert!(cuts.is_empty(), "{rate} fps: {cuts:?}");
+        let take = ok_json(&["look", "take", &film, "--output", &file(&format!("zoom-out-{rate}"))]);
+        assert!(!take["faults"].to_string().contains("unasked-cut"), "{rate} fps: {take}");
+    }
+}
+
+#[test]
+fn a_fade_to_black_or_from_it_is_one_cut() {
+    setup();
+    // The camera moves on while the picture fades: new pictures in every frame, or each one shown twice.
+    for (fps, pictures, seconds) in [(50, 50, 0.75), (60, 60, 0.75), (50, 25, 0.5), (60, 30, 0.5)] {
+        for fade in ["in", "out"] {
+            let graph = format!("mandelbrot=s=1060x610:r={pictures},trim=start_frame=30:end_frame=31,loop=149:1,setpts=N/{pictures}/TB,crop=320:180:x='100+60*t':y=200,fade={fade}:st=0.65:d={seconds},fps={fps},trim=duration=2[v]");
+            let name = format!("fade-{fade}-{fps}-{pictures}.mp4");
+            let cuts = cuts_of(&name, &graph);
+            assert!(cuts.len() <= 1, "{name}: {cuts:?}");
+        }
+    }
+}
+
+#[test]
+fn a_card_of_five_frames_keeps_both_cuts_at_60_fps() {
+    setup();
+    for fps in [25, 50, 60, 120] {
+        let frames = if fps == 120 { 10 } else { 5 };
+        let card = f64::from(frames) / f64::from(fps);
+        let graph = format!("testsrc2=s=320x180:r={fps}:d=1[a];color=blue:s=320x180:r={fps}:d={card}[b];smptebars=s=320x180:r={fps}:d=1[c];[a][b][c]concat=n=3[v]");
+        assert_eq!(cuts_of(&format!("card-{fps}.mp4"), &graph), [1.0, ((1.0 + card) * 100.0).round() / 100.0], "{fps} fps");
+    }
+}
+
+#[test]
+fn a_zoom_later_on_does_not_swallow_a_dissolve() {
+    setup();
+    // Two dissolves close together, and later a hard cut to a picture that is zoomed into.
+    let pair = "testsrc2=s=320x180:r=25:d=1.2[a];smptebars=s=320x180:r=25:d=0.56[b];testsrc2=s=320x180:r=25:d=4,hflip[c];\
+        [a][b]xfade=duration=0.2:offset=1[x];[x][c]xfade=duration=0.2:offset=1.36,format=yuv420p[p]";
+    let zoom = "testsrc2=s=1920x1080:d=0.04,zoompan=z='1+clip(on-15,0,12)*0.1':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=50:s=320x180:fps=25[z]";
+    assert_eq!(cuts_of("dissolves-zoom.mp4", &format!("{pair};{zoom};[p][z]concat[v]")), [1.12, 1.48, 5.36]);
+}
+
+#[test]
+fn scenes_keeps_both_cuts_around_a_short_card() {
+    setup();
+    // Blue for 0.28 s: a player shows it as a picture of its own, not as the middle of a transition.
+    let color = |name: &str, seconds: f64| format!("color=c={name}:s=320x180:r=25:d={seconds}");
+    let film = |name: &str, graph: &str| {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", graph, "-map", "[v]", "-pix_fmt", "yuv420p", &file(name)]);
+        look::scenes(&file(name), 0.3).unwrap().cuts
+    };
+    let join = |colors: &[(&str, f64)]| {
+        let sources: Vec<String> = colors.iter().enumerate().map(|(n, (name, seconds))| format!("{}[p{n}]", color(name, *seconds))).collect();
+        let names: String = (0..colors.len()).map(|n| format!("[p{n}]")).collect();
+        format!("{};{names}concat=n={}[v]", sources.join(";"), colors.len())
+    };
+    assert_eq!(film("short-card.mp4", &join(&[("red", 1.0), ("blue", 0.28), ("yellow", 1.0)])), [1.0, 1.28]);
+    // Four pictures a second, for a while.
+    let fast: Vec<(&str, f64)> = ["red", "blue", "yellow", "green", "white", "purple", "orange", "navy"].into_iter().map(|name| (name, 0.24)).collect();
+    let cuts = film("fast-cards.mp4", &join(&fast));
+    assert_eq!(cuts, (1..8).map(|n| f64::from(n) * 0.24).map(|t| (t * 100.0).round() / 100.0).collect::<Vec<_>>());
+    // A short shot that drifts over sand: every frame is another one, and it is still a shot.
+    let grain = "color=gray:s=320x180:r=25:d=0.32,noise=alls=100,scale=80:-2:flags=neighbor,scale=320:180:flags=neighbor,scroll=h=0.004";
+    let grainy = format!("smptebars=s=320x180:r=25:d=1[a];{grain}[b];testsrc2=s=320x180:r=25:d=1[c];[a][b][c]concat=n=3[v]");
+    assert_eq!(film("short-grain.mp4", &grainy), [1.0, 1.32]);
+    // A fade through black is still one change of shot.
+    let faded = "testsrc2=s=320x180:r=25:d=1.5,fade=out:st=1.3:d=0.2[a];smptebars=s=320x180:r=25:d=1.5,fade=in:d=0.2[b];[a][b]concat[v]";
+    let cuts = film("through-black.mp4", faded);
+    assert!(cuts.len() == 1 && (cuts[0] - 1.5).abs() < 0.3, "{cuts:?}");
+}
+
+#[test]
 fn compare_same_picture_scores_0_different_pictures_more() {
     setup();
     // A mirrored copy (made with ffmpeg here; `picture flip` belongs to the picture area).
@@ -206,6 +610,78 @@ fn find_locates_the_moment_that_matches_a_description() {
 }
 
 #[test]
+fn find_sees_pictures_that_swapped_names_and_videos_of_one_frame() {
+    if !has_model("vision") {
+        return skip("vision model not installed");
+    }
+    let folder = file("swap");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let at = |name: &str| format!("{folder}/{name}");
+    paint(&at("a.png"), 320, 240, |x, y| if in_circle(x, y, 160.0, 120.0, 80.0) { RED } else { WHITE });
+    paint(&at("b.png"), 320, 240, |_, _| [22, 163, 74, 255]);
+    let best = || ok_json(&["look", "find", &folder, "--query", "a red ball", "--top", "1"])["matches"][0]["file"].as_str().unwrap().to_string();
+    assert!(best().ends_with("a.png"));
+    fs::rename(at("a.png"), at("c.png")).unwrap();
+    fs::rename(at("b.png"), at("a.png")).unwrap();
+    fs::rename(at("c.png"), at("b.png")).unwrap();
+    assert!(best().ends_with("b.png"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at("b.png"), "-frames:v", "1", "-pix_fmt", "yuv420p", &file("one-frame.mp4")]);
+    let one = ok_json(&["look", "find", &file("one-frame.mp4"), "--query", "a red ball"]);
+    assert_eq!(one["matches"].as_array().unwrap().len(), 1, "{one}");
+    assert!(one["matches"][0]["end"].as_f64().unwrap() <= 0.05, "{one}");
+    // Another video under the same name, with the same time but another size.
+    let film = |name: &str, picture: &str| run_ffmpeg(&["-loglevel", "error", "-y", "-loop", "1", "-i", picture, "-t", "1", "-r", "10", "-pix_fmt", "yuv420p", &file(name)]);
+    let score = || ok_json(&["look", "find", &file("same-time.mp4"), "--query", "a red ball"])["matches"][0]["score"].as_f64().unwrap();
+    film("same-time.mp4", &at("a.png"));
+    let time = fs::metadata(file("same-time.mp4")).unwrap().modified().unwrap();
+    let green = score();
+    film("same-time.mp4", &at("b.png"));
+    fs::File::options().write(true).open(file("same-time.mp4")).unwrap().set_modified(time).unwrap();
+    assert!(score() > green + 0.02, "{green}");
+}
+
+#[test]
+fn one_thing_is_one_find() {
+    if !has_model("objects") || !Path::new(ZEBRA).exists() {
+        return skip("objects model or macOS sample photo missing");
+    }
+    // Looked at this closely, the model guesses the same zebra many times.
+    let found = ok_json(&["look", "objects", ZEBRA, "--min", "0.1"]);
+    let things: Vec<look::Thing> = serde_json::from_value(found["things"].clone()).unwrap();
+    for (n, a) in things.iter().enumerate() {
+        for b in things[..n].iter().filter(|b| b.label == a.label) {
+            let side = |from: f64, long: f64, other: f64, wide: f64| ((from + long).min(other + wide) - from.max(other)).max(0.0);
+            let shared = side(a.x, a.width, b.x, b.width) * side(a.y, a.height, b.y, b.height);
+            assert!(shared < 0.7 * (a.width * a.height + b.width * b.height - shared), "{a:?} and {b:?}");
+        }
+    }
+    assert_eq!(things[0].label, "zebra");
+}
+
+#[test]
+fn a_blurred_shop_window_is_no_face() {
+    if !has_model("faces") {
+        return skip("faces model not installed");
+    }
+    // Blurred colors in a big picture. Up close the faces model takes them for a face; in the whole picture it sees none.
+    let boxed = |x: u32, y: u32, wide: f64, from: f64, to: f64| (f64::from(x) - 1200.0).abs() < wide && (from..to).contains(&(f64::from(y) - 500.0));
+    paint(&file("window-sharp.png"), 1920, 1080, |x, y| {
+        let (across, down) = ((f64::from(x) - 1200.0) / 31.05, (f64::from(y) - 459.3) / 24.4);
+        match () {
+            () if boxed(x, y, 34.5, 23.25, 69.75) => [104, 204, 50, 255],
+            () if boxed(x, y, 17.25, -23.25, 23.25) => [171, 101, 36, 255],
+            () if across * across + down * down < 1.0 => [11, 126, 14, 255],
+            () if boxed(x, y, 105.0, -105.0, 105.0) => [211, 162, 145, 255],
+            () => [40, 40, 46, 255],
+        }
+    });
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("window-sharp.png"), "-vf", "format=gbrp,gblur=sigma=10", &file("window.png")]);
+    let found = ok_json(&["look", "faces", &file("window.png")]);
+    assert_eq!(found["count"], 0, "{found}");
+}
+
+#[test]
 fn objects_finds_and_boxes_things_in_a_photo() {
     if !has_model("objects") || !Path::new(ZEBRA).exists() {
         return skip("objects model or macOS sample photo missing");
@@ -235,6 +711,11 @@ fn read_finds_the_text_in_a_picture_and_when_text_shows_in_a_video() {
     let line = &result["lines"][0];
     assert!((line["x"].as_f64().unwrap() - 100.0).abs() < 15.0 && (line["y"].as_f64().unwrap() - 160.0).abs() < 30.0, "{}", result["lines"]);
     assert!(Path::new(&file("sign-boxes.png")).exists());
+    // Small letters and spaces come through, and a picture without text has none.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "mandelbrot=s=1280x720", "-frames:v", "1", &file("no-words.png")]);
+    assert_eq!(ok_json(&["look", "read", &file("no-words.png")])["text"], "");
+    write_text(&file("no-words.png"), &file("some-words.png"), "Open every day of the week", 80.0, 600.0, 36.0);
+    assert_eq!(ok_json(&["look", "read", &file("some-words.png")])["text"], "Open every day of the week");
     // A video: the sign for 2 s, then a second line joins it for 2 s.
     write_text(&file("sign.png"), &file("sign2.png"), "THANKS FOR COMING", 100.0, 450.0, 70.0);
     run_ffmpeg(&[
@@ -342,6 +823,119 @@ fn index_without_the_listening_parts_logs_a_folder_and_reuses_unchanged_files() 
 }
 
 #[test]
+fn the_index_is_replaced_in_one_step() {
+    let folder = footage("footage-step");
+    let index = format!("{folder}/index.json");
+    ok(&["look", "index", &folder, "--only", "colors"]);
+    // A second name for the old file: writing into it would change both, a new file in its place does not.
+    let old = file("old-index.json");
+    let _ = fs::remove_file(&old);
+    fs::hard_link(&index, &old).unwrap();
+    let before = fs::read_to_string(&old).unwrap();
+    ok(&["look", "index", &folder, "--only", "cuts"]);
+    assert_eq!(fs::read_to_string(&old).unwrap(), before);
+    assert_ne!(fs::read_to_string(&index).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_index_keeps_its_permissions_and_its_link_and_a_read_only_one_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = footage("footage-kept");
+    let index = format!("{folder}/index.json");
+    let real = file("kept-elsewhere.json");
+    let mode = |path: &str| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let allow = |mode: u32| fs::set_permissions(&real, fs::Permissions::from_mode(mode)).unwrap();
+    let _ = fs::remove_file(&index);
+    if Path::new(&real).exists() {
+        allow(0o600);
+    }
+    fs::write(&real, "{}").unwrap();
+    allow(0o600);
+    std::os::unix::fs::symlink(&real, &index).unwrap();
+    ok(&["look", "index", &folder, "--only", "colors"]);
+    assert!(fs::symlink_metadata(&index).unwrap().file_type().is_symlink());
+    assert!(fs::read_to_string(&real).unwrap().contains("clip.mp4"));
+    assert_eq!(mode(&real), 0o600);
+    let before = fs::read_to_string(&real).unwrap();
+    allow(0o444);
+    let refused = cli(&["look", "index", &folder, "--only", "cuts"]);
+    assert!(refused.code == 1 && refused.stderr.contains("read-only"), "{}", refused.stderr);
+    assert_eq!((fs::read_to_string(&real).unwrap(), mode(&real)), (before.clone(), 0o444));
+    // Others may write it, its owner may not.
+    allow(0o464);
+    let refused = cli(&["look", "index", &folder, "--only", "cuts"]);
+    assert!(refused.code == 1 && refused.stderr.contains("read-only"), "{}", refused.stderr);
+    assert_eq!((fs::read_to_string(&real).unwrap(), mode(&real)), (before.clone(), 0o464));
+    // An access list can forbid it too.
+    #[cfg(target_os = "macos")]
+    {
+        allow(0o600);
+        let change = |how: &str| assert!(std::process::Command::new("chmod").args([how, "everyone deny write", &real]).status().unwrap().success());
+        change("+a");
+        let refused = cli(&["look", "index", &folder, "--only", "cuts"]);
+        let after = fs::read_to_string(&real).unwrap();
+        change("-a");
+        assert!(refused.code == 1 && refused.stderr.contains("read-only") && after == before, "{}", refused.stderr);
+    }
+}
+
+#[test]
+fn index_looks_again_when_it_would_answer_in_another_way() {
+    let folder = footage("footage-old");
+    let index = format!("{folder}/index.json");
+    let run = || ok_json(&["look", "index", &folder, "--only", "cuts,colors"]);
+    run();
+    let good: serde_json::Value = serde_json::from_str(&fs::read_to_string(&index).unwrap()).unwrap();
+    // As joEdit 4.0 saved it (it did not say what it was made with), as other models made it, and with a file that failed.
+    let changes = [("madeWith", None), ("madeWith", Some("look 1, some/model@1")), ("error", Some("ffmpeg stopped"))];
+    for (key, value) in changes {
+        let mut old = good.clone();
+        old["files"]["clip.mp4"][key] = serde_json::json!(value);
+        fs::write(&index, old.to_string()).unwrap();
+        let again = run();
+        assert_eq!([&again["looked"], &again["reused"]], [1, 1], "{key} {value:?}: {again}");
+        assert!(logged(&index)["clip.mp4"].get("error").is_none());
+    }
+    // A part whose model is added later is looked at then.
+    if has_model("faces") {
+        let home = fake_home_with_ffmpeg("index-home");
+        let faces = |home: &Path| {
+            let run = cli_in(home, home, &["look", "index", &folder, "--only", "faces", "--output", &file("faces-index.json")], &[]);
+            serde_json::from_str::<serde_json::Value>(run.stdout.trim()).unwrap_or_else(|_| panic!("{}", run.stderr))
+        };
+        assert_eq!(faces(&home)["looked"], 2);
+        assert_eq!(faces(&home)["reused"], 2);
+        assert_eq!(faces(&lib())["looked"], 2, "the faces model is here now");
+        assert!(logged(&file("faces-index.json"))["clip.mp4"]["faces"]["most"].is_u64());
+    }
+}
+
+#[test]
+fn answers_without_the_reading_model_say_so_and_how_to_add_it() {
+    let folder = footage("footage-unread");
+    let clip = format!("{folder}/clip.mp4");
+    let home = fake_home_with_ffmpeg("no-reading");
+    let run = |args: &[&str]| cli_in(&home, &home, args, &[]);
+    let refused = run(&["look", "read", &clip]);
+    assert!(refused.code == 1 && refused.stderr.contains("joedit install read") && !refused.stderr.contains("delete"), "{}", refused.stderr);
+    // An install from before 4.1 has a reading model that is not used any more.
+    let old = home.join(".models").join("onnx-community").join("Florence-2-base-ft");
+    fs::create_dir_all(&old).unwrap();
+    let says = |answer: String| assert!(answer.contains("joedit install read") && answer.contains("you can delete") && answer.contains("Florence-2-base-ft"), "{answer}");
+    says(run(&["look", "read", &clip]).stderr);
+    let answer = |args: &[&str], key: &str| {
+        let run = run(args);
+        let answer: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap_or_else(|_| panic!("{args:?}: {}", run.stderr));
+        answer[key].to_string()
+    };
+    says(answer(&["look", "watch", &clip], "notUsed"));
+    says(answer(&["look", "index", &folder], "notUsed"));
+    says(answer(&["look", "review", &clip, "--output", &file("unread-review")], "unseen"));
+    says(answer(&["look", "take", &clip], "unseen"));
+}
+
+#[test]
 fn objects_and_track_follow_a_thing_moving_through_a_video() {
     if !has_model("objects") || !Path::new(ZEBRA).exists() {
         return skip("objects model or macOS sample photo missing");
@@ -368,6 +962,40 @@ fn objects_and_track_follow_a_thing_moving_through_a_video() {
 }
 
 #[test]
+fn track_goes_on_with_a_thing_that_comes_back_while_something_else_looks_a_bit_like_it() {
+    if !has_model("objects") || !Path::new(ZEBRA).exists() {
+        return skip("objects model or macOS sample photo missing");
+    }
+    // A zebra that leaves a faint shadow of itself behind (the model is less sure of it) and comes back on the right,
+    // in green light at first, while the shadow is still there.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=25:d=4", "-i", ZEBRA,
+        "-filter_complex", "[1]scale=220:220,format=rgba,split=4[a][b][c][d];[b]colorchannelmixer=aa=0.03[shadow];[c]colorchannelmixer=rr=0.3:bb=0.3[green];\
+         [0][a]overlay=20:70:enable='lt(t,0.9)'[1a];[1a][shadow]overlay=20:70:enable='between(t,0.9,1.6)'[2a];\
+         [2a][green]overlay=300:70:enable='between(t,1.4,1.6)'[3a];[3a][d]overlay=300:70:enable='gt(t,1.6)',format=yuv420p", &file("zebra-back.mp4"),
+    ]);
+    let result = ok_json(&["look", "track", &file("zebra-back.mp4"), &file("zebra-back.json"), "--what", "zebra", "--every", "0.25", "--min", "0.9"]);
+    assert!(result["start"] == 0 && result["others"] == 0 && result["coverage"].as_f64().unwrap() > 0.9, "{result}");
+}
+
+#[test]
+fn what_is_seen_ends_with_the_film() {
+    if !has_model("objects") || !Path::new(ZEBRA).exists() {
+        return skip("objects model or macOS sample photo missing");
+    }
+    // 2.6 s, and the zebra comes in the last second: seen in the checks at 2 and 2.5 s only.
+    let clip = file("zebra-late.mp4");
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=25:d=2.6", "-i", ZEBRA,
+        "-filter_complex", "[1]scale=220:220[z];[0][z]overlay=x=200:y=70:enable='gte(t,1.8)'", "-pix_fmt", "yuv420p", &clip,
+    ]);
+    let moments = |things: &serde_json::Value| -> Vec<[f64; 2]> { serde_json::from_value(things.as_array().unwrap().iter().find(|s| s["label"] == "zebra").unwrap_or_else(|| panic!("{things}"))["moments"].clone()).unwrap() };
+    assert_eq!(moments(&ok_json(&["look", "objects", &clip, "--every", "0.5"])["seen"]), [[2.0, 2.6]]);
+    let watched = ok_json(&["look", "watch", &clip, "--every", "0.5", "--output", &file("zebra-late")]);
+    assert_eq!(moments(&watched["objects"]), [[2.0, 2.6]]);
+}
+
+#[test]
 fn faces_finds_faces_and_blur_faces_hides_them_in_a_moving_video() {
     if !has_model("faces") || !has_pack("image") {
         return skip("faces model or image pack missing");
@@ -379,6 +1007,13 @@ fn faces_finds_faces_and_blur_faces_hides_them_in_a_moving_video() {
     ]);
     let found = ok_json(&["look", "faces", &file("people.jpg")]);
     assert_eq!(found["count"], 2, "{found}");
+    // The same two, small in a big picture.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("people.jpg"), "-vf", "scale=480:-2,pad=3840:2160:2700:1500:gray", &file("far-people.png")]);
+    assert_eq!(ok_json(&["look", "faces", &file("far-people.png")])["count"], 2);
+    // In a film too, at every check: after the first one it looks up close only where they were.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-loop", "1", "-i", &file("far-people.png"), "-vf", "scale=1920:-2,format=yuv420p", "-t", "2", "-r", "25", "-crf", "14", &file("far-people.mp4")]);
+    let film = look::things_over_time(&file("far-people.mp4"), &["face".to_string()], 0.25, None).unwrap();
+    assert!(film.len() == 8 && film.iter().all(|check| check.things.len() == film[0].things.len()), "{film:?}");
     run_ffmpeg(&[
         "-loglevel", "error", "-y", "-loop", "1", "-i", &file("people.jpg"), "-f", "lavfi", "-i", "sine=frequency=300:duration=2",
         "-filter_complex", "[0]scale=960:-2,crop=640:480:x='80*t':y=40,format=yuv420p[v]", "-map", "[v]", "-map", "1:a", "-t", "2", "-r", "25", &file("people.mp4"),
@@ -574,6 +1209,20 @@ fn review_measures_planted_faults_and_a_hold_excuses_a_still() {
     // A plan that names a field it does not have says so.
     fs::write(&shots, r#"[{ "id": "a", "start": 0, "end": 2, "sees": "x" }]"#).unwrap();
     assert!(cli(&["look", "review", &film, "--shots", &shots]).stderr.contains("sees"));
+}
+
+#[test]
+fn a_cut_in_upright_footage_between_black_bars_is_told() {
+    setup();
+    // A quarter of the frame shows footage, and in the middle of the shot it becomes another one.
+    let film = file("upright.mp4");
+    let part = |left: u32, frames: &str| format!("crop=132:288:{left}:200,trim={frames},setpts=PTS-STARTPTS");
+    let graph = format!("mandelbrot=s=1280x720:r=24,trim=start_frame=30:end_frame=31,loop=95:1,setpts=N/24/TB,split[a][b];[a]{}[x];[b]{}[y];[x][y]concat,pad=512:288:190:0[v]", part(100, "end_frame=48"), part(700, "start_frame=48"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", &graph, "-map", "[v]", "-pix_fmt", "yuv420p", &film]);
+    let shots = file("upright-shots.json");
+    fs::write(&shots, r#"[{ "id": "phone", "start": 0, "end": 4, "hold": 4 }]"#).unwrap();
+    let result = ok_json(&["look", "review", &film, "--shots", &shots, "--output", &file("upright-review")]);
+    assert!(codes(&result).contains(&"P1 unplanned-cut".into()), "{result}");
 }
 
 #[test]

@@ -186,6 +186,20 @@ fn the_film_in_the_guide_passes_its_own_check() {
 }
 
 #[test]
+fn a_film_that_is_not_read_says_so() {
+    let folder = film_folder("unread", &bakery());
+    let run = |home: &Path| {
+        let run = cli_in(home, home, &["film", "check", &folder], &[]);
+        serde_json::from_str::<Value>(run.stdout.trim()).unwrap_or_else(|_| panic!("{}", run.stderr))
+    };
+    let answer = run(&fake_home_with_ffmpeg("film-no-reading"));
+    assert!(answer["notRead"].as_str().is_some_and(|why| why.contains("joedit install read")), "{answer}");
+    if has_model("read") {
+        assert!(run(&lib()).get("notRead").is_none());
+    }
+}
+
+#[test]
 fn check_names_each_fault_with_its_shot_and_a_fix() {
     let folder = film_folder("film-check", &bakery());
     let good = check(&folder);
@@ -1092,6 +1106,34 @@ fn a_replaced_file_is_not_current_or_reviewed() {
     assert!(codes(&review).contains(&"film-out-of-date".into()));
     assert_eq!(review["round"], 2, "it is not the film of round 1");
     assert_eq!(look(&render()), (false, false));
+}
+
+#[test]
+fn a_planned_dissolve_and_a_number_that_changes_are_no_unplanned_cuts() {
+    let shots = json!([
+        { "id": "light", "see": "A light room", "canvas": "light.mjs", "duration": 2 },
+        { "id": "dark", "see": "A dark room", "canvas": "dark.mjs", "duration": 2, "cut": { "type": "dissolve", "duration": 0.6 } },
+        { "id": "clock", "see": "A clock", "canvas": "clock.mjs", "duration": 3, "hold": 3 }
+    ]);
+    let folder = film_folder("film-planned-cuts", &json!({ "idea": "x", "shape": "640x360", "shots": shots }));
+    let room = |name: &str, wall: &str, thing: &str| {
+        let draw = format!("export default (ctx, t, info) => {{ ctx.fillStyle = \"{wall}\"; ctx.fillRect(0, 0, 640, 360); ctx.fillStyle = \"{thing}\"; ctx.fillRect(64 + 64 * t, 108, 192, 144); }};");
+        fs::write(at(&folder, name), draw).unwrap();
+    };
+    room("light.mjs", "#E8E4DA", "#C9A36A");
+    room("dark.mjs", "#1A1C1E", "#30343A");
+    let clock = "export default (ctx, t, info) => { ctx.fillStyle = \"#101213\"; ctx.fillRect(0, 0, 640, 360); info.text(ctx, \"07:0\" + Math.floor(t), 320, 126, { size: 108, align: \"center\", color: \"#F2F4F3\" }); };";
+    fs::write(at(&folder, "clock.mjs"), clock).unwrap();
+    ok_json(&["film", "render", &folder]);
+    let review = ok_json(&["film", "review", &folder]);
+    assert!(!codes(&review).contains(&"unplanned-cut".into()), "{review}");
+    // A shot whose own picture becomes another one is still told.
+    let jump = "export default (ctx, t, info) => { ctx.fillStyle = t < 1 ? \"#1A1C1E\" : \"#E8E4DA\"; ctx.fillRect(0, 0, 640, 360); ctx.fillStyle = \"#C9A36A\"; ctx.fillRect(t < 1 ? 64 : 300, 108, 192, 144); };";
+    fs::write(at(&folder, "clock.mjs"), jump).unwrap();
+    ok_json(&["film", "render", &folder]);
+    let review = ok_json(&["film", "review", &folder]);
+    let cuts: Vec<&Value> = review["faults"].as_array().unwrap().iter().filter(|f| f["code"] == "unplanned-cut").collect();
+    assert!(cuts.len() == 1 && cuts[0]["at"][0] == 5, "{review}");
 }
 
 #[test]

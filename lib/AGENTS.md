@@ -215,6 +215,8 @@ Each gate is cheaper than the next, so faults are best caught early.
 
 **Faults** are measured, each with a shot, a time and a fix: P0 stops delivery, P1 is worth fixing, P2 is a note. **`unseen`**
 lists what joEdit can't judge, such as whether the ending lands. "No measured faults" is not "good": that part is you.
+**`notRead`** in the answer of `film check`, `stills` or `shoot`: the words in the pictures were not read, so faults such as
+`unwanted-text` can't show up, and the command that adds the reading model.
 
 | What is wrong | Change |
 |---|---|

@@ -1,5 +1,5 @@
 //! Look: lets the agent see results. Contact sheets and strips, scene cuts, picture comparison, colors,
-//! search by meaning (SigLIP 2), objects and tracking (D-FINE), faces (YuNet), reading text (Florence-2)
+//! search by meaning (SigLIP 2), objects and tracking (D-FINE), faces (YuNet), reading text (PP-OCRv6),
 //! a one-file index of a folder of footage, watch: everything about one video in one answer, and review: what is
 //! wrong with a finished film or one generated take, measured. AI models run with ONNX Runtime from .models/.
 //!
@@ -14,15 +14,13 @@ use crate::core::shared::*;
 use base64::prelude::{BASE64_STANDARD, Engine};
 use image::RgbaImage;
 use image::imageops::FilterType;
-use ort::session::SessionInputValue;
-use ort::value::{DynValue, Tensor};
+use ort::value::Tensor;
 use sha2::{Digest, Sha256};
 use skia_safe::{Canvas, Paint, PaintStyle, Rect};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
 const PICTURE_FILES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic"];
@@ -124,77 +122,161 @@ fn picture_tile(file: &str, width: u32, label: String) -> Result<Tile> {
     Ok(tile_of(&open_picture(file)?, width, label))
 }
 
-// One frame at each time (8 read at once, each by its own ffmpeg).
-fn grab_frames(input: &str, times: &[f64], width: u32) -> Result<Vec<Option<Frame>>> {
-    let mut frames = Vec::new();
-    for chunk in times.chunks(8) {
-        let read: Vec<Result<Option<Frame>>> = std::thread::scope(|scope| {
-            let readers: Vec<_> = chunk.iter().map(|&time| scope.spawn(move || grab_frame(input, time, Some(width)))).collect();
-            readers.into_iter().map(|reader| reader.join().unwrap_or_else(|_| Err(anyhow!("A frame reader stopped.")))).collect()
-        });
-        for frame in read {
-            frames.push(frame?);
+// The frame on screen at each time, `width` wide (None after the picture's end), in the order asked for. Times are the
+// player's: 0 is the start of the file, and a picture that starts after its sound shows its first frame until then.
+// Every look at a video goes through here, so all of them agree. Times close to each other come from one ffmpeg that
+// reads on; for a far one, another ffmpeg jumps there (4 open at once).
+fn frames_at(input: &str, times: &[f64], width: u32) -> Result<impl Iterator<Item = Result<Option<Frame>>> + use<>> {
+    const JUMP: f64 = 5.0; // seconds: reading on costs less than jumping, which starts at the key frame before
+    const MOST: usize = 400; // times for one ffmpeg: Windows takes commands of up to 32,000 letters
+    const EARLY: f64 = 0.006; // a time is often a frame's own, rounded to 10 ms
+    let mut runs: Vec<Vec<f64>> = Vec::new();
+    for time in times {
+        match runs.last_mut() {
+            Some(run) if run.len() < MOST && run.last().is_some_and(|last| (0.0..=JUMP).contains(&(time - last))) => run.push(*time),
+            _ => runs.push(vec![*time]),
         }
     }
-    Ok(frames)
+    let end = match picture_length(input) {
+        0.0 => f64::INFINITY,
+        end => end + EARLY,
+    };
+    let input = input.to_string();
+    let open = move |run: &[f64]| {
+        let start = (run[0] - 0.2).max(0.0);
+        // Every frame gets the number of the first time it can be on screen at. The fps filter then keeps the last frame of
+        // each number, and repeats it for the numbers that have none: that is the frame on screen, however long it stays.
+        let limits: Vec<f64> = run.iter().map(|time| time - start + EARLY).collect();
+        let pick = format!("settb=AVTB,setpts='({})/TB',fps=1:start_time=0:round=near:eof_action=pass", times_passed(&limits, 0));
+        read_frames(&input, &FrameOptions { start: Some(start), width: Some(width), count: Some(run.len() as u32), pick: Some(pick), ..Default::default() })
+    };
+    let (send, receive) = std::sync::mpsc::sync_channel(2);
+    std::thread::spawn(move || {
+        let mut left = runs.as_slice();
+        while !left.is_empty() {
+            // A long run keeps ffmpeg busy by itself.
+            let together = left.iter().take(4).take_while(|run| run.len() <= 10).count().max(1);
+            let (some, rest) = left.split_at(together);
+            left = rest;
+            let readers: Vec<_> = some.iter().map(|run| open(run)).collect();
+            for (run, reader) in some.iter().zip(readers) {
+                let mut reader = match reader {
+                    Ok(reader) => reader,
+                    Err(error) => return drop(send.send(Err(error))),
+                };
+                let mut last: Option<Frame> = None;
+                for time in run {
+                    match reader.next().transpose() {
+                        Ok(Some(frame)) => last = Some(frame),
+                        Ok(None) => {} // the video's last frame stays on screen until its end
+                        Err(error) => return drop(send.send(Err(error))),
+                    }
+                    let shown = last.as_ref().filter(|_| *time <= end).map(|frame| Frame { time: *time, ..frame.clone() });
+                    if send.send(Ok(shown)).is_err() {
+                        return; // nobody reads any more
+                    }
+                }
+            }
+        }
+    });
+    Ok(receive.into_iter())
 }
 
-// One frame at each time, as tiles labelled with their timestamps. A time with no frame to read (past the
-// picture's end, or a gap) shows the last frame before it, so a sheet never fails over one missing frame.
+// An ffmpeg expression for how many of these times (rising) a frame's own time T has passed, plus `before`. It asks for
+// the middle one first, so it stays shallow: ffmpeg refuses deep ones.
+fn times_passed(times: &[f64], before: usize) -> String {
+    if times.is_empty() {
+        return before.to_string();
+    }
+    let middle = times.len() / 2;
+    format!("if(gt(T,{:.4}),{},{})", times[middle], times_passed(&times[middle + 1..], before + middle + 1), times_passed(&times[..middle], before))
+}
+
+// One frame at each time, as tiles labelled with their timestamps.
 fn frame_tiles(input: &str, times: &[f64], width: u32) -> Result<Vec<Tile>> {
-    let frames = grab_frames(input, times, width)?;
-    let mut tiles: Vec<Tile> = Vec::new();
-    for (frame, &time) in frames.into_iter().zip(times) {
-        let frame = match frame {
-            Some(frame) => Some(frame),
-            None if tiles.is_empty() => grab_frame(input, 0.0, Some(width))?,
-            None => None,
-        };
-        let tile = match frame {
-            Some(frame) => Tile { pixels: frame.pixels, width: frame.width, height: frame.height, label: format_time(time) },
-            None => match tiles.last() {
-                Some(last) => Tile { label: format!("{} (held)", format_time(time)), ..last.clone() },
-                None => bail!("Could not read a frame at {}.", format_time(time)),
-            },
-        };
-        tiles.push(tile);
+    let mut tiles = Vec::new();
+    for (frame, time) in frames_at(input, times, width)?.zip(times) {
+        add_tile(&mut tiles, input, frame?, *time, width)?;
     }
     Ok(tiles)
 }
 
-/// How long a video's picture lasts, in seconds. This can be shorter than the file (its sound may go on after
-/// the picture ends), so frames are taken from here. 0 when unknown.
-pub fn picture_length(input: &str) -> f64 {
-    let mut command = std::process::Command::new(FFPROBE.as_str());
-    command
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration:stream_tags=DURATION:format=duration", "-of", "json", input])
-        .stdin(std::process::Stdio::null());
-    let output = output_safely(&mut command);
-    let Ok(output) = output else { return 0.0 };
-    let data: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-    let stream = &data["streams"][0];
-    // Seconds ("2.000000"), or a clock time in the tags ("00:00:02.000000000", Matroska and WebM).
-    let seconds = |value: &Value| -> Option<f64> {
-        let text = value.as_str()?;
-        let total = text.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n))?;
-        (total > 0.0).then_some(total)
+// Add a frame to a sheet's tiles. A time with no frame to read (past the picture's end, or a gap) shows the last frame
+// before it, so a sheet never fails over one missing frame.
+fn add_tile(tiles: &mut Vec<Tile>, input: &str, frame: Option<Frame>, time: f64, width: u32) -> Result<()> {
+    let frame = match frame {
+        None if tiles.is_empty() => grab_frame(input, 0.0, Some(width))?,
+        frame => frame,
     };
-    seconds(&stream["duration"]).or_else(|| seconds(&stream["tags"]["DURATION"])).or_else(|| seconds(&data["format"]["duration"])).unwrap_or(0.0)
+    tiles.push(match (frame, tiles.last()) {
+        (Some(frame), _) if frame.width <= width + 1 => Tile { pixels: frame.pixels, width: frame.width, height: frame.height, label: format_time(time) },
+        (Some(frame), _) => tile_of(&picture_of(frame)?, width, format_time(time)),
+        (None, Some(last)) => Tile { label: format!("{} (held)", format_time(time)), ..last.clone() },
+        (None, None) => bail!("Could not read a frame at {}.", format_time(time)),
+    });
+    Ok(())
+}
+
+// A frame as a picture.
+fn picture_of(frame: Frame) -> Result<RgbaImage> {
+    RgbaImage::from_raw(frame.width, frame.height, frame.pixels).context("Wrong frame size.")
+}
+
+/// When a video's picture ends, in seconds from the start of the file, as a player counts (the picture may start after
+/// the sound). The file may go on after it with sound, so frames are taken from here. For a file that does not say how long
+/// it is (a live recording), and one that is cut off, it is where the last frame that is there ends. 0 when there is no
+/// picture.
+pub fn picture_length(input: &str) -> f64 {
+    // One look asks for it a few times: it is measured again when the file has changed.
+    static KNOWN: LazyLock<Mutex<HashMap<String, f64>>> = LazyLock::new(Default::default);
+    let bytes = fs::metadata(input).map_or(0, |file| file.len());
+    let key = format!("{input} {bytes} {}", modified_ms(input));
+    if let Some(length) = KNOWN.lock().unwrap_or_else(|error| error.into_inner()).get(&key) {
+        return *length;
+    }
+    let length = measure_picture_length(input).unwrap_or(0.0);
+    KNOWN.lock().unwrap_or_else(|error| error.into_inner()).insert(key, length);
+    length
+}
+
+fn measure_picture_length(input: &str) -> Option<f64> {
+    let mut command = std::process::Command::new(FFPROBE.as_str());
+    // V:0 is the first picture that is not cover art. What the file says, and the packets from the last key frame on.
+    command.args(["-v", "error", "-select_streams", "V:0", "-read_intervals", "99999%", "-show_entries"]);
+    command.args(["stream=index,start_time,duration:stream_tags=DURATION:format=start_time,duration:packet=pts_time,duration_time", "-of", "json", input]);
+    let data: Value = serde_json::from_slice(&output_safely(command.stdin(std::process::Stdio::null())).ok()?.stdout).ok()?;
+    // Seconds ("2.000000"), or a clock time in the tags ("00:00:02.000000000", Matroska and WebM).
+    let seconds = |value: &Value| value.as_str()?.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n));
+    let long = |value: &Value| seconds(value).filter(|length| *length > 0.0);
+    let video = data["streams"].get(0)?;
+    let zero = seconds(&data["format"]["start_time"]).unwrap_or(0.0);
+    let start = (seconds(&video["start_time"]).unwrap_or(zero) - zero).max(0.0);
+    let after = |packet: &Value| Some(seconds(&packet["pts_time"])? + seconds(&packet["duration_time"]).unwrap_or(0.0) - zero);
+    let last = data["packets"].as_array().into_iter().flatten().filter_map(after).reduce(f64::max);
+    // The tag is the length in some files and the end in others, which is the same when the picture starts at 0.
+    let tag = || long(&video["tags"]["DURATION"]).or_else(|| long(&data["format"]["duration"])).filter(|_| start < 0.05);
+    let says = long(&video["duration"]).map(|length| start + length).or_else(tag);
+    match (says.or_else(|| long(&data["format"]["duration"])), last) {
+        (Some(all), Some(last)) if last + 0.25 >= all => says.or(Some(last)),
+        (None, last) => last,
+        // Frames may be missing at the end, or the sound goes on after the picture.
+        _ => real_picture_end(input).or(says).or(last),
+    }
+}
+
+// How long the picture lasts, or what the file says when that cannot be measured.
+fn shown_length(input: &str, details: &video::VideoInfo) -> f64 {
+    match picture_length(input) {
+        0.0 => details.duration,
+        length => length,
+    }
 }
 
 // The last moment a frame can be read from (a frame before the picture's end).
 fn last_frame_time(input: &str, details: &video::VideoInfo) -> f64 {
-    let length = match picture_length(input) {
-        0.0 => details.duration,
-        length => length,
-    };
+    let length = shown_length(input, details);
     let frame = if details.fps > 0.0 { 1.0 / details.fps } else { 0.04 };
     (length - frame).max(0.0)
-}
-
-// Grab one frame at each time and arrange them in a grid, each labelled with its timestamp.
-fn frame_grid(input: &str, output: &str, times: &[f64], columns: usize, width: u32, title: &str) -> Result<()> {
-    board(&frame_tiles(input, times, width)?, columns, output, Some(title))
 }
 
 // A frame width of at least `width` at which the picture is still 2 px or more tall (a 7680x90 video 64 wide would
@@ -205,9 +287,18 @@ fn frame_width(details: &video::VideoInfo, width: u32) -> u32 {
 
 // A helpful error if the file has no picture (for example an mp3).
 fn require_video(input: &str) -> Result<video::VideoInfo> {
-    let details = video::info(input)?;
+    let details = file_info(input)?;
     if details.width == 0 {
         bail!("This file has no picture. For sound, use: listen wave");
+    }
+    Ok(details)
+}
+
+// What `video info` says, with the length measured when the file does not say it.
+fn file_info(input: &str) -> Result<video::VideoInfo> {
+    let mut details = video::info(input)?;
+    if details.duration <= 0.0 {
+        details.duration = picture_length(input);
     }
     Ok(details)
 }
@@ -220,23 +311,43 @@ pub struct Times {
     pub times: Vec<f64>,
 }
 
-/// A contact sheet: `count` frames spread over the video, each `width` wide, with their times.
-/// This is the main way for an agent to "watch" a video.
+/// A contact sheet: `count` frames spread over the video, each `width` wide (0: as big as fits on a page an agent sees at
+/// its own size), with their times. This is the main way for an agent to "watch" a video.
 pub fn sheet(input: &str, output: &str, count: usize, width: u32) -> Result<Times> {
+    let details = require_video(input)?;
+    let (times, title) = sheet_plan(input, &details, count)?;
+    let width = frame_width(&details, if width == 0 { tile_width(&details, count) } else { width });
+    board(&frame_tiles(input, &times, width)?, sheet_columns(&details, count), output, Some(&title))?;
+    Ok(Times { times: times.into_iter().map(round).collect() })
+}
+
+// The times and the title of a contact sheet.
+fn sheet_plan(input: &str, details: &video::VideoInfo, count: usize) -> Result<(Vec<f64>, String)> {
     if count < 1 {
         bail!("--count must be 1 or more.");
     }
-    let details = require_video(input)?;
     // Take each frame from the middle of its slice of the picture (which may end before the sound does).
-    let last = last_frame_time(input, &details);
+    let last = last_frame_time(input, details);
     let span = last + if details.fps > 0.0 { 1.0 / details.fps } else { 0.04 };
-    let times: Vec<f64> = (0..count).map(|n| ((n as f64 + 0.5) * span / count as f64).min(last)).collect();
-    let columns = (count as f64).sqrt().ceil() as usize;
+    let times = (0..count).map(|n| ((n as f64 + 0.5) * span / count as f64).min(last)).collect();
     // The header names the picture's real file (a movie's sheet is made while it still has its temporary name) and
     // the picture's length (not the sound's, which may go on longer).
-    let title = format!("{}   {}   {}x{}", base_name(&final_output(input)), format_time(span), details.width, details.height);
-    frame_grid(input, output, &times, columns, frame_width(&details, width), &title)?;
-    Ok(Times { times: times.into_iter().map(round).collect() })
+    Ok((times, format!("{}   {}   {}x{}", base_name(&final_output(input)), format_time(span), details.width, details.height)))
+}
+
+// How many frames of a sheet stand side by side: more for upright ones.
+fn sheet_columns(details: &video::VideoInfo, count: usize) -> usize {
+    let shape = f64::from(details.width) / f64::from(details.height.max(1));
+    ((count as f64 / shape.clamp(0.1, 1.0)).sqrt().ceil() as usize).min(count)
+}
+
+// How wide each frame of a sheet is, so the sheet fits on a page and no frame is made bigger than it is.
+fn tile_width(details: &video::VideoInfo, count: usize) -> u32 {
+    let columns = sheet_columns(details, count);
+    // Gaps of 8 px; under each row its times (22 px), above all the title (32 px).
+    let room = |tiles: usize, title: f64, label: f64| (f64::from(PAGE) - 8.0 - title) / tiles as f64 - 8.0 - label;
+    let shape = f64::from(details.width) / f64::from(details.height.max(1));
+    room(columns, 0.0, 0.0).min(room(count.div_ceil(columns), 36.0, 22.0) * shape).clamp(64.0, f64::from(details.width.max(64))) as u32 / 2 * 2
 }
 
 /// A strip of `count` frames between start and end, in one row.
@@ -256,7 +367,7 @@ pub fn strip(input: &str, output: &str, start: f64, end: f64, count: usize, widt
     }
     let times: Vec<f64> = (0..count).map(|n| start + n as f64 * (last - start) / (count - 1) as f64).collect();
     let title = format!("{}   {} - {}", base_name(input), format_time(start), format_time(end));
-    frame_grid(input, output, &times, count, frame_width(&details, width), &title)?;
+    board(&frame_tiles(input, &times, frame_width(&details, width))?, count, output, Some(&title))?;
     Ok(Times { times: times.into_iter().map(round).collect() })
 }
 
@@ -270,22 +381,76 @@ pub struct Scenes {
 /// Find the cuts between shots (where the picture suddenly becomes another one, on dark cards too).
 /// threshold: 0.1 (sensitive) .. 0.6 (only hard cuts).
 pub fn scenes(input: &str, threshold: f64) -> Result<Scenes> {
-    require_video(input)?;
-    let mut reader = read_frames(input, &FrameOptions { fps: steady_fps(input)?, width: Some(160), ..Default::default() })?;
-    let (fps, width, height) = (reader.fps, reader.width as usize, reader.height as usize);
-    let (mut meter, mut pixels) = (CutMeter::default(), Vec::new());
-    while reader.read_into(&mut pixels)?.is_some() {
-        meter.add(small_light(&pixels, width, height));
+    let details = require_video(input)?;
+    let scan = Scan::read(input)?;
+    if scan.length() + 0.25 < details.duration {
+        picture_length(input); // it tells about a file that is cut off
     }
-    // A picture that starts within the first moments (one black frame, a title that appears) is the first shot's start.
-    let cuts: Vec<f64> = meter.cuts(threshold).into_iter().map(|frame| round(frame as f64 / fps)).filter(|time| *time >= 0.1).collect();
+    let cuts = scan.cuts(threshold);
     Ok(Scenes { count: cuts.len(), cuts })
 }
 
+// A video read once from start to end, very small: where it cuts, and how much it moves.
+struct Scan {
+    fps: f64,
+    meter: CutMeter,
+    moves: Vec<([f64; 2], f64)>, // from and to (a quarter of a second), and how much the brightness changed (0..1)
+}
+
+impl Scan {
+    fn read(input: &str) -> Result<Scan> {
+        const SAMPLES: f64 = 4.0; // a second
+        let mut reader = read_frames(input, &FrameOptions { fps: steady_fps(input)?, width: Some(160), ..Default::default() })?;
+        let (fps, width, height) = (reader.fps, reader.width as usize, reader.height as usize);
+        let mut scan = Scan { fps, meter: CutMeter::new(fps), moves: Vec::new() };
+        let mut pixels = Vec::new();
+        let mut last: Option<(f64, Vec<f32>)> = None;
+        while let Some(time) = reader.read_into(&mut pixels)? {
+            let small = small_light(&pixels, width, height);
+            if last.as_ref().is_none_or(|(before, _)| time - before >= 1.0 / SAMPLES - 0.5 / fps) {
+                if let Some((before, light)) = &last {
+                    let change = small.light.iter().zip(light).map(|(a, b)| f64::from((a - b).abs())).sum::<f64>() / (light.len() as f64 * 255.0);
+                    scan.moves.push(([*before, time], change));
+                }
+                last = Some((time, small.light.clone()));
+            }
+            scan.meter.add(small);
+        }
+        Ok(scan)
+    }
+
+    // How many seconds of picture were read.
+    fn length(&self) -> f64 {
+        self.meter.flat.len() as f64 / self.fps
+    }
+
+    // The times of the cuts. A picture that starts within the first moments (one black frame, a title that appears) is
+    // the first shot's start.
+    fn cuts(&self, threshold: f64) -> Vec<f64> {
+        self.meter.cuts(threshold).into_iter().map(|frame| round(frame as f64 / self.fps)).filter(|time| *time >= 0.1).collect()
+    }
+
+    // How much the picture moves: the average change of each pixel's brightness (0..1) between small frames taken 4
+    // times a second, averaged over every `every` seconds. 0 is a still picture; about 0.01 is someone talking or a slow
+    // pan; 0.05 and more is fast movement. A change across a cut is left out, so cuts do not count as movement.
+    fn motion(&self, length: f64, every: f64, cuts: &[f64]) -> Vec<f64> {
+        let count = ((length / every - 0.001).ceil() as usize).max(1);
+        let (mut sums, mut seen) = (vec![0.0; count], vec![0usize; count]);
+        for ([from, to], change) in &self.moves {
+            if !cuts.iter().any(|cut| *cut > from - 0.02 && *cut <= to + 0.02) {
+                let slot = (((from + to) / 2.0 / every) as usize).min(count - 1);
+                sums[slot] += change;
+                seen[slot] += 1;
+            }
+        }
+        sums.iter().zip(&seen).map(|(sum, n)| if *n > 0 { round_to(sum / *n as f64, 3) } else { 0.0 }).collect()
+    }
+}
+
 // The frame rate to read a video at: its own (None), or its average when the rate changes (phones), so a frame's
-// number gives its time.
+// number gives its time. At least 25: in a video with few frames, a short one would be left out.
 fn steady_fps(input: &str) -> Result<Option<f64>> {
-    Ok(probe(input)?.video().filter(|video| video.is_vfr()).map(|video| round_to(video.avg_fps(), 3)))
+    Ok(probe(input)?.video().filter(|video| video.is_vfr()).map(|video| round_to(video.avg_fps().max(25.0), 3)))
 }
 
 // The brightness (0..255) of a frame as a small picture, SMALL wide.
@@ -388,29 +553,393 @@ struct Look {
     edges: Vec<f32>,
 }
 
+impl Look {
+    // One flat tone: black, white, an empty card.
+    fn flat(&self) -> bool {
+        self.spread < 2.0 * self.small.light.len() as f32
+    }
+
+    fn light(&self) -> f32 {
+        self.small.light.iter().sum()
+    }
+}
+
+// A slow change from one picture to another (a dissolve, a wipe).
+struct Blend {
+    first: usize, // frames
+    last: usize,
+    middle: usize,
+    change: f64, // how different the two pictures are
+    moved: bool, // it is one picture that the camera moves over
+}
+
+// How the camera moved from one frame to the next.
+#[derive(Clone, Copy)]
+struct Move {
+    across: f64, // in parts of the width
+    down: f64,
+    scale: f64,     // 1: the same size
+    explained: f64, // how much of the difference between the two frames it explains, 0..1
+}
+
+// The move across and down, and the zoom around the middle, that make the first picture (SMALL wide) most like the second.
+// before: how the camera moved until then: the search starts there too.
+fn best_move(a: &[f32], b: &[f32], before: Option<Move>) -> Move {
+    // At a quarter and at half the size first, which finds the big moves.
+    let halved = |light: &[f32], columns: usize| -> Vec<f32> {
+        let at = |x: usize, y: usize| light[y * columns + x];
+        let rows = light.len() / columns;
+        (0..rows / 2 * 2).step_by(2).flat_map(|y| (0..columns).step_by(2).map(move |x| (at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1)) / 4.0)).collect()
+    };
+    let half = (halved(a, SMALL), halved(b, SMALL));
+    let quarter = (halved(&half.0, SMALL / 2), halved(&half.1, SMALL / 2));
+    let sizes = [(&quarter.0[..], &quarter.1[..], SMALL / 4), (&half.0, &half.1, SMALL / 2), (a, b, SMALL)];
+    let (across, down) = best_shift(&quarter.0, &quarter.1, SMALL / 4);
+    let found = refined([across, down, 1.0], &sizes);
+    match before.filter(|_| found.explained < 0.9) {
+        Some(before) => Some(refined([before.across, before.down, before.scale], &sizes)).filter(|other| other.explained > found.explained).unwrap_or(found),
+        None => found,
+    }
+}
+
+// The shift in whole spots, of up to 6 tenths of the picture, that makes two pictures most alike, in parts of the width.
+fn best_shift(a: &[f32], b: &[f32], columns: usize) -> (f64, f64) {
+    let (width, height) = (columns as isize, (a.len() / columns) as isize);
+    let mut best = (f32::INFINITY, 0, 0);
+    for down in -height * 6 / 10..=height * 6 / 10 {
+        for across in -width * 6 / 10..=width * 6 / 10 {
+            let (mut sum, mut count) = (0.0, 0);
+            for y in 0.max(-down)..height.min(height - down) {
+                for x in 0.max(-across)..width.min(width - across) {
+                    sum += (a[((y + down) * width + x + across) as usize] - b[(y * width + x) as usize]).powi(2);
+                    count += 1;
+                }
+            }
+            // Of two that are as good, the shorter one.
+            let off = sum / count as f32 * (1.0 + 0.02 * (across.abs() + down.abs()) as f32);
+            if off < best.0 {
+                best = (off, across, down);
+            }
+        }
+    }
+    (best.1 as f64 / width as f64, best.2 as f64 / width as f64)
+}
+
+// Improve a move (across, down, scale) step by step, on small pictures (light, light, columns) and then on bigger ones.
+fn refined(mut by: [f64; 3], sizes: &[(&[f32], &[f32], usize)]) -> Move {
+    let mut explained = 0.0;
+    for &(a, b, columns) in sizes {
+        let (width, rows) = (columns as f64, a.len() / columns);
+        let middle = [(width - 1.0) / 2.0, (rows as f64 - 1.0) / 2.0];
+        for round in 0..=4 {
+            // The first picture, moved (NAN: outside of it).
+            let mut moved = vec![f32::NAN; a.len()];
+            for y in 0..rows {
+                let v = middle[1] + (y as f64 - middle[1]) * by[2] + by[1] * width;
+                if v < 0.0 || v >= rows as f64 - 1.0 {
+                    continue;
+                }
+                let (top, below) = (v as usize * columns, v.fract() as f32);
+                for x in 0..columns {
+                    let u = middle[0] + (x as f64 - middle[0]) * by[2] + by[0] * width;
+                    if u >= 0.0 && u < width - 1.0 {
+                        let (at, right) = (top + u as usize, u.fract() as f32);
+                        moved[y * columns + x] = (a[at] * (1.0 - right) + a[at + 1] * right) * (1.0 - below) + (a[at + columns] * (1.0 - right) + a[at + columns + 1] * right) * below;
+                    }
+                }
+            }
+            // Least squares: the products of the three slopes and of what is left, each with each.
+            let mut sums = [[0.0f64; 4]; 4];
+            let mut before = 0.0;
+            for y in 1..rows - 1 {
+                for x in 1..columns - 1 {
+                    let at = y * columns + x;
+                    let (across, down) = (f64::from(moved[at + 1] - moved[at - 1]) / 2.0 / by[2], f64::from(moved[at + columns] - moved[at - columns]) / 2.0 / by[2]);
+                    let left = f64::from(b[at] - moved[at]);
+                    if (across + down + left).is_nan() {
+                        continue;
+                    }
+                    before += f64::from(b[at] - a[at]).powi(2);
+                    let values = [across * width, down * width, across * (x as f64 - middle[0]) + down * (y as f64 - middle[1]), left];
+                    for (row, one) in sums.iter_mut().zip(values) {
+                        for (sum, two) in row.iter_mut().zip(values) {
+                            *sum += one * two;
+                        }
+                    }
+                }
+            }
+            explained = if before > 0.0 { (1.0 - sums[3][3] / before).max(0.0) } else { 0.0 };
+            if round == 4 {
+                break;
+            }
+            // Gauss: each unknown goes out of the equations after it, then the last one is known first.
+            for n in 0..3 {
+                let row = sums[n];
+                for other in sums.iter_mut().take(3).skip(n + 1) {
+                    let part = other[n] / row[n].max(1e-9);
+                    other.iter_mut().zip(row).for_each(|(sum, value)| *sum -= part * value);
+                }
+            }
+            let mut better = [0.0; 3];
+            for n in (0..3).rev() {
+                let known: f64 = (n + 1..3).map(|k| sums[n][k] * better[k]).sum();
+                better[n] = (sums[n][3] - known) / sums[n][n].max(1e-9);
+                by[n] += better[n].clamp(-0.2, 0.2);
+            }
+            by[2] = by[2].clamp(0.33, 3.0);
+        }
+    }
+    Move { across: by[0], down: by[1], scale: by[2], explained }
+}
+
+// Follows the camera from frame to frame, to tell a picture that moves from one that becomes another one.
+struct Camera {
+    fps: f64,
+    step: usize,              // frames in about 1/25 s
+    tall: f64,                // the picture's height in parts of its width
+    change: Vec<f64>,         // how much each frame differs from the one before it (the sum of squares)
+    moves: Vec<Option<Move>>, // None: nobody asked, or the picture is too thin to tell
+}
+
+impl Camera {
+    const AROUND: usize = 15; // steps before and after the middle of a blend that belong to it
+
+    // The next frame. look: find out how the camera moved.
+    fn add(&mut self, before: &SmallLight, now: &SmallLight, look: bool) {
+        self.change.push(before.light.iter().zip(&now.light).map(|(a, b)| f64::from((a - b).powi(2))).sum());
+        self.moves.push(None);
+        self.tall = now.rows as f64 / SMALL as f64;
+        if look {
+            self.look(self.moves.len(), before, now);
+        }
+    }
+
+    // Find out how the camera moved to a frame (from 1), if that is not known yet.
+    fn look(&mut self, frame: usize, before: &SmallLight, now: &SmallLight) {
+        if self.moves[frame - 1].is_none() && now.rows >= 12 {
+            let last = frame.checked_sub(2).and_then(|n| self.moves[n]);
+            self.moves[frame - 1] = Some(best_move(&before.light, &now.light, last));
+        }
+    }
+
+    // How the camera moved to a frame, if it can have: not faster than a camera zooms, and with a part of the picture in both.
+    fn real_move(&self, frame: usize) -> Option<Move> {
+        let found = self.moves[frame - 1]?;
+        let shown = |shift: f64| ((0.5 - shift.abs()) / found.scale + 0.5).clamp(0.0, 1.0);
+        (shown(found.across) * shown(found.down / self.tall) > 0.35 && found.scale.ln().abs() * self.fps < 7.0).then_some(found)
+    }
+
+    // Did the picture jump at this frame? A camera moves smoothly: a shift or a zoom that is like none of the ones just
+    // before and just after it is a cut in a moving shot. (Those of a few frames: a video can show each picture twice.)
+    fn jumps(&self, frame: usize) -> bool {
+        let still = Move { across: 0.0, down: 0.0, scale: 1.0, explained: 0.0 };
+        let away = |a: Move, b: Move| ((a.across - b.across).powi(2) + (a.down - b.down).powi(2) + (0.5 * (a.scale / b.scale).ln()).powi(2)).sqrt();
+        let Some(this) = self.real_move(frame) else { return false };
+        let near = (frame.saturating_sub(2 * self.step + 1).max(1)..=frame + 2 * self.step + 1).filter(|other| *other != frame && *other <= self.moves.len());
+        let nearest = near.filter_map(|other| self.real_move(other)).filter(|found| found.explained > 0.5).map(|found| away(this, found)).fold(away(this, still), f64::min);
+        nearest > 0.05 && nearest > 0.75 * away(this, still)
+    }
+
+    // Is all that happens in these frames one picture that the camera moves over? Then its move explains nearly every change.
+    // A picture that pushes another one out moves too, but by exactly its own size.
+    fn moves_through(&self, first: usize, last: usize, middle: usize) -> bool {
+        let first = first.max(1); // the first picture came from nowhere
+        let change = |frame: usize| self.change[frame - 1];
+        let most = (first..=last).map(change).fold(0.0, f64::max);
+        let moving = |frame: usize| (1..=self.change.len()).contains(&frame) && change(frame) >= 0.1 * most;
+        let explained = |frame: usize| self.real_move(frame).map_or(0.0, |found| found.explained);
+        let own: Vec<usize> = (first..=last).filter(|frame| moving(*frame)).collect();
+        let all: f64 = own.iter().map(|frame| change(*frame)).sum();
+        if own.iter().map(|frame| change(*frame) * explained(*frame)).sum::<f64>() < 0.85 * all
+            || own.iter().any(|frame| explained(*frame) < if change(*frame) > 0.7 * most { 0.88 } else { 0.5 })
+        {
+            return false;
+        }
+        let (from, to) = self.movement(first, last, middle);
+        (from..=to).filter(|frame| moving(*frame)).count() >= 3 && !self.pushes(first, last, middle)
+    }
+
+    // The whole movement around some frames, before and after them too (a video can show each picture for a few frames).
+    fn movement(&self, first: usize, last: usize, middle: usize) -> (usize, usize) {
+        let first = first.max(1);
+        let change = |frame: usize| self.change[frame - 1];
+        let biggest = (first..=last).max_by(|a, b| change(*a).total_cmp(&change(*b))).unwrap_or(first);
+        let moving = |frame: usize| (1..=self.change.len()).contains(&frame) && change(frame) >= 0.1 * change(biggest);
+        let (mut from, mut to) = if moving(middle) { (middle, middle) } else { (biggest, biggest) };
+        while (1..=self.step + 1).any(|n| from > n && moving(from - n)) {
+            from -= 1;
+        }
+        while (1..=self.step + 1).any(|n| moving(to + n)) {
+            to += 1;
+        }
+        (from, to)
+    }
+
+    // Does one picture push another one out around these frames? Then all moves by exactly one picture.
+    fn pushes(&self, first: usize, last: usize, middle: usize) -> bool {
+        let (from, to) = self.movement(first, last, middle);
+        let sum = |part: fn(&Move) -> f64| (from..=to).filter_map(|frame| self.real_move(frame)).map(|found| part(&found)).sum::<f64>().abs();
+        let (across, down) = (sum(|found| found.across), sum(|found| found.down) / self.tall);
+        let one = |one: f64, other: f64| (one - 1.0).abs() < 0.04 && other < 0.15;
+        one(across, down) || one(down, across)
+    }
+
+    // Are the last frames, `long` of them, one picture that the camera moves over or zooms into? Then each of a few
+    // pictures spread over the movement is the one before it, moved. (From one frame to the next too little may change to
+    // tell.)
+    fn one_picture(&self, recent: &std::collections::VecDeque<Arc<Look>>, long: usize) -> bool {
+        const PARTS: usize = 8;
+        let changes = &self.change[self.change.len() - long..];
+        // Where it moves: the still frames at its ends hold next to nothing of the change.
+        let all: f64 = changes.iter().sum();
+        let still = |changes: &mut dyn Iterator<Item = &f64>| {
+            let mut sum = 0.0;
+            changes.take_while(|change| { sum += **change; sum < 0.01 * all }).count()
+        };
+        let (from, to) = (still(&mut changes.iter()), long - still(&mut changes.iter().rev()));
+        if from >= to {
+            return false;
+        }
+        let (first, long) = (recent.len() - 1 - long + from, to - from);
+        let pictures: Vec<&SmallLight> = (0..=PARTS.min(long)).map(|n| &recent[first + n * long / PARTS.min(long)].small).collect();
+        if pictures[0].rows < 12 {
+            return false;
+        }
+        let (mut all, mut told, mut before) = (0.0, 0.0, None);
+        let mut parts = Vec::new();
+        for pair in pictures.windows(2) {
+            let change: f64 = pair[0].light.iter().zip(&pair[1].light).map(|(a, b)| f64::from((a - b).powi(2))).sum();
+            let found = best_move(&pair[0].light, &pair[1].light, before);
+            before = Some(found);
+            all += change;
+            told += change * found.explained;
+            parts.push((change, found));
+        }
+        let most = parts.iter().map(|(change, _)| *change).fold(0.0, f64::max);
+        told > 0.85 * all && parts.iter().all(|(change, found)| *change < 0.3 * most || found.explained > 0.8)
+    }
+
+    // Is what looks like a blend around this frame one picture that a camera or a screen zooms into or out of? Then most of
+    // what changes is the picture growing or shrinking around a point in it.
+    fn zooms(&self, middle: usize) -> bool {
+        const FASTEST: std::ops::Range<f64> = 1.25..15.0; // how much bigger or smaller it gets: 1.25 is 125% a second
+        let frames = middle.saturating_sub(Self::AROUND * self.step).max(1)..=(middle + Self::AROUND * self.step).min(self.change.len());
+        let change = |frame: usize| self.change[frame - 1];
+        let most = frames.clone().map(change).fold(0.0, f64::max);
+        let all: f64 = frames.clone().map(change).sum();
+        let zoom = |frame: usize| self.moves[frame - 1].filter(|found| found.across.abs().max(found.down.abs()) < 0.6 * (found.scale - 1.0).abs());
+        let explained: f64 = frames.clone().filter_map(|frame| Some(change(frame) * zoom(frame)?.explained)).sum();
+        let fastest = frames.filter(|frame| change(*frame) > 0.1 * most).filter_map(|frame| self.moves[frame - 1]).map(|found| found.scale.ln().abs() * self.fps).fold(0.0, f64::max);
+        explained > 0.67 * all && FASTEST.contains(&fastest)
+    }
+}
+
+// True when two pictures hold nearly the same tones, wherever they are.
+fn same_tones(a: &[f32], b: &[f32]) -> bool {
+    let sorted = |light: &[f32]| {
+        let mut light = light.to_vec();
+        light.sort_unstable_by(f32::total_cmp);
+        light
+    };
+    let change = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>();
+    change(&sorted(a), &sorted(b)) < 0.3 * change(a, b)
+}
+
+// True when one picture (SMALL wide) is the other one moved sideways or up and down.
+fn moved_over(a: &[f32], b: &[f32], rows: usize) -> bool {
+    let average = |across: isize, down: isize| {
+        let (mut sum, mut count) = (0.0, 0);
+        for y in 0.max(-down)..(rows as isize).min(rows as isize - down) {
+            let (left, right) = (0.max(-across), (SMALL as isize).min(SMALL as isize - across));
+            let (from, to) = (((y + down) * SMALL as isize + across + left) as usize, (y * SMALL as isize + left) as usize);
+            let wide = (right - left) as usize;
+            sum += a[from..from + wide].iter().zip(&b[to..to + wide]).map(|(a, b)| (a - b).abs()).sum::<f32>();
+            count += wide;
+        }
+        sum / count.max(1) as f32
+    };
+    let most = 0.25 * average(0, 0);
+    let (across, down) = (SMALL as isize * 3 / 4, rows as isize * 3 / 4);
+    (-across..=across).any(|shift| average(shift, 0) < most) || (-down..=down).any(|shift| average(0, shift) < most)
+}
+
 // Finds cuts, frame by frame. A cut is a picture that is suddenly another one: it stands out from the frames around it,
 // so fast movement and a caption that changes are not cuts. A short transition (a flash, a whip) changes many frames in
-// a row: it counts when the pictures before and after it differ.
-#[derive(Default)]
+// a row: it counts when the pictures before and after it differ. In a slow one every frame between is made of both.
 struct CutMeter {
-    recent: std::collections::VecDeque<Look>, // the last 4 frames
-    changes: Vec<Change>,                     // how each frame differs from the one before it
-    busy: Option<(usize, Look)>,              // frames that change a lot in a row: the first, and the picture before it
-    transitions: Vec<(usize, usize, f64)>,    // the first and last frame of short transitions, and how different the pictures around them are
+    recent: std::collections::VecDeque<Arc<Look>>, // the last frames, enough for the longest blend
+    changes: Vec<Change>,                          // how each frame differs from the one before it
+    flat: Vec<bool>,                               // which frames are one flat tone
+    light: Vec<f32>,                               // how much light each frame has
+    busy: Option<(usize, Arc<Look>)>,              // frames that change a lot in a row: the first, and the picture before it
+    transitions: Vec<(usize, usize, f64)>,         // the first and last frame of short transitions, and how different the pictures around them are
+    held: HashSet<(usize, usize)>,                 // two sudden frames close together with one picture between them: a short shot
+    flashes: Vec<(usize, usize)>,                  // the first frame of a flash, and the first after it
+    blends: Vec<Blend>,
+    camera: Camera,
+    sudden: Option<usize>, // the last frame that changed a lot
+    step: usize,  // frames in about 1/25 s
+    short: usize, // frames in about 0.45 s, the longest fast transition
+    shot: usize,  // frames in the shortest shot: about 0.05 s, and at least 3
 }
 
 impl CutMeter {
     const BUSY: f32 = 0.15; // a frame that changes more than this is part of a transition (or of fast movement)
+    const MAYBE_CUT: f32 = 0.1;
+    const HELD: f32 = 0.3; // how different the first and last frame of a short shot may be
     const LONGEST: usize = 24; // frames of a transition: longer is a scene that moves
+    const BLENDS: [usize; 8] = [6, 8, 11, 15, 20, 26, 33, 42]; // the lengths of a slow change that are tried, in steps
+
+    fn new(fps: f64) -> CutMeter {
+        let step = (fps / 25.0).round().max(1.0) as usize;
+        CutMeter {
+            recent: Default::default(),
+            changes: Vec::new(),
+            flat: Vec::new(),
+            light: Vec::new(),
+            busy: None,
+            transitions: Vec::new(),
+            held: HashSet::new(),
+            flashes: Vec::new(),
+            blends: Vec::new(),
+            camera: Camera { fps, step, tall: 1.0, change: Vec::new(), moves: Vec::new() },
+            sudden: None,
+            step,
+            short: (fps * 0.45).round() as usize,
+            shot: ((fps * 0.05).round() as usize).max(3),
+        }
+    }
 
     fn add(&mut self, small: SmallLight) {
-        let now = Look { spread: small.spread(), edges: small.edges(), small };
+        let now = Arc::new(Look { spread: small.spread(), edges: small.edges(), small });
+        self.flat.push(now.flat());
+        self.light.push(now.light());
         if let Some(last) = self.recent.back() {
             let change = Change::between(last, &now);
             let frame = self.changes.len() + 1;
             self.changes.push(change);
+            if change.size() > Self::MAYBE_CUT {
+                self.sudden = Some(frame);
+            }
+            let near = 2 * self.step + 1;
+            self.camera.add(&last.small, &now.small, change.size() > 0.05 || self.sudden.is_some_and(|sudden| frame <= sudden + near));
+            if self.sudden == Some(frame) {
+                let count = self.recent.len();
+                for back in 1..=near.min(count - 1) {
+                    self.camera.look(frame - back, &self.recent[count - 1 - back].small, &self.recent[count - back].small);
+                }
+            }
+            // Two sudden frames close together: a shot between them ends as it starts, a transition does not.
+            if change.size() > Self::MAYBE_CUT {
+                let count = self.recent.len();
+                for long in self.shot..=self.short.min(count - 1) {
+                    if self.changes[frame - long - 1].size() > Self::MAYBE_CUT && Change::between(&self.recent[count - long], last).size() < Self::HELD {
+                        self.held.insert((frame - long, frame));
+                    }
+                }
+            }
             if self.busy.is_none() && change.size() > Self::BUSY {
-                self.busy = self.recent.pop_back().map(|before| (frame, before));
+                self.busy = Some((frame, last.clone()));
             }
             // Three calm frames: whatever it was is over.
             let calm = self.changes.len() >= 3 && self.changes[self.changes.len() - 3..].iter().all(|c| c.size() <= Self::BUSY);
@@ -423,8 +952,112 @@ impl CutMeter {
             }
         }
         self.recent.push_back(now);
-        if self.recent.len() > 4 {
+        if self.recent.len() > Self::BLENDS[Self::BLENDS.len() - 1] * self.step + 1 {
             self.recent.pop_front();
+        }
+        self.look_for_a_flash();
+        self.look_for_a_blend();
+        // How the camera moved around the newest blend, while its frames are here.
+        let (count, frame) = (self.recent.len(), self.changes.len());
+        let around = Camera::AROUND * self.step;
+        if let Some(blend) = self.blends.last().filter(|blend| frame <= blend.last.max(blend.middle + around)) {
+            for back in (0..count.saturating_sub(1)).rev().filter(|back| frame - back + around >= blend.first) {
+                self.camera.look(frame - back, &self.recent[count - 2 - back].small, &self.recent[count - 1 - back].small);
+            }
+        }
+    }
+
+    // The same picture as a few frames ago, with only light between them.
+    fn look_for_a_flash(&mut self) {
+        let (count, frame) = (self.recent.len(), self.changes.len());
+        for long in 1..=(8 * self.step).min(count.saturating_sub(2)) {
+            let first = frame - long;
+            if self.changes[first - 1].size() < 0.3 {
+                continue;
+            }
+            let (before, now) = (&self.recent[count - 2 - long], &self.recent[count - 1]);
+            let light = |look: &Look| look.light() > before.light() && (look.flat() || correlation(&before.small.light, &look.small.light).0 > 0.9);
+            // Light that comes on at once and stays is another picture. In a flash it goes back, in a fade it rises bit by bit.
+            let more = |n: usize| self.recent[n].light() - before.light();
+            let peak = (count - 1 - long..count - 1).map(more).fold(0.0, f32::max);
+            let passes = more(count - 1) < 0.5 * peak || more(count - 1 - long) < 0.7 * more(count - 1);
+            if passes && alike(&before.small.light, &now.small.light) > 0.95 && (count - 1 - long..count - 1).all(|n| light(&self.recent[n])) {
+                self.flashes.push((first, frame));
+                return;
+            }
+        }
+    }
+
+    // Two different pictures a while apart, with only mixtures of the two between them.
+    fn look_for_a_blend(&mut self) {
+        const POINTS: usize = 9;
+        let (count, frame) = (self.recent.len(), self.changes.len());
+        let b = &self.recent[count - 1];
+        let mut best: Option<Blend> = None;
+        for long in Self::BLENDS.map(|steps| steps * self.step).into_iter().take_while(|long| *long < count) {
+            let a = &self.recent[count - 1 - long];
+            if a.flat() || b.flat() {
+                continue;
+            }
+            let (one, two) = (&a.small.light, &b.small.light);
+            let away: Vec<f32> = one.iter().zip(two).map(|(a, b)| a - b).collect();
+            let all: f32 = away.iter().map(|d| d * d).sum();
+            let level = (all / away.len() as f32).sqrt();
+            // Nearly everywhere another picture: words that fade in change only their own place.
+            if level < 4.0 || away.iter().filter(|d| d.abs() > 0.25 * level).count() * 10 < away.len() * 6 || alike(one, two) > 0.6 {
+                continue;
+            }
+            // How much of the first picture is left at some moments between, as a dissolve and as a wipe.
+            let points = (long - 1).min(POINTS);
+            let (mut mixed, mut placed) = (vec![1.0], vec![1.0]);
+            let (mut mix_off, mut place_off) = (0.0, 0.0);
+            for n in 1..=points {
+                let between = &self.recent[count - 1 - long + n * long / (points + 1)].small.light;
+                let left = (between.iter().zip(two).zip(&away).map(|((m, b), d)| (m - b) * d).sum::<f32>() / all).clamp(0.0, 1.0);
+                let (mut off, mut firsts, mut seconds, mut neither) = (0.0, 0, 0, 0);
+                for ((m, b), d) in between.iter().zip(two).zip(&away) {
+                    off += (m - b - left * d).powi(2);
+                    // Which of the two this spot shows.
+                    if d.abs() > 0.5 * level {
+                        let part = (m - b) / d;
+                        if (part - 1.0).abs() < 0.3 { firsts += 1 } else if part.abs() < 0.3 { seconds += 1 } else { neither += 1 }
+                    }
+                }
+                mixed.push(left);
+                mix_off += off / all / points as f32;
+                placed.push(firsts as f32 / (firsts + seconds).max(1) as f32);
+                place_off += neither as f32 / (firsts + seconds + neither).max(1) as f32 / points as f32;
+            }
+            mixed.push(0.0);
+            placed.push(0.0);
+            // From one to the other, a little at a time, and never back.
+            let steady = |left: &[f32]| left.windows(2).all(|pair| pair[1] < pair[0] + 0.06 && pair[0] - pair[1] < 0.5) && left.iter().filter(|v| (0.1..0.9).contains(*v)).count() >= 3;
+            let left = if mix_off < 0.12 && steady(&mixed) { mixed } else if place_off < 0.3 && steady(&placed) { placed } else { continue };
+            // A camera that moves through one place: the same amounts of light and dark, or the same picture moved over.
+            if same_tones(one, two) || moved_over(one, two, a.small.rows) {
+                continue;
+            }
+            let change = f64::from(Change::between(a, b).size());
+            if best.as_ref().is_none_or(|best| change > best.change) {
+                let half = left.iter().position(|v| *v < 0.5).unwrap_or(1).max(1);
+                let part = (half - 1) as f32 + (left[half - 1] - 0.5) / (left[half - 1] - left[half]).max(1e-6);
+                let first = frame - long;
+                best = Some(Blend { moved: false, first, last: frame, middle: first + (part * long as f32 / (points + 1) as f32).round() as usize, change });
+            }
+        }
+        let Some(mut found) = best else { return };
+        // The same blend, seen again a frame later: keep where the two pictures differ most.
+        match self.blends.last_mut() {
+            Some(last) if found.middle.abs_diff(last.middle) <= 8 * self.step || found.first < last.middle => {
+                if found.change > last.change {
+                    found.moved = self.camera.one_picture(&self.recent, found.last - found.first);
+                    *last = found;
+                }
+            }
+            _ => {
+                found.moved = self.camera.one_picture(&self.recent, found.last - found.first);
+                self.blends.push(found);
+            }
         }
     }
 
@@ -439,14 +1072,64 @@ impl CutMeter {
     // The first frame of every new shot. 1.35: puts the usual threshold, 0.3, where it finds the most cuts and the
     // fewest false ones.
     fn cuts(&self, threshold: f64) -> Vec<usize> {
-        let mut cuts: Vec<usize> = (1..=self.changes.len()).filter(|frame| self.suddenness(*frame) * 1.35 >= threshold).collect();
+        // The first and last frame of each: one frame for a cut, more for a transition.
+        let mut cuts: Vec<(usize, usize)> = (1..=self.changes.len()).filter(|frame| self.suddenness(*frame) * 1.35 >= threshold).map(|frame| (frame, frame)).collect();
         for (first, last, change) in &self.transitions {
-            if change * 1.35 >= threshold * 2.0 && !cuts.iter().any(|cut| (*first..=*last + 1).contains(cut)) {
-                cuts.push((first + last) / 2);
+            if change * 1.35 >= threshold * 2.0 && !cuts.iter().any(|(cut, _)| (*first..=*last + 1).contains(cut)) {
+                cuts.push((*first, *last));
             }
         }
         cuts.sort_unstable();
-        cuts
+        let middle = |(first, last): &(usize, usize)| (first + last) / 2;
+        // The picture comes back after a flash.
+        cuts.retain(|cut| !self.flashes.iter().any(|(first, after)| (*first..=*after).contains(&middle(cut))));
+        cuts.retain(|cut| !self.camera.moves_through(cut.0, cut.1, middle(cut)) || (cut.0 == cut.1 && self.camera.jumps(cut.0)));
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for cut in cuts {
+            match merged.last_mut() {
+                Some(last) if cut.0 - middle(last) <= self.short && self.one_transition(last.1, cut.0) => last.1 = cut.1,
+                Some(last) if last.0 < last.1 && self.one_fade(middle(last), cut) => *last = cut,
+                Some(last) if cut.0 < cut.1 && self.one_fade(middle(&cut), *last) => {}
+                _ => merged.push(cut),
+            }
+        }
+        // A blend that touches one of these, or in the middle of the fast movement one of them is part of, is the same
+        // change, seen again.
+        let fast: Vec<(usize, usize)> = self.transitions.iter().map(|(first, last, _)| (*first, *last)).filter(|(first, last)| merged.iter().any(|cut| (*first..=*last + 1).contains(&middle(cut)))).collect();
+        let one_shot = |blend: &Blend| {
+            let (first, last, middle) = (blend.first, blend.last, blend.middle);
+            (blend.moved && !self.camera.pushes(first, last, middle)) || self.camera.moves_through(first, last, middle) || self.camera.zooms(middle)
+        };
+        for blend in self.blends.iter().filter(|blend| blend.change * 1.35 >= threshold && !one_shot(blend)) {
+            if !merged.iter().any(|cut| (blend.first <= cut.1 && cut.0 <= blend.last + 1) || self.one_fade(blend.middle, *cut)) && !fast.iter().any(|(first, last)| (*first..=*last).contains(&blend.middle)) {
+                merged.push((blend.middle, blend.middle));
+            }
+        }
+        merged.sort_unstable();
+        merged.iter().map(middle).collect()
+    }
+
+    // Is a blend the slow part of a fade to or from an empty picture, whose dark end is this cut? Then less than a second is
+    // between them, the light goes one way all that time, and at the cut it is nearly the empty picture's (at a cut to a plain card it is not).
+    // It is compared over a few frames: a video can show each picture twice.
+    fn one_fade(&self, blend: usize, (first, last): (usize, usize)) -> bool {
+        let few = 2 * self.step + 1;
+        let out = blend < first;
+        let (mut around, end) = if out { (last..=last + self.step, first - 1) } else { (first.saturating_sub(1 + self.step)..=first - 1, last) };
+        let Some(empty) = around.find(|frame| self.flat.get(*frame) == Some(&true)) else { return false };
+        let away = |frame: usize| (self.light[frame] - self.light[empty]).abs();
+        let mut between = if out { blend..first.saturating_sub(few) } else { last..blend.saturating_sub(few) };
+        blend.abs_diff(end) <= 25 * self.step && away(end) < 0.5 * away(blend) && between.all(|frame| (away(frame) > away(frame + few)) == out && away(frame) != away(frame + few))
+    }
+
+    // Are two sudden frames the two ends of one transition? A whip starts and stops, a fade goes to black and comes out of
+    // it: between them the picture changes nearly as much as at its ends, or is empty. A short shot between two cuts is
+    // calmer than its cuts, or a card that stays.
+    fn one_transition(&self, first: usize, last: usize) -> bool {
+        let change = |frame: usize| self.changes[frame - 1].size();
+        let ends = change(first).min(change(last));
+        let changing = (first + 1..last).all(|frame| change(frame) > 0.4 * ends);
+        (changing || self.flat[first..last].contains(&true)) && !self.held.contains(&(first, last))
     }
 }
 
@@ -520,9 +1203,20 @@ fn palette(input: &str, count: usize) -> Result<Vec<ColorShare>> {
     } else {
         let details = require_video(input)?;
         let last = last_frame_time(input, &details);
-        let times: Vec<f64> = (0..6).map(|n| ((f64::from(n) + 0.5) * last / 6.0).min(last)).collect();
-        pixels = grab_frames(input, &times, 160)?.into_iter().flatten().map(|f| f.pixels).collect();
+        for frame in frames_at(input, &color_times(last), 160)? {
+            pixels.extend(frame?.map(|f| f.pixels));
+        }
     }
+    main_colors(&pixels, count)
+}
+
+// The moments of a video its colors are read from.
+fn color_times(last: f64) -> Vec<f64> {
+    (0..6).map(|n| ((f64::from(n) + 0.5) * last / 6.0).min(last)).collect()
+}
+
+// The main colors of some small pictures (RGBA pixels), biggest share first.
+fn main_colors(pixels: &[Vec<u8>], count: usize) -> Result<Vec<ColorShare>> {
     // See-through pixels have no color to count (a cutout's empty background is not "black").
     let points: Vec<[f64; 3]> =
         pixels.iter().flat_map(|b| b.chunks_exact(4).filter(|p| p[3] >= 128).map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])).collect();
@@ -613,56 +1307,20 @@ pub fn colors(input: &str, count: usize, swatch: Option<&str>) -> Result<Answer>
 
 // RGB pixels (what the models want) from RGBA pixels.
 fn rgb_from(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
+    let mut rgb = vec![0; rgba.len() / 4 * 3];
+    for (to, from) in rgb.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
+        to.copy_from_slice(&from[..3]);
+    }
+    rgb
 }
 
-// Resize RGB pixels the way Transformers.js does for bilinear and bicubic (sharp's affine): every new pixel is read
-// from its point in the original (x * scale, measured from pixel corners like libvips), with no smoothing first.
-// Values stay whole numbers 0..255, as in a picture.
-fn resample(rgb: &[u8], width: u32, height: u32, to_width: u32, to_height: u32, cubic: bool) -> Vec<u8> {
-    let (w, h) = (width as isize, height as isize);
-    let at = |x: isize, y: isize, c: usize| f64::from(rgb[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize * 3 + c]);
-    let (sx, sy) = (f64::from(width) / f64::from(to_width), f64::from(height) / f64::from(to_height));
-    let mut out = Vec::with_capacity(to_width as usize * to_height as usize * 3);
-    for oy in 0..to_height {
-        let fy = f64::from(oy) * sy;
-        let (y0, ty) = (fy.floor(), fy - fy.floor());
-        for ox in 0..to_width {
-            let fx = f64::from(ox) * sx;
-            let (x0, tx) = (fx.floor(), fx - fx.floor());
-            let (x0, y0i) = (x0 as isize, y0 as isize);
-            for c in 0..3 {
-                let value = if cubic {
-                    let mut sum = 0.0;
-                    for j in -1..=2isize {
-                        let wy = cubic_weight(ty - j as f64);
-                        for i in -1..=2isize {
-                            sum += cubic_weight(tx - i as f64) * wy * at(x0 + i, y0i + j, c);
-                        }
-                    }
-                    sum
-                } else {
-                    let top = at(x0, y0i, c) * (1.0 - tx) + at(x0 + 1, y0i, c) * tx;
-                    let bottom = at(x0, y0i + 1, c) * (1.0 - tx) + at(x0 + 1, y0i + 1, c) * tx;
-                    top * (1.0 - ty) + bottom * ty
-                };
-                out.push(js_round(value).clamp(0.0, 255.0) as u8);
-            }
-        }
-    }
-    out
-}
-
-// Catmull-Rom, the bicubic of libvips.
-fn cubic_weight(t: f64) -> f64 {
-    let t = t.abs();
-    if t <= 1.0 {
-        (1.5 * t - 2.5) * t * t + 1.0
-    } else if t < 2.0 {
-        ((-0.5 * t + 2.5) * t - 4.0) * t + 2.0
-    } else {
-        0.0
-    }
+// RGB pixels at another size, every new pixel the average of the ones it covers (what the models were taught on).
+fn resized(rgb: &[u8], width: u32, height: u32, to_width: u32, to_height: u32) -> Result<Vec<u8>> {
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images};
+    let picture = images::ImageRef::new(width, height, rgb, PixelType::U8x3).context("Wrong pixel count for an AI model.")?;
+    let mut smaller = images::Image::new(to_width, to_height, PixelType::U8x3);
+    Resizer::new().resize(&picture, &mut smaller, &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)))?;
+    Ok(smaller.into_vec())
 }
 
 // RGB pixels as a model reads them: value / 255, then (value - mean) / std, as a red, a green and a blue plane.
@@ -685,38 +1343,12 @@ fn output_numbers(outputs: &ort::session::SessionOutputs, name: &str) -> Result<
     Ok((shape.iter().map(|&d| d as usize).collect(), data.to_vec()))
 }
 
-// A tokenizer from a model's tokenizer.json.
-fn load_tokenizer(name: &str) -> Result<Arc<tokenizers::Tokenizer>> {
-    let file = require_model(name)?.join("tokenizer.json");
-    load_model(&format!("tokenizer:{name}"), || {
-        let mut tokenizer = tokenizers::Tokenizer::from_file(&file).map_err(|e| anyhow!("Could not load {}: {e}", file.display()))?;
-        if name == "vision" {
-            // SigLIP 2 was trained on text padded (and cut) to 64 tokens.
-            tokenizer.with_padding(Some(tokenizers::PaddingParams {
-                strategy: tokenizers::PaddingStrategy::Fixed(64),
-                pad_id: 0,
-                pad_token: "<pad>".into(),
-                ..Default::default()
-            }));
-            tokenizer
-                .with_truncation(Some(tokenizers::TruncationParams { max_length: 64, ..Default::default() }))
-                .map_err(|e| anyhow!("{e}"))?;
-        }
-        Ok(tokenizer)
-    })
-}
-
-// Text as token numbers (with the model's special tokens).
-fn token_ids(tokenizer: &tokenizers::Tokenizer, text: &str) -> Result<Vec<i64>> {
-    let encoding = tokenizer.encode(text, true).map_err(|e| anyhow!("Could not read the text: {e}"))?;
-    Ok(encoding.get_ids().iter().map(|&id| i64::from(id)).collect())
-}
-
 // ---------- Meaning (SigLIP 2) ----------
 // Pictures and words become vectors (lists of 768 numbers); a picture and a description that mean
 // the same thing point the same way. score = sigmoid(similarity * SCALE + BIAS), SigLIP 2's own trained values.
 const SIGLIP_SCALE: f64 = 112.6689;
 const SIGLIP_BIAS: f64 = -16.7717;
+const LOOKED_AT_ONCE: usize = 4; // pictures in one run of the model: 16 are no faster and take 380 MB more
 
 // Pictures that could not be read: (number in the list, why).
 type Failed = Vec<(usize, String)>;
@@ -739,14 +1371,14 @@ fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<(Vec
     require_model("vision")?;
     let mut vectors: Vec<Vec<f32>> = vec![Vec::new(); pictures.len()];
     let mut failed = Vec::new();
-    for (b, batch) in pictures.chunks(16).enumerate() {
+    for (b, batch) in pictures.chunks(LOOKED_AT_ONCE).enumerate() {
         let mut data = Vec::new();
         let mut read = Vec::new(); // the numbers of the pictures in this batch that could be read
         for (k, picture) in batch.iter().enumerate() {
-            let n = b * 16 + k;
+            let n = b * LOOKED_AT_ONCE + k;
             match open_picture(picture) {
                 Ok(picture) => {
-                    data.extend(vision_input(&picture));
+                    data.extend(vision_input(&picture)?);
                     read.push(n);
                 }
                 Err(error) => failed.push((n, error.to_string().lines().next().unwrap_or("").to_string())),
@@ -764,14 +1396,14 @@ fn picture_vectors(pictures: &[String], cache_file: Option<&str>) -> Result<(Vec
         && let Some(first) = vectors.first()
     {
         let bytes: Vec<u8> = vectors.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-        fs::write(cache, json_text(&json!({ "names": names, "size": first.len(), "vectors": BASE64_STANDARD.encode(&bytes) })))?;
+        write_json_file(cache, &json!({ "names": names, "size": first.len(), "vectors": BASE64_STANDARD.encode(&bytes) }))?;
     }
     Ok((vectors, failed))
 }
 
-// SigLIP looks at 224x224 pictures (bilinear), values -1..1.
-fn vision_input(picture: &RgbaImage) -> Vec<f32> {
-    planes(&resample(&rgb_from(picture.as_raw()), picture.width(), picture.height(), 224, 224, false), [0.5; 3], [0.5; 3])
+// SigLIP looks at 224x224 pictures, values -1..1.
+fn vision_input(picture: &RgbaImage) -> Result<Vec<f32>> {
+    Ok(planes(&resized(&rgb_from(picture.as_raw()), picture.width(), picture.height(), 224, 224)?, [0.5; 3], [0.5; 3]))
 }
 
 fn vision_run(inputs: Vec<f32>) -> Result<Vec<Vec<f32>>> {
@@ -785,20 +1417,37 @@ fn vision_run(inputs: Vec<f32>) -> Result<Vec<Vec<f32>>> {
 // The SigLIP vectors of pictures in memory.
 fn vision_vectors(pictures: &[&RgbaImage]) -> Result<Vec<Vec<f32>>> {
     let mut vectors = Vec::new();
-    for batch in pictures.chunks(16) {
-        vectors.extend(vision_run(batch.iter().flat_map(|p| vision_input(p)).collect())?);
+    for batch in pictures.chunks(LOOKED_AT_ONCE) {
+        vectors.extend(vision_run(batch.iter().map(|p| vision_input(p)).collect::<Result<Vec<_>>>()?.concat())?);
     }
     Ok(vectors)
 }
 
-/// The SigLIP vector of a description. SigLIP 2 was trained on lowercase text padded to 64 tokens.
-pub fn words_vector(text: &str) -> Result<Vec<f32>> {
-    let tokenizer = load_tokenizer("vision")?;
-    let ids = token_ids(&tokenizer, &text.to_lowercase())?;
+/// The SigLIP vectors of descriptions. SigLIP 2 was trained on lowercase text padded (and cut) to 64 tokens.
+pub fn words_vectors(texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    const TOKENS: usize = 64;
+    let file = require_model("vision")?.join("tokenizer.json");
+    // Its list of 256,000 pieces of words takes as much memory as the model, so it goes before the model comes.
+    let tokenizer = tokenizers::Tokenizer::from_file(&file).map_err(|e| anyhow!("Could not load {}: {e}", file.display()))?;
+    let mut all = Vec::new();
+    for text in texts {
+        let encoding = tokenizer.encode(text.to_lowercase(), true).map_err(|e| anyhow!("Could not read the text: {e}"))?;
+        let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&id| i64::from(id)).collect();
+        if ids.len() > TOKENS {
+            ids.drain(TOKENS - 1..ids.len() - 1); // the last one marks the end
+        }
+        ids.resize(TOKENS, 0);
+        all.push(ids);
+    }
+    drop(tokenizer);
     let model = onnx_model("vision", "onnx/text_model_quantized.onnx")?;
     let mut session = lock(&model);
-    let outputs = session.run(ort::inputs!["input_ids" => Tensor::from_array(([1, ids.len()], ids))?])?;
-    Ok(unit(&output_numbers(&outputs, "pooler_output")?.1))
+    all.into_iter()
+        .map(|ids| {
+            let outputs = session.run(ort::inputs!["input_ids" => Tensor::from_array(([1, TOKENS], ids))?])?;
+            Ok(unit(&output_numbers(&outputs, "pooler_output")?.1))
+        })
+        .collect()
 }
 
 /// How well a picture fits a description, 0..1.
@@ -854,6 +1503,7 @@ struct Candidate {
     picture: String,
     file: String,
     time: Option<f64>,
+    span: (f64, f64), // the stretch of the video it stands for
 }
 
 /// Search a video, a picture or a folder by meaning: "a dog on a beach", "close-up of hands typing" (vision model).
@@ -864,7 +1514,7 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     if query.trim().is_empty() {
         bail!("Describe what to find with --query, e.g. --query \"a red car\".");
     }
-    let (top, every) = (options.top.unwrap_or(5), options.every.unwrap_or(1.0));
+    let (top, every) = (options.top.unwrap_or(5), seconds_between(options.every.unwrap_or(1.0))?);
     let is_folder = Path::new(input).is_dir();
     let files: Vec<String> = if is_folder {
         let mut names: Vec<String> = fs::read_dir(input)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| is_picture(n) || is_video(n)).collect();
@@ -883,7 +1533,7 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     let mut skipped: Vec<Value> = Vec::new();
     for file in &files {
         if is_picture(file) {
-            candidates.push(Candidate { picture: file.clone(), file: file.clone(), time: None });
+            candidates.push(Candidate { picture: file.clone(), file: file.clone(), time: None, span: (0.0, 0.0) });
             continue;
         }
         match video_candidates(file, every, &cache_root) {
@@ -894,7 +1544,9 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     }
 
     fs::create_dir_all(&cache_root)?;
-    let key = short_hash(&candidates.iter().map(|c| resolve(&c.picture)).collect::<Vec<_>>().join("|"));
+    // Which pictures, and as they are now: another picture may have taken a name. 3: how they are made small for the model.
+    let state = |c: &Candidate| format!("{}|{}|{}", resolve(&c.picture), fs::metadata(&c.picture).map_or(0, |file| file.len()), modified_ms(&c.picture));
+    let key = short_hash(&format!("3|{}", candidates.iter().map(state).collect::<Vec<_>>().join("|")));
     let pictures: Vec<String> = candidates.iter().map(|c| c.picture.clone()).collect();
     let (vectors, failed) = picture_vectors(&pictures, Some(&file_in(&cache_root, &format!("{key}.json"))))?;
     if !is_folder && let Some((_, error)) = failed.first() {
@@ -903,7 +1555,8 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     for (n, error) in &failed {
         skipped.push(json!({ "file": candidates[*n].file, "error": error }));
     }
-    let words = words_vector(query)?;
+    forget_model("vision", "vision");
+    let words = words_vectors(&[query])?.remove(0);
     // A picture that could not be read scores -1, so it is never a match.
     let scores: Vec<f64> = vectors.iter().map(|v| if v.is_empty() { -1.0 } else { match_score(v, &words) }).collect();
     let searched = scores.iter().filter(|s| **s >= 0.0).count();
@@ -938,9 +1591,7 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
         while last + 1 < candidates.len() && same_moment(last + 1) {
             last += 1;
         }
-        let start = round((candidates[first].time.unwrap_or(0.0) - every / 2.0).max(0.0));
-        let end = round(candidates[last].time.unwrap_or(0.0) + every / 2.0);
-        chosen.push((n, Some((start, end))));
+        chosen.push((n, Some((round(candidates[first].span.0), round(candidates[last].span.1)))));
     }
     let matches: Vec<Match> = chosen
         .iter()
@@ -978,26 +1629,26 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     answer(result)
 }
 
-// The frames of a video to search: one small frame from the middle of every `every` seconds, cached in
-// .joedit-cache/find (made again when the video changes).
+// The frames of a video to search: one small frame from the middle of every `every` seconds (the last stretch may be
+// shorter), cached in .joedit-cache/find (made again when the video changes).
 fn video_candidates(file: &str, every: f64, cache_root: &Path) -> Result<Vec<Candidate>> {
-    let length = video::info(file)?.duration;
-    let folder = cache_root.join(short_hash(&format!("{}|{}|{every}", resolve(file), modified_ms(file))));
+    let details = require_video(file)?;
+    let length = shown_length(file, &details);
+    let spans: Vec<(f64, f64)> = (0..((length / every - 0.01).ceil() as usize).max(1)).map(|n| (n as f64 * every, length.min((n + 1) as f64 * every))).collect();
+    let times: Vec<f64> = spans.iter().map(|(start, end)| round_to((start + end) / 2.0, 3)).collect();
+    let folder = cache_root.join(short_hash(&format!("4|{}|{}|{}|{every}", resolve(file), fs::metadata(file)?.len(), modified_ms(file))));
+    let picture = |n: usize| file_in(&folder, &format!("{n:05}.jpg"));
     if !folder.join("done").exists() {
         fs::create_dir_all(&folder)?;
-        ffmpeg(&strings!["-i", file, "-vf", format!("fps=1/{every},scale=384:-2"), "-q:v", "3", file_in(&folder, "%05d.jpg")])?;
+        for (n, frame) in frames_at(file, &times, frame_width(&details, 384))?.enumerate() {
+            if let Some(frame) = frame? {
+                save_picture(&picture_of(frame)?, &picture(n), 0)?;
+            }
+        }
         fs::write(folder.join("done"), "")?;
     }
-    let mut frames: Vec<String> = fs::read_dir(&folder)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".jpg")).collect();
-    frames.sort();
-    let mut candidates = Vec::new();
-    for (n, name) in frames.iter().enumerate() {
-        let time = round((n as f64 + 0.5) * every);
-        if time < length {
-            candidates.push(Candidate { picture: file_in(&folder, name), file: file.to_string(), time: Some(time) });
-        }
-    }
-    Ok(candidates)
+    let found = (0..times.len()).filter(|n| Path::new(&picture(*n)).exists());
+    Ok(found.map(|n| Candidate { picture: picture(n), file: file.to_string(), time: Some(round(times[n])), span: spans[n] }).collect())
 }
 
 // ---------- Things and faces ----------
@@ -1027,12 +1678,42 @@ pub fn object_labels() -> Result<Vec<String>> {
     Ok(labels.as_ref().clone())
 }
 
+// RGB pixels as the 640x640 picture D-FINE looks at: made smaller smoothly until the short side is 640 (a video's frames
+// come like that), then stretched, every new pixel from its four neighbours. Of the ways tried on 229 pictures judged by
+// eye this one found the most real things with the fewest that are not there.
+fn squared(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    const SIZE: usize = 640;
+    let picture = image::RgbImage::from_raw(width, height, rgb.to_vec()).context("Wrong pixel count for the objects model.")?;
+    let shrink = SIZE as f64 / f64::from(width.min(height));
+    let side = |v: u32| (f64::from(v) * shrink).round() as u32;
+    let small = if shrink < 1.0 { image::imageops::resize(&picture, side(width), side(height), FilterType::CatmullRom) } else { picture };
+    let (w, h) = (small.width() as usize, small.height() as usize);
+    let mut out = Vec::with_capacity(SIZE * SIZE * 3);
+    for row in 0..SIZE {
+        let y = row as f64 * h as f64 / SIZE as f64;
+        let (top, down) = (y as usize, y.fract());
+        for column in 0..SIZE {
+            let x = column as f64 * w as f64 / SIZE as f64;
+            let (left, across) = (x as usize, x.fract());
+            for c in 0..3 {
+                let at = |y: usize, x: usize| f64::from(small.as_raw()[(y.min(h - 1) * w + x.min(w - 1)) * 3 + c]);
+                let mixed = |y: usize| at(y, left) * (1.0 - across) + at(y, left + 1) * across;
+                out.push((mixed(top) * (1.0 - down) + mixed(top + 1) * down).round() as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+const THING: f64 = 0.505; // how sure the objects model must be
+const SAME: f64 = 0.65; // two boxes that overlap more are one thing
+
 // Things in a picture (RGB pixels), at least `min` sure, with D-FINE. what: only these kinds.
 fn detect_objects(rgb: &[u8], width: u32, height: u32, min: f64, what: Option<&[String]>) -> Result<Vec<Thing>> {
     let labels = object_labels()?;
     let model = onnx_model("objects", "onnx/model.onnx")?;
-    // D-FINE looks at a 640x640 picture (bilinear), values 0..1.
-    let data = planes(&resample(rgb, width, height, 640, 640, false), [0.0; 3], [1.0; 3]);
+    // D-FINE looks at a 640x640 picture, values 0..1.
+    let data = planes(&squared(rgb, width, height)?, [0.0; 3], [1.0; 3]);
     let mut session = lock(&model);
     let outputs = session.run(ort::inputs!["pixel_values" => Tensor::from_array(([1usize, 3, 640, 640], data))?])?;
     let (shape, logits) = output_numbers(&outputs, "logits")?;
@@ -1068,7 +1749,10 @@ fn detect_objects(rgb: &[u8], width: u32, height: u32, min: f64, what: Option<&[
         let (x1, y1) = (whole((cx + bw / 2.0) * w), whole((cy + bh / 2.0) * h));
         things.push(Thing { label, score: round_to(score, 3), x: round_to(x0, 1), y: round_to(y0, 1), width: round_to(x1 - x0, 1), height: round_to(y1 - y0, 1) });
     }
-    Ok(things)
+    // Several queries can guess the same thing, with nearly the same box: keep the surest.
+    let doubled = |n: usize| (0..things.len()).any(|k| k != n && things[k].label == things[n].label && (things[k].score, n) > (things[n].score, k) && overlap(&things[k], &things[n]) > SAME);
+    let single: Vec<Thing> = (0..things.len()).filter(|n| !doubled(*n)).map(|n| things[n].clone()).collect();
+    Ok(single)
 }
 
 // How much two boxes overlap: 0 = not at all, 1 = the same box.
@@ -1080,25 +1764,133 @@ fn overlap(a: &Thing, b: &Thing) -> f64 {
     shared / if union == 0.0 { 1.0 } else { union }
 }
 
+// Where a video's faces were looked for up close. The next check looks up close again only at those that need it to be
+// seen, and at what may be a face; everywhere only when the picture is another one (a new shot, or the camera moved on).
+#[derive(Default)]
+struct Closer {
+    light: Vec<f32>, // the picture that was looked at up close everywhere, 48 x 27
+    faces: Vec<Thing>,
+}
+
+impl Closer {
+    // Is this picture (RGB pixels) another one than the one that was looked at everywhere? Then it is now.
+    fn is_new(&mut self, rgb: &[u8], width: u32, height: u32) -> bool {
+        let (w, h) = (width as usize, height as usize);
+        let light: Vec<f32> = (0..48 * 27).map(|n| (((n / 48 * 2 + 1) * h / 54) * w + (n % 48 * 2 + 1) * w / 96) * 3).map(|at| luma(&rgb[at..at + 3]) as f32).collect();
+        let new = self.light.is_empty() || alike(&self.light, &light) < 0.5;
+        if new {
+            self.light = light;
+        }
+        new
+    }
+}
+
 // Faces in a picture (RGB pixels), with YuNet (OpenCV's face finder). min: how sure, 0..1.
-fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64) -> Result<Vec<Thing>> {
+// The model looks at 640x640 pixels: the whole picture made small first, then closer and closer, piece by piece, so small
+// faces in a big picture are found too. Up close a blurred shop window can look like a face, so a face that is large enough
+// to show in the smaller picture before must be seen there as well: how sure the model is of both sights counts.
+// closer: for the frames of a video, one after the other.
+fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64, closer: Option<&mut Closer>) -> Result<Vec<Thing>> {
+    const SIZE: u32 = 640;
+    const SHARED: u32 = 140; // how much of a piece its neighbour shows too: a face on the seam is whole in one of them
+    let mut scale = f64::from(SIZE) / f64::from(width.max(height));
+    let smallest = 8.0; // the model's finest grid: smaller than this it sees no face
+    let both = min + 0.05; // how sure two sights of one face must be on average
+    let faint = (2.0 * both - 1.0).max(0.1).min(min); // fainter than this, no other sight makes up for it
+    let mut faces: Vec<Thing> = Vec::new();
+    let mut first: Option<Vec<Thing>> = None; // the faces that the whole picture made small shows
+    let mut before: Option<(f64, Vec<Thing>)> = None; // the smaller picture's scale, and all it shows
+    let mut closer = closer;
+    // The only places to look at up close (None: everywhere).
+    let mut places = closer.as_mut().and_then(|closer| (!closer.is_new(rgb, width, height)).then(|| closer.faces.clone()));
+    loop {
+        let mut seen = Vec::new();
+        let side = |v: u32| (f64::from(v) * scale).round().max(1.0) as u32;
+        let (w, h) = (side(width), side(height));
+        let small = resized(rgb, width, height, w, h)?;
+        // Where the pieces start: spread evenly, the last one at the edge.
+        let starts = |side: u32| -> Vec<u32> {
+            let count = if side <= SIZE { 1 } else { (side - SHARED).div_ceil(SIZE - SHARED) };
+            (0..count).map(|n| if count == 1 { 0 } else { n * (side - SIZE) / (count - 1) }).collect()
+        };
+        for top in starts(h) {
+            for left in starts(w) {
+                let shows = |place: &Thing| {
+                    let (x, y) = ((place.x + place.width / 2.0) * scale - f64::from(left), (place.y + place.height / 2.0) * scale - f64::from(top));
+                    (0.0..f64::from(SIZE)).contains(&x) && (0.0..f64::from(SIZE)).contains(&y)
+                };
+                if before.is_some() && places.as_ref().is_some_and(|places| !places.iter().any(shows)) {
+                    continue;
+                }
+                for face in faces_in(&small, (w, h), left, top, faint)? {
+                    // A face that a seam cuts through is found whole in the next piece (or in the smaller picture).
+                    let edge = 4.0;
+                    let cut = (left > 0 && face.x < edge)
+                        || (top > 0 && face.y < edge)
+                        || (left + SIZE < w && face.x + face.width > f64::from(SIZE) - edge)
+                        || (top + SIZE < h && face.y + face.height > f64::from(SIZE) - edge);
+                    if !cut {
+                        seen.push(scale_thing(&Thing { x: face.x + f64::from(left), y: face.y + f64::from(top), ..face }, 1.0 / scale));
+                    }
+                }
+            }
+        }
+        let sure = |face: &&Thing| match &before {
+            Some((scale, others)) if face.width.max(face.height) * scale >= smallest => {
+                let other = others.iter().filter(|other| overlap(other, face) >= 0.3).map(|other| other.score).fold(0.0, f64::max);
+                (face.score + other) / 2.0 >= both
+            }
+            _ => true,
+        };
+        faces.extend(seen.iter().filter(|face| face.score >= min).filter(sure).cloned());
+        if scale > 0.6 {
+            break;
+        }
+        if before.is_none() && let Some(places) = &mut places {
+            places.extend(seen.iter().filter(|face| face.score < min).cloned());
+        }
+        first.get_or_insert_with(|| faces.clone());
+        if places.as_ref().is_some_and(Vec::is_empty) {
+            break;
+        }
+        before = Some((scale, seen));
+        scale = (scale * 2.0).min(1.0);
+    }
+    // Many cells see the same face, and each size again: keep the surest box and drop the ones on it.
+    faces.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<Thing> = Vec::new();
+    for face in faces {
+        if kept.iter().all(|k| overlap(k, &face) < 0.3 && covered(k, &face) < 0.6) {
+            kept.push(face);
+        }
+    }
+    if let Some(closer) = closer {
+        let first = first.unwrap_or_default();
+        closer.faces = kept.iter().filter(|face| first.iter().all(|other| overlap(other, face) < 0.3)).cloned().collect();
+    }
+    Ok(kept)
+}
+
+// How much of the smaller of two boxes the other covers, 0..1.
+fn covered(a: &Thing, b: &Thing) -> f64 {
+    let w = ((a.x + a.width).min(b.x + b.width) - a.x.max(b.x)).max(0.0);
+    let h = ((a.y + a.height).min(b.y + b.height) - a.y.max(b.y)).max(0.0);
+    w * h / (a.width * a.height).min(b.width * b.height).max(1e-9)
+}
+
+// The faces in one 640x640 piece of a picture (RGB pixels), with boxes in the piece's pixels.
+fn faces_in(rgb: &[u8], (width, height): (u32, u32), left: u32, top: u32, min: f64) -> Result<Vec<Thing>> {
     const SIZE: usize = 640;
     let model = onnx_model("faces", "face_detection_yunet_2023mar.onnx")?;
-    // YuNet looks at a 640x640 picture: scale ours to fit in the top-left corner. It wants B, G, R planes, 0..255.
-    let scale = (SIZE as f64 / f64::from(width)).min(SIZE as f64 / f64::from(height));
-    let w = (js_round(f64::from(width) * scale).max(1.0) as usize).min(SIZE);
-    let h = (js_round(f64::from(height) * scale).max(1.0) as usize).min(SIZE);
-    let picture = image::RgbImage::from_raw(width, height, rgb.to_vec()).context("Wrong pixel count for the faces model.")?;
-    let small = if (w as u32, h as u32) == (width, height) { picture } else { image::imageops::resize(&picture, w as u32, h as u32, FilterType::Lanczos3) };
-    let small = small.as_raw();
+    // It wants B, G, R planes, 0..255, and black where the picture ends.
     let mut data = vec![0f32; 3 * SIZE * SIZE];
-    for y in 0..h {
-        for x in 0..w {
-            let from = (y * w + x) * 3;
-            let to = y * SIZE + x;
-            data[to] = f32::from(small[from + 2]);
-            data[SIZE * SIZE + to] = f32::from(small[from + 1]);
-            data[2 * SIZE * SIZE + to] = f32::from(small[from]);
+    let (left, top, w, h) = (left as usize, top as usize, width as usize, height as usize);
+    for y in 0..SIZE.min(h - top) {
+        for x in 0..SIZE.min(w - left) {
+            let from = ((top + y) * w + left + x) * 3;
+            for c in 0..3 {
+                data[((2 - c) * SIZE + y) * SIZE + x] = f32::from(rgb[from + c]);
+            }
         }
     }
     let mut session = lock(&model);
@@ -1118,35 +1910,20 @@ fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64) -> Result<Vec<Thi
             let step = step as f64;
             let cx = ((cell % columns) as f64 + f64::from(boxes[cell * 4])) * step;
             let cy = ((cell / columns) as f64 + f64::from(boxes[cell * 4 + 1])) * step;
-            let bw = f64::from(boxes[cell * 4 + 2]).exp() * step;
-            let bh = f64::from(boxes[cell * 4 + 3]).exp() * step;
-            faces.push(Thing {
-                label: "face".into(),
-                score: round_to(score, 3),
-                x: round_to((cx - bw / 2.0) / scale, 1),
-                y: round_to((cy - bh / 2.0) / scale, 1),
-                width: round_to(bw / scale, 1),
-                height: round_to(bh / scale, 1),
-            });
+            let (bw, bh) = (f64::from(boxes[cell * 4 + 2]).exp() * step, f64::from(boxes[cell * 4 + 3]).exp() * step);
+            faces.push(Thing { label: "face".into(), score: round_to(score, 3), x: cx - bw / 2.0, y: cy - bh / 2.0, width: bw, height: bh });
         }
     }
-    // Many cells see the same face: keep the surest box and drop the ones that overlap it.
-    faces.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut kept: Vec<Thing> = Vec::new();
-    for face in faces {
-        if kept.iter().all(|k| overlap(k, &face) < 0.3) {
-            kept.push(face);
-        }
-    }
-    Ok(kept)
+    Ok(faces)
 }
 
 // Things or faces in RGB pixels. what: "face", or kinds of things (empty = all).
-fn detect(rgb: &[u8], width: u32, height: u32, what: &[String], min: Option<f64>) -> Result<Vec<Thing>> {
+// closer: for the frames of a video, one after the other.
+fn detect(rgb: &[u8], width: u32, height: u32, what: &[String], min: Option<f64>, closer: Option<&mut Closer>) -> Result<Vec<Thing>> {
     if what.iter().any(|w| w == "face") {
-        return detect_faces(rgb, width, height, min.unwrap_or(0.6));
+        return detect_faces(rgb, width, height, min.unwrap_or(0.6), closer);
     }
-    detect_objects(rgb, width, height, min.unwrap_or(0.5), (!what.is_empty()).then_some(what))
+    detect_objects(rgb, width, height, min.unwrap_or(THING), (!what.is_empty()).then_some(what))
 }
 
 // The model's old-style COCO names ("diningtable", "tvmonitor") as people write them ("dining table", "tv").
@@ -1225,18 +2002,40 @@ fn draw_things(canvas: &Canvas, (canvas_width, canvas_height): (f64, f64), thing
     Ok(())
 }
 
-// Frames of a video every `every` seconds, scaled to at most 640 wide (enough for the models),
+// The frames on screen every `every` seconds, as wide as the objects and faces models can use (their short side 640),
 // each with how many video pixels one frame pixel is. Decoded ahead on another thread while the models look.
 fn sample_frames(input: &str, every: f64) -> Result<impl Iterator<Item = Result<(Frame, f64)>>> {
     let details = require_video(input)?;
-    let reader = read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(frame_width(&details, details.width.min(640))), ..Default::default() })?.ahead(2);
-    Ok(reader.map(move |frame| {
-        frame.map(|mut frame| {
-            frame.time = round_to(frame.time, 3);
-            let scale = f64::from(details.width) / f64::from(frame.width);
-            (frame, scale)
-        })
+    Ok(check_frames(input, &details, every, model_width(&details))?.map(move |frame| {
+        let frame = frame?;
+        let scale = f64::from(details.width) / f64::from(frame.width);
+        Ok((frame, scale))
     }))
+}
+
+// How wide the objects and faces models want a video's frames.
+fn model_width(details: &video::VideoInfo) -> u32 {
+    let shrink = (640.0 / f64::from(details.width.min(details.height).max(1))).min(1.0);
+    frame_width(details, (f64::from(details.width) * shrink).round() as u32)
+}
+
+// The moments a video is checked at: every `every` seconds, from its first frame to its last.
+fn check_times(input: &str, details: &video::VideoInfo, every: f64) -> Result<Vec<f64>> {
+    let last = last_frame_time(input, details);
+    Ok((0..=(last / seconds_between(every)? + 0.01) as usize).map(|n| round_to(n as f64 * every, 3)).collect())
+}
+
+/// The seconds between two checks, when they can be that.
+pub fn seconds_between(every: f64) -> Result<f64> {
+    if !every.is_finite() || every < 0.001 {
+        bail!("--every is seconds between checks: a number of 0.001 or more, not {every}.");
+    }
+    Ok(every)
+}
+
+// The frame on screen at each of those moments.
+fn check_frames(input: &str, details: &video::VideoInfo, every: f64, width: u32) -> Result<impl Iterator<Item = Result<Frame>> + use<>> {
+    Ok(frames_at(input, &check_times(input, details, every)?, width)?.filter_map(Result::transpose))
 }
 
 // The same box measured in the original video's pixels.
@@ -1277,7 +2076,7 @@ pub fn objects(input: &str, options: &ObjectsOptions) -> Result<Answer> {
     if is_picture(input) {
         let picture = open_picture(input)?;
         let (width, height) = picture.dimensions();
-        let things = detect(&rgb_from(picture.as_raw()), width, height, &what, options.min)?;
+        let things = detect(&rgb_from(picture.as_raw()), width, height, &what, options.min, None)?;
         let mut result = json!({ "count": things.len(), "things": things });
         if let Some(draw) = &options.draw {
             save_picture(&drawn_picture(picture.as_raw(), width, height, &things, 1.0, true)?, draw, 0)?;
@@ -1287,37 +2086,18 @@ pub fn objects(input: &str, options: &ObjectsOptions) -> Result<Answer> {
     }
     let every = options.every.unwrap_or(1.0);
     let mut frames: Vec<Seen> = Vec::new();
+    let mut closer = Closer::default();
     let mut drawn: Vec<Tile> = Vec::new(); // frames with their boxes drawn on (only with draw)
     for frame in sample_frames(input, every)? {
         let (frame, scale) = frame?;
-        let found = detect(&rgb_from(&frame.pixels), frame.width, frame.height, &what, options.min)?;
+        let found = detect(&rgb_from(&frame.pixels), frame.width, frame.height, &what, options.min, Some(&mut closer))?;
         if options.draw.is_some() && !found.is_empty() {
             let picture = drawn_picture(&frame.pixels, frame.width, frame.height, &found, 1.0, true)?;
             drawn.push(tile_of(&picture, 320, format!("{}  {} found", format_time(frame.time), found.len())));
         }
         frames.push(Seen { time: frame.time, things: found.iter().map(|t| scale_thing(t, scale)).collect() });
     }
-    // Moments: when each kind is in view (gaps shorter than 1.5 checks are joined).
-    let mut labels: Vec<String> = frames.iter().flat_map(|f| f.things.iter().map(|t| t.label.clone())).collect();
-    labels.sort();
-    labels.dedup();
-    let mut seen = Vec::new();
-    for label in labels {
-        let mut moments: Vec<[f64; 2]> = Vec::new();
-        let mut most = 0;
-        for frame in &frames {
-            let count = frame.things.iter().filter(|t| t.label == label).count();
-            most = most.max(count);
-            if count == 0 {
-                continue;
-            }
-            match moments.last_mut() {
-                Some(last) if frame.time - last[1] <= every * 1.5 => last[1] = round(frame.time + every),
-                _ => moments.push([frame.time, round(frame.time + every)]),
-            }
-        }
-        seen.push(json!({ "label": label, "most": most, "moments": moments }));
-    }
+    let seen = seen_moments(&frames, every, shown_length(input, &require_video(input)?), 1);
     if let Some(draw) = &options.draw
         && !drawn.is_empty()
     {
@@ -1335,6 +2115,33 @@ pub fn objects(input: &str, options: &ObjectsOptions) -> Result<Answer> {
         result["draw"] = json!(draw);
     }
     answer(result)
+}
+
+// When each kind of thing is seen: its moments, and how many at once at most. A moment lasts to the next check, or to the
+// video's end (`length`). least: in how many checks a moment must be seen to count.
+fn seen_moments(frames: &[Seen], every: f64, length: f64, least: usize) -> Vec<Value> {
+    let mut labels: Vec<&str> = frames.iter().flat_map(|f| f.things.iter().map(|t| t.label.as_str())).collect();
+    labels.sort_unstable();
+    labels.dedup();
+    let mut seen = Vec::new();
+    for label in labels {
+        let mut moments: Vec<(f64, f64, usize)> = Vec::new(); // start, end, checks
+        let mut most = 0;
+        for frame in frames {
+            let count = frame.things.iter().filter(|t| t.label == label).count();
+            most = most.max(count);
+            if count == 0 {
+                continue;
+            }
+            match moments.last_mut() {
+                Some((_, end, checks)) if frame.time - *end <= every * 1.5 => (*end, *checks) = (round(frame.time + every), *checks + 1),
+                _ => moments.push((frame.time, round(frame.time + every), 1)),
+            }
+        }
+        let moments: Vec<[f64; 2]> = moments.into_iter().filter(|m| m.2 >= least).map(|(start, end, _)| [start, end.min(round(length)).max(start)]).collect();
+        seen.push(json!({ "label": label, "most": most, "moments": moments }));
+    }
+    seen
 }
 
 /// Where a tracked thing is at a moment (pixels).
@@ -1369,6 +2176,79 @@ fn json_indent1(value: &impl Serialize) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+// One thing's way through a video, while it is being followed.
+struct Trail {
+    points: Vec<TrackPoint>,
+    sure: usize,      // how many of its points there are up to the last one the model was sure of
+    colors: Vec<f32>, // what it looks like: how much of each of 64 colors
+}
+
+impl Trail {
+    // Where it should be at a time, if it goes on as it did.
+    fn expected(&self, time: f64) -> TrackPoint {
+        let last = self.points[self.points.len() - 1];
+        let Some(before) = self.points.len().checked_sub(2).map(|n| self.points[n]) else { return last };
+        let ahead = ((time - last.time) / (last.time - before.time).max(1e-6)).min(2.0);
+        TrackPoint { x: last.x + (last.x - before.x) * ahead, y: last.y + (last.y - before.y) * ahead, ..last }
+    }
+
+    // How much it looks like something with these colors (0..1).
+    fn alike(&self, colors: &[f32]) -> f64 {
+        self.colors.iter().zip(colors).map(|(a, b)| f64::from(a.min(*b))).sum()
+    }
+
+    // How likely it is that this path goes on with a thing (None: it cannot). sure: the model is sure of the thing;
+    // one it is not sure of must be where this one is.
+    fn fits(&self, thing: &Thing, colors: &[f32], time: f64, sure: bool) -> Option<f64> {
+        let last = self.points[self.points.len() - 1];
+        let alike = self.alike(colors);
+        [last, self.expected(time)]
+            .iter()
+            .filter_map(|place| {
+                let shared = overlap(&point_thing(place, ""), thing);
+                let size = place.width.hypot(place.height);
+                let away = ((place.x + place.width / 2.0) - (thing.x + thing.width / 2.0)).hypot((place.y + place.height / 2.0) - (thing.y + thing.height / 2.0)) / size;
+                let grown = (thing.width.hypot(thing.height) / size).ln().abs();
+                // Not where it was: then it must look the same and not be far.
+                let goes_on = if sure { shared > 0.1 || (alike > 0.5 && away < 1.6 && grown < 0.5) } else { shared > 0.3 && grown < 0.3 };
+                goes_on.then_some(shared + 0.5 * alike - 0.2 * away + if sure { 1.0 } else { 0.0 })
+            })
+            .reduce(f64::max)
+    }
+}
+
+// How much of each of 64 colors is in the middle of a thing's box (in the frame's own pixels).
+fn colors_in(frame: &Frame, thing: &Thing) -> Vec<f32> {
+    const SPOTS: usize = 16;
+    let mut colors = vec![0f32; 64];
+    for n in 0..SPOTS * SPOTS {
+        let part = |n: usize| 0.2 + 0.6 * (n as f64 + 0.5) / SPOTS as f64;
+        let x = ((thing.x + thing.width * part(n % SPOTS)).max(0.0) as u32).min(frame.width - 1);
+        let y = ((thing.y + thing.height * part(n / SPOTS)).max(0.0) as u32).min(frame.height - 1);
+        let p = &frame.pixels[((y * frame.width + x) * 4) as usize..];
+        colors[usize::from(p[0] >> 6) * 16 + usize::from(p[1] >> 6) * 4 + usize::from(p[2] >> 6)] += 1.0 / (SPOTS * SPOTS) as f32;
+    }
+    colors
+}
+
+// One number of a path (its left side, its width ...) made steady. An average over 5 checks takes out the trembling but
+// cuts corners, so where the path really turns a curve through the same 5 checks is used.
+fn steadied(values: &[f64], sizes: &[f64], n: usize) -> f64 {
+    let near = &values[n.saturating_sub(2)..(n + 3).min(values.len())];
+    if near.len() < 5 {
+        // Its ends: a straight line through what there is.
+        let count = near.len() as f64;
+        let (middle, mean) = ((count - 1.0) / 2.0, near.iter().sum::<f64>() / count);
+        let spread: f64 = (0..near.len()).map(|k| (k as f64 - middle).powi(2)).sum();
+        let slope = near.iter().enumerate().map(|(k, v)| (k as f64 - middle) * (v - mean)).sum::<f64>() / spread.max(1e-9);
+        return mean + slope * ((n - n.saturating_sub(2)) as f64 - middle);
+    }
+    let average = near.iter().sum::<f64>() / 5.0;
+    let curve = (-3.0 * near[0] + 12.0 * near[1] + 17.0 * near[2] + 12.0 * near[3] - 3.0 * near[4]) / 35.0;
+    let turns = ((curve - average).abs() / (0.03 * sizes[n].max(1.0))).min(1.0);
+    average + (curve - average) * turns
+}
+
 /// Follow one thing (the main person, the dog, a face) through a video and save where it is every `every` seconds.
 /// The box path is joined across short gaps and smoothed, so it can steer crops, follow-text and blur.
 /// The main thing is the one seen the longest (then the biggest). Saved as JSON: { label, width, height, every, points }.
@@ -1379,49 +2259,75 @@ pub fn track(input: &str, output: &str, what: &str, options: &TrackOptions) -> R
     let (width, height, duration) = (details.width, details.height, details.duration);
     let kinds = vec![what.to_string()];
     check_what(&kinds)?;
-    // 1. Things in every checked frame, joined into paths: each box continues the path it overlaps most.
-    let mut paths: Vec<Vec<TrackPoint>> = Vec::new();
+    // 1. Things in every checked frame, joined into paths: each box goes on with the path it fits best. A thing the
+    //    model is less sure of (half hidden, blurred by its own speed) can go on with a path, but not start one.
+    let sure = options.min.unwrap_or(if what == "face" { 0.6 } else { THING });
+    let mut paths: Vec<Trail> = Vec::new();
+    let mut closer = Closer::default();
     for frame in sample_frames(input, every)? {
         let (frame, scale) = frame?;
-        let mut found: Vec<Thing> = detect(&rgb_from(&frame.pixels), frame.width, frame.height, &kinds, options.min)?.iter().map(|t| scale_thing(t, scale)).collect();
-        found.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let found: Vec<(Thing, Vec<f32>)> =
+            detect(&rgb_from(&frame.pixels), frame.width, frame.height, &kinds, Some(sure * 0.5), Some(&mut closer))?.iter().map(|t| (scale_thing(t, scale), colors_in(&frame, t))).collect();
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for (p, path) in paths.iter().enumerate().filter(|(_, path)| frame.time - path.points[path.points.len() - 1].time <= 1.5) {
+            pairs.extend(found.iter().enumerate().filter_map(|(t, (thing, colors))| {
+                Some((path.fits(thing, colors, frame.time, thing.score >= sure)?, p, t))
+            }));
+        }
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut goes_on: HashMap<usize, usize> = HashMap::new(); // thing → path
         let mut used = HashSet::new();
-        for thing in found {
-            let mut best = None;
-            let mut best_overlap = 0.1;
-            for (n, path) in paths.iter().enumerate() {
-                let Some(last) = path.last() else { continue };
-                if used.contains(&n) || frame.time - last.time > 1.5 {
-                    continue; // a path ends after 1.5 s unseen
-                }
-                let shared = overlap(&point_thing(last, what), &thing);
-                if shared > best_overlap {
-                    best = Some(n);
-                    best_overlap = shared;
-                }
+        for (_, p, t) in pairs {
+            if !goes_on.contains_key(&t) && used.insert(p) {
+                goes_on.insert(t, p);
             }
+        }
+        for (t, (thing, colors)) in found.into_iter().enumerate() {
             let point = TrackPoint { time: frame.time, x: thing.x, y: thing.y, width: thing.width, height: thing.height };
-            let n = match best {
-                Some(n) => {
-                    paths[n].push(point);
-                    n
+            match goes_on.get(&t) {
+                Some(p) => {
+                    paths[*p].points.push(point);
+                    if thing.score >= sure {
+                        paths[*p].sure = paths[*p].points.len();
+                        paths[*p].colors.iter_mut().zip(colors).for_each(|(old, new)| *old += 0.2 * (new - *old));
+                    }
                 }
-                None => {
-                    paths.push(vec![point]);
-                    paths.len() - 1
-                }
-            };
-            used.insert(n);
+                None if thing.score >= sure => paths.push(Trail { points: vec![point], sure: 1, colors }),
+                None => {}
+            }
         }
     }
     if paths.is_empty() {
         bail!("No {what} was found in this video. Try --min 0.3, or look first: {CLI} look objects {}", serde_json::to_string(input)?);
     }
-    let size = |p: &Vec<TrackPoint>| p.iter().map(|q| q.width * q.height).sum::<f64>() / p.len() as f64;
-    paths.sort_by(|a, b| b.len().cmp(&a.len()).then(size(b).total_cmp(&size(a))));
-    let main = &paths[0];
+    let size = |p: &Trail| p.points.iter().map(|q| q.width * q.height).sum::<f64>() / p.points.len() as f64;
+    paths.sort_by(|a, b| b.points.len().cmp(&a.points.len()).then(size(b).total_cmp(&size(a))));
+    // It may have been hidden for a moment: a path that starts soon after it ends (or ends before it starts), looks the
+    // same and is about as big is the same thing. What a path ends with that the model was not sure of does not count:
+    // it may be what the thing went behind. When it comes out, one check can see it twice, once with what hid it: then
+    // one path ends with a box around the box the other starts with.
+    let mut main = paths.remove(0);
+    while let Some(n) = paths.iter().position(|path| {
+        let (a, b) = if path.points[0].time > main.points[0].time { (&main, path) } else { (path, &main) };
+        let (last, next) = (a.points[a.sure - 1], b.points[0]);
+        let away = (next.x + next.width / 2.0 - last.x - last.width / 2.0).hypot(next.y + next.height / 2.0 - last.y - last.height / 2.0);
+        let gap = next.time - last.time;
+        let twice = gap == 0.0 && a.points[0].time < next.time && covered(&point_thing(&last, ""), &point_thing(&next, "")) > 0.8;
+        (twice || (gap > 0.0 && gap <= 3.0)) && a.alike(&b.colors) > 0.6 && (size(b) / size(a)).ln().abs() < 0.7 && away < 1.5 * last.width.hypot(last.height)
+    }) {
+        let mut next = paths.remove(n);
+        if next.points[0].time < main.points[0].time {
+            std::mem::swap(&mut main, &mut next);
+        }
+        main.points.truncate(main.sure);
+        main.points.retain(|p| p.time < next.points[0].time);
+        main.sure = main.points.len() + next.sure;
+        main.points.extend(next.points);
+    }
+    let main = &main.points;
+    let others = paths.len();
 
-    // 2. A point at every check from the first sighting to the last (gaps filled in a straight line), then smoothed.
+    // 2. A point at every check from the first sighting to the last (gaps filled in a straight line), then steadied.
     let mut filled: Vec<TrackPoint> = Vec::new();
     for (n, a) in main.iter().enumerate() {
         filled.push(*a);
@@ -1433,13 +2339,13 @@ pub fn track(input: &str, output: &str, what: &str, options: &TrackOptions) -> R
             filled.push(TrackPoint { time: round_to(a.time + k as f64 * every, 3), x: mix(a.x, b.x), y: mix(a.y, b.y), width: mix(a.width, b.width), height: mix(a.height, b.height) });
         }
     }
-    let points: Vec<TrackPoint> = (0..filled.len())
-        .map(|n| {
-            let near = &filled[n.saturating_sub(2)..(n + 3).min(filled.len())]; // an average of 5 checks: steady, like a camera operator
-            let average = |key: fn(&TrackPoint) -> f64| round_to(near.iter().map(key).sum::<f64>() / near.len() as f64, 1);
-            TrackPoint { time: filled[n].time, x: average(|q| q.x), y: average(|q| q.y), width: average(|q| q.width), height: average(|q| q.height) }
-        })
-        .collect();
+    let sizes: Vec<f64> = filled.iter().map(|p| p.width.min(p.height)).collect();
+    let steady = |key: fn(&TrackPoint) -> f64| {
+        let values: Vec<f64> = filled.iter().map(key).collect();
+        (0..values.len()).map(|n| round_to(steadied(&values, &sizes, n), 1)).collect::<Vec<f64>>()
+    };
+    let (x, y, wide, tall) = (steady(|p| p.x), steady(|p| p.y), steady(|p| p.width), steady(|p| p.height));
+    let points: Vec<TrackPoint> = filled.iter().enumerate().map(|(n, p)| TrackPoint { time: p.time, x: x[n], y: y[n], width: wide[n].max(1.0), height: tall[n].max(1.0) }).collect();
     fs::write(output, json_indent1(&json!({ "label": what, "width": width, "height": height, "every": every, "points": points })))?;
 
     // 3. Optional sheet: 8 frames along the track with its box drawn on.
@@ -1462,7 +2368,7 @@ pub fn track(input: &str, output: &str, what: &str, options: &TrackOptions) -> R
         "start": start,
         "end": end,
         "coverage": round((end - start + every) / duration.max(every)),
-        "others": paths.len() - 1,
+        "others": others,
     }))
 }
 
@@ -1477,21 +2383,49 @@ pub struct Seen {
 pub fn things_over_time(input: &str, what: &[String], every: f64, min: Option<f64>) -> Result<Vec<Seen>> {
     check_what(what)?;
     let mut checks = Vec::new();
+    let mut closer = Closer::default();
     for frame in sample_frames(input, every)? {
         let (frame, scale) = frame?;
-        let found = detect(&rgb_from(&frame.pixels), frame.width, frame.height, what, min)?;
+        let found = detect(&rgb_from(&frame.pixels), frame.width, frame.height, what, min, Some(&mut closer))?;
         checks.push(Seen { time: frame.time, things: found.iter().map(|t| scale_thing(t, scale)).collect() });
     }
     Ok(checks)
 }
 
+const FACE: f64 = 0.7; // how sure the faces model must be
+
 /// Find faces (objects with what = ["face"]).
 /// min defaults to 0.7 (lower finds more faces, and more hands and patterns that only look like faces).
 pub fn faces(input: &str, options: &ObjectsOptions) -> Result<Answer> {
-    objects(input, &ObjectsOptions { what: Some(vec!["face".to_string()]), min: options.min.or(Some(0.7)), ..options.clone() })
+    objects(input, &ObjectsOptions { what: Some(vec!["face".to_string()]), min: options.min.or(Some(FACE)), ..options.clone() })
 }
 
-// ---------- Read text (OCR, Florence-2) ----------
+// ---------- Read text (OCR, PP-OCRv6) ----------
+
+/// Why text is not read here, and the command that changes it (None: it is read). Every answer that leaves reading out
+/// says this. An install from before 4.1 has another reading model, which is not used any more.
+pub fn reading_left_out() -> Option<String> {
+    if is_model_installed("read") {
+        return None;
+    }
+    let old = MODELS.join("onnx-community").join("Florence-2-base-ft");
+    let old = if old.exists() { format!(" The old reading model is not used any more: you can delete {}", path_string(&old)) } else { String::new() };
+    Some(format!("The words in the picture were not read. To read them: {CLI} install read{old}"))
+}
+
+fn can_read() -> Result<()> {
+    match reading_left_out() {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
+    }
+}
+
+// Which AI models were not there, how to add each, and what to know about the reading model.
+fn not_used(missing: &[&str]) -> String {
+    let installs: Vec<String> = missing.iter().map(|model| format!("{CLI} install {model}")).collect();
+    let old = reading_left_out().filter(|_| missing.contains(&"read")).map(|why| format!(". {why}")).unwrap_or_default();
+    format!("AI models not installed (their parts are left out): {}. Add with: {}{old}", missing.join(", "), installs.join(", "))
+}
 
 /// A line of text found in a picture, with its box in pixels.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1503,139 +2437,266 @@ pub struct TextLine {
     pub height: f64,
 }
 
-// Florence-2's text decoder: 6 layers, 12 heads of 64 numbers (config.json), and its special tokens.
-const DECODER_LAYERS: usize = 6;
-const DECODER_HEADS: usize = 12;
-const HEAD_SIZE: usize = 64;
-const BOS: i64 = 0; // <s>, forced first
-const EOS: i64 = 2; // </s>, the end (and the decoder's start token)
-const MAX_NEW_TOKENS: usize = 512;
-
-// Words as Florence-2's token vectors (embed_tokens.onnx): [count, 768] numbers.
-fn embed_tokens(ids: &[i64]) -> Result<(usize, Vec<f32>)> {
-    let model = onnx_model("read", "onnx/embed_tokens.onnx")?;
-    let mut session = lock(&model);
-    let outputs = session.run(ort::inputs!["input_ids" => Tensor::from_array(([1, ids.len()], ids.to_vec()))?])?;
-    let (shape, data) = output_numbers(&outputs, "inputs_embeds")?;
-    Ok((shape[2], data))
+// A line of text's place: a box that may be turned. `along` points the way the line runs (one pixel long).
+struct Slanted {
+    centre: [f64; 2],
+    along: [f64; 2],
+    width: f64,
+    height: f64,
 }
 
-// Tidy the spaces the tokenizer leaves before punctuation (clean_up_tokenization_spaces in tokenizer_config.json).
-fn clean_up_spaces(text: &str) -> String {
-    let pairs = [(" .", "."), (" ?", "?"), (" !", "!"), (" ,", ","), (" ' ", "'"), (" n't", "n't"), (" 'm", "'m"), (" 's", "'s"), (" 've", "'ve"), (" 're", "'re")];
-    pairs.iter().fold(text.to_string(), |text, (from, to)| text.replace(from, to))
-}
-
-static QUAD_BOXES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(.+?)<loc_(\d+)><loc_(\d+)><loc_(\d+)><loc_(\d+)><loc_(\d+)><loc_(\d+)><loc_(\d+)><loc_(\d+)>").expect("regex"));
-
-// The lines of text in RGB pixels, top to bottom, with Florence-2 (its "<OCR_WITH_REGION>" task).
-fn read_lines(rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextLine>> {
-    require_model("read")?;
-    let tokenizer = load_tokenizer("read")?;
-    // 1. The picture as Florence-2 sees it: 768x768 (bicubic), normalized like CLIP.
-    let pixels = planes(&resample(rgb, width, height, 768, 768, true), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]);
-    let image_features = {
-        let model = onnx_model("read", "onnx/vision_encoder.onnx")?;
-        let mut session = lock(&model);
-        let outputs = session.run(ort::inputs!["pixel_values" => Tensor::from_array(([1usize, 3, 768, 768], pixels))?])?;
-        output_numbers(&outputs, "image_features")?.1
-    };
-    // 2. The picture, then the task's question, through the encoder.
-    let prompt = token_ids(&tokenizer, "What is the text in the image, with regions?")?;
-    let (hidden, text_features) = embed_tokens(&prompt)?;
-    let mut inputs_embeds = image_features;
-    inputs_embeds.extend(text_features);
-    let length = inputs_embeds.len() / hidden;
-    let encoded = {
-        let model = onnx_model("read", "onnx/encoder_model_q4.onnx")?;
-        let mut session = lock(&model);
-        let outputs = session.run(ort::inputs![
-            "attention_mask" => Tensor::from_array(([1, length], vec![1i64; length]))?,
-            "inputs_embeds" => Tensor::from_array(([1, length, hidden], inputs_embeds))?,
-        ])?;
-        output_numbers(&outputs, "last_hidden_state")?.1
-    };
-    // 3. Write the answer one token at a time. Transformers.js takes the likeliest token each step (its beam search
-    //    keeps one beam), with the model's generation_config.json: <s> first, no 3 tokens repeated, </s> at the limit.
-    let decoder = onnx_model("read", "onnx/decoder_model_merged_q4.onnx")?;
-    let encoder_states = Tensor::from_array(([1, length, hidden], encoded))?;
-    let encoder_mask = Tensor::from_array(([1, length], vec![1i64; length]))?;
-    let mut past: Vec<(String, DynValue)> = Vec::new();
-    for layer in 0..DECODER_LAYERS {
-        for part in ["decoder.key", "decoder.value", "encoder.key", "encoder.value"] {
-            let empty = Tensor::from_array(([1, DECODER_HEADS, 0, HEAD_SIZE], Vec::<f32>::new()))?;
-            past.push((format!("past_key_values.{layer}.{part}"), empty.into_dyn()));
-        }
+impl Slanted {
+    // A point of the box, from (-0.5, -0.5), where the line starts, to (0.5, 0.5).
+    fn at(&self, across: f64, down: f64) -> [f64; 2] {
+        let ([ax, ay], (w, h)) = (self.along, (across * self.width, down * self.height));
+        [self.centre[0] + ax * w - ay * h, self.centre[1] + ay * w + ax * h]
     }
-    let max_length = 1 + MAX_NEW_TOKENS;
-    let mut tokens: Vec<i64> = vec![EOS];
-    loop {
-        let (_, embeds) = embed_tokens(&tokens[tokens.len() - 1..])?;
-        let first = tokens.len() == 1;
-        let mut inputs: Vec<(Cow<str>, SessionInputValue)> = vec![
-            ("encoder_attention_mask".into(), (&encoder_mask).into()),
-            ("encoder_hidden_states".into(), (&encoder_states).into()),
-            ("inputs_embeds".into(), Tensor::from_array(([1, 1, hidden], embeds))?.into()),
-            ("use_cache_branch".into(), Tensor::from_array(([1usize], vec![!first]))?.into()),
-        ];
-        for (name, value) in &past {
-            inputs.push((name.as_str().into(), value.into()));
+
+    // The smallest box, turned less than 45 degrees, around points.
+    fn around(points: &[[f64; 2]]) -> Slanted {
+        let mut best: Option<Slanted> = None;
+        let hull = hull(points);
+        for (n, a) in hull.iter().enumerate() {
+            let b = hull[(n + 1) % hull.len()];
+            let length = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+            // The side's direction, or the one across it: whichever is nearer to level.
+            let [mut x, mut y] = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
+            if y.abs() > x.abs() {
+                (x, y) = (y, -x);
+            }
+            if x < 0.0 {
+                (x, y) = (-x, -y);
+            }
+            let range = |[x, y]: [f64; 2]| hull.iter().map(|p| p[0] * x + p[1] * y).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| (low.min(v), high.max(v)));
+            let ((left, right), (top, bottom)) = (range([x, y]), range([-y, x]));
+            let (width, height) = (right - left + 1.0, bottom - top + 1.0);
+            if best.as_ref().is_none_or(|b| width * height < b.width * b.height - 1e-6) {
+                let (u, v) = ((left + right + 1.0) / 2.0, (top + bottom + 1.0) / 2.0);
+                best = Some(Slanted { centre: [u * x - v * y, u * y + v * x], along: [x, y], width, height });
+            }
         }
-        let mut session = lock(&decoder);
-        let mut outputs = session.run(inputs)?;
-        let (_, mut logits) = output_numbers(&outputs, "logits")?;
-        // No 3 tokens in a row twice: ban what came after the last 2 tokens before.
-        if tokens.len() >= 2 {
-            let tail = &tokens[tokens.len() - 2..];
-            for window in tokens.windows(3) {
-                if window[..2] == *tail {
-                    logits[window[2] as usize] = f32::NEG_INFINITY;
+        best.unwrap_or(Slanted { centre: points[0], along: [1.0, 0.0], width: 1.0, height: 1.0 })
+    }
+}
+
+// The corners of the smallest rubber band around points (Andrew's monotone chain).
+fn hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut points = points.to_vec();
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let half = |points: &mut dyn Iterator<Item = [f64; 2]>| {
+        let mut side: Vec<[f64; 2]> = Vec::new();
+        for p in points {
+            while let [.., a, b] = side[..]
+                && (b[0] - a[0]) * (p[1] - a[1]) <= (b[1] - a[1]) * (p[0] - a[0])
+            {
+                side.pop();
+            }
+            side.push(p);
+        }
+        side.pop();
+        side
+    };
+    let mut all = half(&mut points.iter().copied());
+    all.extend(half(&mut points.iter().rev().copied()));
+    if all.is_empty() { points[..1].to_vec() } else { all }
+}
+
+// Where lines of text are in a picture. The model answers how likely each pixel is the heart of a line; every patch of
+// likely pixels is one line. The numbers are the model's own (inference.yml).
+fn text_places(picture: &image::RgbImage) -> Result<Vec<Slanted>> {
+    const LIKELY: f32 = 0.2;
+    const SURE: f32 = 0.45;
+    const GROW: f64 = 1.4; // from a line's heart to its edges
+    const LONGEST: f64 = 1280.0;
+    let (width, height) = (f64::from(picture.width()), f64::from(picture.height()));
+    let scale = (LONGEST / width.max(height)).min(1.0);
+    let whole = |side: f64| ((side * scale / 32.0).round().max(1.0) * 32.0) as u32;
+    let (w, h) = (whole(width), whole(height));
+    let small = image::imageops::resize(picture, w, h, FilterType::Triangle);
+    // The model was taught on blue, green, red.
+    let mut data = planes(small.as_raw(), [0.406, 0.456, 0.485], [0.225, 0.224, 0.229]);
+    let (w, h) = (w as usize, h as usize);
+    swap_red_and_blue(&mut data);
+    let model = onnx_model("read-boxes", "inference.onnx")?;
+    let likely = {
+        let mut session = lock(&model);
+        let outputs = session.run(ort::inputs!["x" => Tensor::from_array(([1, 3, h, w], data))?])?;
+        output_numbers(&outputs, "fetch_name_0")?.1
+    };
+    let mut places = Vec::new();
+    let mut seen = vec![false; w * h];
+    for start in 0..w * h {
+        if seen[start] || likely[start] <= LIKELY {
+            continue;
+        }
+        // One patch: its pixels that touch the outside.
+        let (mut waiting, mut rim) = (vec![start], Vec::new());
+        seen[start] = true;
+        while let Some(at) = waiting.pop() {
+            let (x, y) = (at % w, at / w);
+            let mut inside = 0;
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let near = ny * w + nx;
+                    if likely[near] > LIKELY {
+                        inside += 1;
+                        if !seen[near] {
+                            seen[near] = true;
+                            waiting.push(near);
+                        }
+                    }
                 }
             }
-        }
-        let forced = if first { Some(BOS) } else if tokens.len() == max_length - 1 { Some(EOS) } else { None };
-        let next = match forced {
-            Some(token) => token,
-            None => (0..logits.len()).fold(0, |best, k| if logits[k] > logits[best] { k } else { best }) as i64,
-        };
-        tokens.push(next);
-        if next == EOS || tokens.len() >= max_length {
-            break;
-        }
-        // Keep what the decoder remembers: its own keys and values grow each step; the encoder's come from the first step.
-        let mut kept = Vec::new();
-        for (name, old) in past.drain(..) {
-            if !first && name.contains(".encoder.") {
-                kept.push((name, old));
-            } else {
-                let present = name.replace("past_key_values", "present");
-                let value = outputs.remove(present.as_str()).with_context(|| format!("The read model gave no \"{present}\"."))?;
-                kept.push((name, value));
+            if inside < 9 {
+                rim.push([x as f64, y as f64]);
             }
         }
-        past = kept;
+        let mut place = Slanted::around(&rim);
+        if place.width.min(place.height) < 3.0 {
+            continue;
+        }
+        // How sure the model is, over the whole box.
+        let (across, down) = (place.width.ceil(), place.height.ceil());
+        let spots = (0..down as usize).flat_map(|y| (0..across as usize).map(move |x| ((x as f64 + 0.5) / across - 0.5, (y as f64 + 0.5) / down - 0.5)));
+        let sure: f32 = spots.map(|(x, y)| place.at(x, y)).map(|[x, y]| likely[(y as usize).min(h - 1) * w + (x as usize).min(w - 1)]).sum::<f32>() / (across * down) as f32;
+        if sure < SURE {
+            continue;
+        }
+        let grow = place.width * place.height * GROW / (place.width + place.height);
+        (place.width, place.height) = (place.width + grow, place.height + grow);
+        // In the picture's own pixels (its shape changed a little: sides are whole 32s).
+        let (sx, sy) = (width / w as f64, height / h as f64);
+        place.centre = [place.centre[0] * sx, place.centre[1] * sy];
+        let [ax, ay] = [place.along[0] * sx, place.along[1] * sy];
+        place.width *= ax.hypot(ay);
+        place.height *= (place.along[1] * sx).hypot(place.along[0] * sy);
+        place.along = [ax / ax.hypot(ay), ay / ax.hypot(ay)];
+        places.push(place);
     }
+    Ok(places)
+}
 
-    // 4. The answer: each line of text followed by the 4 corners of its box (x1, y1, ... x4, y4), in 1000ths of the picture.
-    let ids: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
-    let text = clean_up_spaces(&tokenizer.decode(&ids, false).map_err(|e| anyhow!("{e}"))?).replace("<s>", "").replace("</s>", "");
-    let size = [f64::from(width), f64::from(height)];
-    let mut lines = Vec::new();
-    for found in QUAD_BOXES.captures_iter(&text) {
-        let corners: Vec<f64> = (0..8).map(|i| (js_number(&found[i + 2]) + 0.5) / 1000.0 * size[i % 2]).collect();
-        let xs: Vec<f64> = corners.iter().step_by(2).copied().collect();
-        let ys: Vec<f64> = corners.iter().skip(1).step_by(2).copied().collect();
-        let x = xs.iter().copied().fold(f64::INFINITY, f64::min);
-        let y = ys.iter().copied().fold(f64::INFINITY, f64::min);
-        let right = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let bottom = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let words = found[1].trim().replace("<pad>", "").trim().to_string();
-        lines.push(TextLine { text: words, x: round_to(x, 1), y: round_to(y, 1), width: round_to(right - x, 1), height: round_to(bottom - y, 1) });
+// Three planes (red, green, blue) as blue, green, red.
+fn swap_red_and_blue(planes: &mut [f32]) {
+    let third = planes.len() / 3;
+    let (red, rest) = planes.split_at_mut(third);
+    red.swap_with_slice(&mut rest[third..]);
+}
+
+// The letters the read model knows, in its order (the list at the end of its inference.yml).
+fn letters() -> Result<Arc<Vec<String>>> {
+    let file = require_model("read")?.join("inference.yml");
+    load_model("read:letters", || {
+        let text = fs::read_to_string(&file)?;
+        let (_, list) = text.split_once("character_dict:").context("The read model's inference.yml has no letters.")?;
+        let mut letters = vec![String::new()]; // 0: no letter
+        for line in list.lines().filter_map(|l| l.trim_start_matches(' ').strip_prefix("- ")) {
+            let quoted = line.len() > 2 && line.starts_with('\'') && line.ends_with('\'');
+            letters.push(if quoted { line[1..line.len() - 1].replace("\'\'", "'") } else { line.to_string() });
+        }
+        letters.push(" ".into());
+        Ok(letters)
+    })
+}
+
+// The words in one line of a picture, and how sure the model is (0..1). turned: the line runs from top to bottom.
+fn read_line(picture: &image::RgbImage, place: &Slanted, turned: bool) -> Result<(String, f64)> {
+    const TALL: usize = 48; // the model reads lines 48 high, and 320 wide or more
+    let (long, tall) = if turned { (place.height, place.width) } else { (place.width, place.height) };
+    let (long, tall) = (long.round().max(1.0) as u32, tall.round().max(1.0) as u32);
+    let pixel = |x: i64, y: i64| picture.get_pixel(x.clamp(0, i64::from(picture.width()) - 1) as u32, y.clamp(0, i64::from(picture.height()) - 1) as u32).0;
+    let cut = image::RgbImage::from_fn(long, tall, |x, y| {
+        let (u, v) = ((f64::from(x) + 0.5) / f64::from(long) - 0.5, (f64::from(y) + 0.5) / f64::from(tall) - 0.5);
+        let [x, y] = if turned { place.at(-v, u) } else { place.at(u, v) };
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (left, top, tx, ty) = (x.floor() as i64, y.floor() as i64, x - x.floor(), y - y.floor());
+        let corners = [pixel(left, top), pixel(left + 1, top), pixel(left, top + 1), pixel(left + 1, top + 1)];
+        image::Rgb(std::array::from_fn(|c| {
+            let [a, b, d, e] = corners.map(|p| f64::from(p[c]));
+            ((a * (1.0 - tx) + b * tx) * (1.0 - ty) + (d * (1.0 - tx) + e * tx) * ty).round() as u8
+        }))
+    });
+    let wide = (f64::from(long) / f64::from(tall) * TALL as f64).ceil().clamp(1.0, 3200.0) as u32;
+    let small = image::imageops::resize(&cut, wide, TALL as u32, FilterType::Triangle);
+    let columns = (wide as usize).max(320);
+    let mut data = vec![0f32; 3 * TALL * columns];
+    for (x, y, pixel) in small.enumerate_pixels() {
+        for c in 0..3 {
+            data[((2 - c) * TALL + y as usize) * columns + x as usize] = f32::from(pixel.0[c]) / 127.5 - 1.0;
+        }
     }
-    // A box too thin to hold text is a misread.
-    lines.retain(|l| !l.text.is_empty() && l.width >= 4.0 && l.height >= 4.0);
-    lines.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
-    Ok(lines)
+    let model = onnx_model("read", "inference.onnx")?;
+    let (shape, scores) = {
+        let mut session = lock(&model);
+        let outputs = session.run(ort::inputs!["x" => Tensor::from_array(([1, 3, TALL, columns], data))?])?;
+        output_numbers(&outputs, "fetch_name_0")?
+    };
+    // Every few pixels one guess: a letter, the same letter as before, or none. Between words the model often says none
+    // and thinks of a space only a little, which it never does inside a word.
+    const MAYBE_SPACE: f32 = 0.05;
+    let letters = letters()?;
+    let space = letters.len() - 1;
+    let (mut text, mut sure, mut count, mut last, mut spaced) = (String::new(), 0.0, 0, 0, 0f32);
+    for guess in scores.chunks_exact(shape[2]) {
+        let best = (0..guess.len()).fold(0, |best, k| if guess[k] > guess[best] { k } else { best });
+        if best != 0 && best != last {
+            if spaced > MAYBE_SPACE && best != space && !text.ends_with(' ') {
+                text.push(' ');
+            }
+            text += letters.get(best).map_or("", String::as_str);
+            sure += f64::from(guess[best]);
+            count += 1;
+            spaced = 0.0;
+        } else {
+            spaced = spaced.max(guess.get(space).copied().unwrap_or(0.0));
+        }
+        last = best;
+    }
+    Ok((text.trim().to_string(), sure / f64::from(count.max(1))))
+}
+
+// The lines of text in RGB pixels in reading order, with PP-OCRv6: one small model finds the lines, another reads each.
+fn read_lines(rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextLine>> {
+    can_read()?;
+    let picture = image::RgbImage::from_raw(width, height, rgb.to_vec()).context("Wrong pixel count for the read model.")?;
+    let mut lines = Vec::new();
+    for place in text_places(&picture)? {
+        let mut read = read_line(&picture, &place, false)?;
+        // A box much taller than wide is one thin letter, or a line that runs down.
+        if place.height > 1.5 * place.width {
+            let turned = read_line(&picture, &place, true)?;
+            if turned.1 > read.1 {
+                read = turned;
+            }
+        }
+        let (text, sure) = read;
+        // Real lines come out at 0.93 and more; patterns that only look like letters at up to 0.87.
+        if text.is_empty() || sure < 0.88 {
+            continue;
+        }
+        // The model's box has air around the letters: a tenth of the line's height on each side.
+        let air = 0.2 * place.width.min(place.height);
+        let place = Slanted { width: place.width - air, height: place.height - air, ..place };
+        let corners = [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].map(|(u, v)| place.at(u, v));
+        let range = |axis: usize, most: u32| {
+            let (low, high) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), p| (low.min(p[axis]), high.max(p[axis])));
+            (low.max(0.0), high.min(f64::from(most)))
+        };
+        let ((left, right), (top, bottom)) = (range(0, width), range(1, height));
+        lines.push(TextLine { text, x: round_to(left, 1), y: round_to(top, 1), width: round_to(right - left, 1), height: round_to(bottom - top, 1) });
+    }
+    // Top to bottom; lines side by side, left to right.
+    lines.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let mut rows: Vec<Vec<TextLine>> = Vec::new();
+    for line in lines {
+        let middle = |l: &TextLine| l.y + l.height / 2.0;
+        match rows.last_mut() {
+            Some(row) if (middle(&line) - middle(&row[0])).abs() < 0.5 * line.height.min(row[0].height) => row.push(line),
+            _ => rows.push(vec![line]),
+        }
+    }
+    rows.iter_mut().for_each(|row| row.sort_by(|a, b| a.x.total_cmp(&b.x)));
+    Ok(rows.concat())
 }
 
 // A text on screen in a video, and when.
@@ -1655,6 +2716,7 @@ struct ShownText {
 /// Video: each text and when it is on screen, checked every `every` seconds. Answers { every, checked, texts }.
 pub fn read(input: &str, every: f64, draw: Option<&str>) -> Result<Answer> {
     require_file(input)?;
+    can_read()?;
     if is_picture(input) {
         let picture = open_picture(input)?;
         let (width, height) = picture.dimensions();
@@ -1672,51 +2734,68 @@ pub fn read(input: &str, every: f64, draw: Option<&str>) -> Result<Answer> {
         bail!("--draw works on pictures. For a video, take a frame first: {CLI} video frame <video> frame.png --time S");
     }
     let details = require_video(input)?;
-    let until = |time: f64| round((time + every).min(details.duration)); // a check covers until the next one
-    // Text that stays on screen is one entry; it ends when a check no longer sees it.
+    let mut reader = TextReader::default();
+    let mut checks = Vec::new();
+    for frame in check_frames(input, &details, every, text_width(&details))? {
+        let frame = frame?;
+        checks.push((frame.time, reader.read(&frame, &details)?));
+    }
+    answer(json!({ "every": every, "checked": checks.len(), "texts": shown_texts(&checks, every, shown_length(input, &details)) }))
+}
+
+// How wide the read model wants a video's frames.
+fn text_width(details: &video::VideoInfo) -> u32 {
+    frame_width(details, details.width.min(1280))
+}
+
+// Reads the text in a video's frames, one after the other. A frame that looks the same as the last one read keeps its lines.
+#[derive(Default)]
+struct TextReader {
+    last: Option<(Vec<u8>, Vec<TextLine>)>,
+}
+
+impl TextReader {
+    // The lines in a frame, in the video's own pixels.
+    fn read(&mut self, frame: &Frame, details: &video::VideoInfo) -> Result<Vec<TextLine>> {
+        if let Some((pixels, lines)) = &self.last
+            && same_picture(pixels, &frame.pixels, frame.width, frame.height)
+        {
+            return Ok(lines.clone());
+        }
+        let scale = f64::from(details.width) / f64::from(frame.width);
+        let own = |v: f64| round_to(v * scale, 1);
+        let lines: Vec<TextLine> = read_lines(&rgb_from(&frame.pixels), frame.width, frame.height)?
+            .into_iter()
+            .map(|l| TextLine { x: own(l.x), y: own(l.y), width: own(l.width), height: own(l.height), ..l })
+            .collect();
+        self.last = Some((frame.pixels.clone(), lines.clone()));
+        Ok(lines)
+    }
+}
+
+// Each text and when it is on screen. Text that stays is one entry; it ends when a check no longer sees it.
+fn shown_texts(checks: &[(f64, Vec<TextLine>)], every: f64, duration: f64) -> Vec<ShownText> {
+    let until = |time: f64| round((time + every).min(duration)); // a check covers until the next one
     let mut texts: Vec<ShownText> = Vec::new();
     let mut showing: HashMap<String, usize> = HashMap::new();
-    let mut checked = 0;
-    // Reading is slow (about 2 s a frame), so a frame that looks the same as the last one read keeps its lines.
-    let mut last_read: Option<(Vec<u8>, Vec<TextLine>)> = None;
-    for frame in read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(frame_width(&details, details.width.min(1280))), ..Default::default() })?.ahead(2) {
-        let frame = frame?;
-        checked += 1;
-        let scale = f64::from(details.width) / f64::from(frame.width);
-        let time = round_to(frame.time, 3);
-        let lines = match &last_read {
-            Some((pixels, lines)) if same_picture(pixels, &frame.pixels, frame.width, frame.height) => lines.clone(),
-            _ => {
-                let lines = read_lines(&rgb_from(&frame.pixels), frame.width, frame.height)?;
-                last_read = Some((frame.pixels.clone(), lines.clone()));
-                lines
-            }
-        };
+    for (time, lines) in checks {
         let mut next: HashMap<String, usize> = HashMap::new();
         for line in lines {
             let key = line.text.to_lowercase();
             match showing.get(&key).or_else(|| next.get(&key)).copied() {
                 Some(n) => {
-                    texts[n].end = until(time);
+                    texts[n].end = until(*time);
                     next.insert(key, n);
                 }
                 None => {
-                    texts.push(ShownText {
-                        text: line.text.clone(),
-                        x: round_to(line.x * scale, 1),
-                        y: round_to(line.y * scale, 1),
-                        width: round_to(line.width * scale, 1),
-                        height: round_to(line.height * scale, 1),
-                        start: time,
-                        end: until(time),
-                    });
+                    texts.push(ShownText { text: line.text.clone(), x: line.x, y: line.y, width: line.width, height: line.height, start: *time, end: until(*time) });
                     next.insert(key, texts.len() - 1);
                 }
             }
         }
         showing = next;
     }
-    answer(json!({ "every": every, "checked": checked, "texts": texts }))
+    texts
 }
 
 /// True when two RGBA frames of the same size show the same picture: no 16x16 block of their brightness differs
@@ -1750,6 +2829,9 @@ pub fn same_picture(a: &[u8], b: &[u8], width: u32, height: u32) -> bool {
 /// The parts of a footage index.
 pub const INDEX_PARTS: &[&str] = &["cuts", "colors", "things", "faces", "text", "speech", "sounds"];
 
+// How the index looks at files. Make it one higher whenever its answers for an unchanged file change.
+const ANALYSIS: &str = "look 3";
+
 // The AI model a part needs (None: it needs none).
 fn part_model(part: &str) -> Option<&'static str> {
     match part {
@@ -1769,21 +2851,81 @@ fn looks_like_text(text: &str) -> bool {
     LETTER.find_iter(text).count() >= 3
 }
 
-// Moments from an answer's JSON.
-fn moments_of(value: &Value) -> Vec<[f64; 2]> {
-    serde_json::from_value(value.clone()).unwrap_or_default()
+// What the AI models see in a video, every `every` seconds: each wanted part ("things", "faces", "text") in the shape of
+// the index, or why it failed. Things and faces seen in one check only are guesses, and left out. The video is read once:
+// the frames at `also` (rising times), `wide` or more, go to `each` with their number.
+fn look_at_video(
+    input: &str,
+    details: &video::VideoInfo,
+    every: f64,
+    wanted: &[&'static str],
+    also: &[f64],
+    wide: u32,
+    mut each: impl FnMut(usize, Option<Frame>) -> Result<()>,
+) -> Result<Vec<(&'static str, Result<Value>)>> {
+    let checks = if wanted.is_empty() { Vec::new() } else { check_times(input, details, every)? };
+    // Every moment, with what it is for: a check (None), or a number in `also`.
+    let mut moments: Vec<(f64, Option<usize>)> = checks.into_iter().map(|time| (time, None)).chain(also.iter().enumerate().map(|(n, time)| (*time, Some(n)))).collect();
+    moments.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut width = frame_width(details, wide);
+    if wanted.iter().any(|part| *part != "text") {
+        width = width.max(model_width(details));
+    }
+    if wanted.contains(&"text") {
+        width = width.max(text_width(details));
+    }
+    let times: Vec<f64> = moments.iter().map(|m| m.0).collect();
+    let mut texts = Vec::new();
+    let mut seen: HashMap<&str, Vec<Seen>> = HashMap::new();
+    let mut failed: HashMap<&str, Error> = HashMap::new();
+    let mut reader = TextReader::default();
+    let mut closer = Closer::default();
+    for (frame, (time, number)) in frames_at(input, &times, width)?.zip(moments) {
+        let frame = frame?;
+        if let Some(n) = number {
+            each(n, frame)?;
+            continue;
+        }
+        let Some(frame) = frame else { continue };
+        let scale = f64::from(details.width) / f64::from(frame.width);
+        for part in wanted {
+            if failed.contains_key(part) {
+                continue;
+            }
+            let mut look = || detect(&rgb_from(&frame.pixels), frame.width, frame.height, &if *part == "faces" { vec!["face".to_string()] } else { Vec::new() }, (*part == "faces").then_some(FACE), Some(&mut closer));
+            let done = if *part == "text" { reader.read(&frame, details).map(|lines| texts.push((time, lines))) } else { look().map(|things| seen.entry(*part).or_default().push(Seen { time, things: things.iter().map(|t| scale_thing(t, scale)).collect() })) };
+            if let Err(error) = done {
+                failed.insert(*part, error);
+            }
+        }
+    }
+    let length = shown_length(input, details);
+    let result = |part: &'static str| {
+        if let Some(error) = failed.remove(part) {
+            return (part, Err(error));
+        }
+        if part == "text" {
+            let kept = shown_texts(&texts, every, length).into_iter().filter(|t| looks_like_text(&t.text));
+            return (part, Ok(json!(kept.map(|t| json!({ "text": t.text, "start": t.start, "end": t.end })).collect::<Vec<_>>())));
+        }
+        let kinds = seen_moments(seen.get(part).map_or(&[], Vec::as_slice), every, length, 2);
+        if part == "faces" {
+            return (part, Ok(kinds.first().map_or(json!({ "most": 0, "moments": [] }), |k| json!({ "most": k["most"], "moments": k["moments"] }))));
+        }
+        (part, Ok(json!(kinds.into_iter().filter(|k| k["moments"].as_array().is_some_and(|m| !m.is_empty())).collect::<Vec<_>>())))
+    };
+    Ok(wanted.iter().copied().map(result).collect())
 }
 
 // Everything joEdit can tell about one file, using the AI models that are installed.
-// Guesses the models make on weak evidence are left out: text seen in only one check of a video, things seen
-// in only one check, and speech in sound that is too quiet (or, with the sounds model, does not sound like speech).
-// with_sound: false leaves out loudness and speech (watch asks only what a video looks like; loudness decodes all of it).
+// Guesses the models make on weak evidence are left out: things seen in only one check of a video, and speech in sound
+// that is too quiet (or, with the sounds model, does not sound like speech).
 // kind: "picture", "video" or "sound".
-fn index_file(file: &str, kind: &str, every: f64, cache: &Path, parts: &[String], with_sound: bool) -> Result<Map<String, Value>> {
+fn index_file(file: &str, kind: &str, every: f64, cache: &Path, parts: &[String]) -> Result<Map<String, Value>> {
     let want = |part: &str| parts.iter().any(|p| p == part) && part_model(part).is_none_or(is_model_installed);
     let mut entry = Map::new();
     entry.insert("kind".into(), json!(kind));
-    let details = if kind == "picture" { None } else { Some(video::info(file)?) };
+    let details = if kind == "picture" { None } else { Some(file_info(file)?) };
     if let Some(details) = &details {
         entry.insert("duration".into(), json!(round(details.duration)));
         if kind == "video" {
@@ -1803,68 +2945,50 @@ fn index_file(file: &str, kind: &str, every: f64, cache: &Path, parts: &[String]
         entry.insert("width".into(), json!(width));
         entry.insert("height".into(), json!(height));
     }
-    // A moment that lasts more than one check (one check alone is often a false alarm).
-    let steady = |moments: Vec<[f64; 2]>| moments.into_iter().filter(|[start, end]| end - start > every * 1.5).collect::<Vec<_>>();
-    let checks = ObjectsOptions { every: Some(every), ..Default::default() };
     // What it looks like.
-    if kind != "sound" {
-        if want("colors") {
-            entry.insert("colors".into(), json!(palette(file, 5)?.into_iter().map(|c| c.hex).collect::<Vec<_>>()));
+    match &details {
+        Some(details) if kind == "video" => {
+            let wanted: Vec<&str> = ["things", "faces", "text"].into_iter().filter(|part| want(part)).collect();
+            let color_times = if want("colors") { color_times(last_frame_time(file, details)) } else { Vec::new() };
+            let mut small = Vec::new();
+            let found = look_at_video(file, details, every, &wanted, &color_times, 160, |_, frame| {
+                if let Some(frame) = frame {
+                    small.push(resize_width(&picture_of(frame)?, 160).into_raw());
+                }
+                Ok(())
+            })?;
+            if want("colors") {
+                entry.insert("colors".into(), json!(main_colors(&small, 5)?.into_iter().map(|c| c.hex).collect::<Vec<_>>()));
+            }
+            for (part, value) in found {
+                entry.insert(part.into(), value?);
+            }
         }
-        if want("things") {
-            let found = objects(file, &checks)?;
+        None => {
+            if want("colors") {
+                entry.insert("colors".into(), json!(palette(file, 5)?.into_iter().map(|c| c.hex).collect::<Vec<_>>()));
+            }
             // The same shape for pictures and videos: [{label, most, moments?}] (most: how many at once).
-            let things = if kind == "picture" {
+            if want("things") {
                 let mut counts: IndexMap<String, usize> = IndexMap::new();
-                for thing in found["things"].as_array().into_iter().flatten() {
+                for thing in objects(file, &ObjectsOptions::default())?["things"].as_array().into_iter().flatten() {
                     *counts.entry(thing["label"].as_str().unwrap_or("").to_string()).or_default() += 1;
                 }
-                json!(counts.into_iter().map(|(label, most)| json!({ "label": label, "most": most })).collect::<Vec<_>>())
-            } else {
-                let seen: Vec<Value> = found["seen"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|s| json!({ "label": s["label"], "most": s["most"], "moments": steady(moments_of(&s["moments"])) }))
-                    .filter(|s| s["moments"].as_array().is_some_and(|m| !m.is_empty()))
-                    .collect();
-                json!(seen)
-            };
-            entry.insert("things".into(), things);
-        }
-        if want("faces") {
-            let found = faces(file, &checks)?;
-            let faces = if kind == "picture" {
-                json!({ "most": found["count"].as_u64().unwrap_or(0) })
-            } else {
-                let first = &found["seen"][0];
-                json!({ "most": first["most"].as_u64().unwrap_or(0), "moments": steady(moments_of(&first["moments"])) })
-            };
-            entry.insert("faces".into(), faces);
-        }
-        if want("text") {
-            let found = read(file, every, None)?;
-            let text = if kind == "picture" {
+                entry.insert("things".into(), json!(counts.into_iter().map(|(label, most)| json!({ "label": label, "most": most })).collect::<Vec<_>>()));
+            }
+            if want("faces") {
+                entry.insert("faces".into(), json!({ "most": faces(file, &ObjectsOptions::default())?["count"].as_u64().unwrap_or(0) }));
+            }
+            if want("text") {
+                let found = read(file, every, None)?;
                 let lines: Vec<&str> = found["lines"].as_array().into_iter().flatten().filter_map(|l| l["text"].as_str()).filter(|t| looks_like_text(t)).collect();
-                json!(lines.join("\n"))
-            } else {
-                let texts: Vec<Value> = found["texts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|t| {
-                        let (start, end) = (t["start"].as_f64().unwrap_or(0.0), t["end"].as_f64().unwrap_or(0.0));
-                        looks_like_text(t["text"].as_str().unwrap_or("")) && end - start > every * 1.5
-                    })
-                    .map(|t| json!({ "text": t["text"], "start": t["start"], "end": t["end"] }))
-                    .collect();
-                json!(texts)
-            };
-            entry.insert("text".into(), text);
+                entry.insert("text".into(), json!(lines.join("\n")));
+            }
         }
+        Some(_) => {}
     }
     // What it sounds like.
-    if with_sound && (kind == "sound" || details.as_ref().is_some_and(|d| d.has_audio)) {
+    if kind == "sound" || details.as_ref().is_some_and(|d| d.has_audio) {
         let lufs = listen::loudness(file)?.lufs;
         entry.insert("lufs".into(), json!(lufs));
         let sounds = if want("sounds") { Some(listen::sound_tags(file, 4.0)?) } else { None };
@@ -1903,15 +3027,16 @@ pub struct IndexOptions {
 
 /// One JSON log of every picture, video and sound in a folder (output default: index.json in it): size, length, cuts,
 /// colors, things, faces, text on screen, loudness, what is said and what can be heard. Read it to know the footage
-/// without opening each file. Files that did not change since the last index are not looked at again. Each AI part
-/// runs only when its model is installed. only: some of INDEX_PARTS. Progress goes to stderr, one line per file.
+/// without opening each file. Files that did not change since the last index are not looked at again, unless that failed or
+/// was done with other AI models. Each AI part runs only when its model is installed. only: some of INDEX_PARTS.
+/// Progress goes to stderr, one line per file.
 /// Answers { output, files, looked, reused, notUsed? }.
 pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Result<Answer> {
     require_file(folder)?;
     if !Path::new(folder).is_dir() {
         bail!("index looks at a folder. For one file, use look objects, look read or listen transcribe.");
     }
-    let every = options.every.unwrap_or(2.0);
+    let every = seconds_between(options.every.unwrap_or(2.0))?;
     let parts: Vec<String> = options.only.clone().unwrap_or_else(|| INDEX_PARTS.iter().map(|p| p.to_string()).collect());
     if let Some(unknown) = parts.iter().find(|p| !INDEX_PARTS.contains(&p.as_str())) {
         bail!("Unknown part \"{unknown}\" for --only. Parts: {}.", INDEX_PARTS.join(", "));
@@ -1931,8 +3056,10 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         bail!("No pictures, videos or sounds in this folder.");
     }
     let resolved = resolve(folder);
-    let all_parts = INDEX_PARTS.join(",");
     let parts_key = parts.join(",");
+    // What the answers were made with: they are made again when joEdit looks in another way, or has other AI models.
+    let models = parts.iter().filter_map(|part| part_model(part)).filter(|model| is_model_installed(model)).map(|model| format!("{}@{}", AI_MODELS[model].repo, AI_MODELS[model].revision));
+    let made_with = std::iter::once(ANALYSIS.to_string()).chain(models).collect::<Vec<_>>().join(", ");
     let hearing = crate::areas::listen::hearing_model(""); // words made by another model are heard again
     let mut files = Map::new();
     let mut looked = 0;
@@ -1944,7 +3071,9 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
             && old["bytes"].as_f64() == Some(bytes as f64)
             && old["modified"].as_f64() == Some(modified)
             && old["every"].as_f64() == Some(every)
-            && old["parts"].as_str().unwrap_or(&all_parts) == parts_key
+            && old["parts"].as_str() == Some(&parts_key)
+            && old["madeWith"].as_str() == Some(&made_with)
+            && old.get("error").is_none()
             && (old["hearing"] == json!(hearing) || is_picture(&path) || !parts.iter().any(|part| part == "speech"))
         {
             files.insert(name.clone(), old.clone());
@@ -1958,9 +3087,10 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         record.insert("modified".into(), json!(modified));
         record.insert("every".into(), json!(every));
         record.insert("parts".into(), json!(parts_key));
+        record.insert("madeWith".into(), json!(made_with));
         record.insert("hearing".into(), json!(hearing));
         let kind = if is_picture(&path) { "picture" } else if is_video(&path) { "video" } else { "sound" };
-        match index_file(&path, kind, every, &cache, &parts, true) {
+        match index_file(&path, kind, every, &cache, &parts) {
             Ok(entry) => record.extend(entry),
             Err(error) => {
                 record.insert("error".into(), json!(error.to_string()));
@@ -1968,13 +3098,13 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         }
         eprintln!(" {}s", round_to(started.elapsed().as_secs_f64(), 1));
         files.insert(name.clone(), Value::Object(record));
-        fs::write(&target, json_indent1(&json!({ "folder": resolved, "files": files })))?; // saved after each file, so a stop loses little
+        write_text_file(&target, &json_indent1(&json!({ "folder": resolved, "files": files })))?; // saved after each file, so a stop loses little
     }
-    fs::write(&target, json_indent1(&json!({ "folder": resolved, "files": files })))?;
+    write_text_file(&target, &json_indent1(&json!({ "folder": resolved, "files": files })))?;
     let missing: Vec<&str> = parts.iter().filter_map(|p| part_model(p)).filter(|m| !is_model_installed(m)).collect();
     let mut result = json!({ "output": target, "files": names.len(), "looked": looked, "reused": names.len() - looked });
     if !missing.is_empty() {
-        result["notUsed"] = json!(format!("Models not installed (their parts are left out): {}. Add with: {CLI} install <name>", missing.join(", ")));
+        result["notUsed"] = json!(not_used(&missing));
     }
     answer(result)
 }
@@ -2018,31 +3148,6 @@ pub fn run_folder(kind: &str, input: &str, output: Option<&str>) -> Result<Strin
     Ok(folder)
 }
 
-// How much the picture moves: the average change of each pixel's brightness (0..1) between small frames taken 4
-// times a second, averaged over every `every` seconds. 0 is a still picture; about 0.01 is someone talking or a slow
-// pan; 0.05 and more is fast movement. A change across a cut is left out, so cuts do not count as movement.
-fn motion(input: &str, details: &video::VideoInfo, length: f64, every: f64, cuts: &[f64]) -> Result<Vec<f64>> {
-    const SAMPLES: f64 = 4.0;
-    let count = ((length / every - 0.001).ceil() as usize).max(1);
-    let (mut sums, mut seen) = (vec![0.0; count], vec![0usize; count]);
-    let mut reader = read_frames(input, &FrameOptions { fps: Some(SAMPLES), width: Some(frame_width(details, 64)), ..Default::default() })?;
-    let (mut pixels, mut last) = (Vec::new(), Vec::new());
-    let mut last_time = -1.0;
-    let brightness = |p: &[u8]| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
-    while let Some(time) = reader.read_into(&mut pixels)? {
-        let across = cuts.iter().any(|c| *c > last_time - 0.5 / SAMPLES && *c <= time + 0.5 / SAMPLES);
-        if last_time >= 0.0 && !across && last.len() == pixels.len() {
-            let change: f64 = pixels.chunks_exact(4).zip(last.chunks_exact(4)).map(|(now, before)| (brightness(now) - brightness(before)).abs()).sum();
-            let slot = (((last_time + time) / 2.0 / every) as usize).min(count - 1);
-            sums[slot] += change / ((pixels.len() / 4) as f64 * 255.0);
-            seen[slot] += 1;
-        }
-        std::mem::swap(&mut pixels, &mut last);
-        last_time = time;
-    }
-    Ok(sums.iter().zip(&seen).map(|(sum, n)| if *n > 0 { round_to(sum / *n as f64, 3) } else { 0.0 }).collect())
-}
-
 /// Everything joEdit can see in one video, in one answer, so an agent knows what happens and when without watching
 /// it: the shots, how much moves every second (and where the picture stands still), the text on screen, things and
 /// faces with their times (each only when its AI model is installed), the main colors, a contact sheet of the whole
@@ -2051,7 +3156,7 @@ fn motion(input: &str, details: &video::VideoInfo, length: f64, every: f64, cuts
 /// Answers { file, folder, duration, width, height, fps, hasAudio, sheet, sheetTimes, scenes, motion, busiest,
 /// text?, objects?, faces?, colors, notUsed?, checkedEvery, next }.
 pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>) -> Result<Answer> {
-    let details = video::info(&require_file(input)?)?;
+    let details = file_info(&require_file(input)?)?;
     // Cover art in a music file is no picture to watch.
     if !probe(input)?.streams.iter().any(|s| s.codec_type == "video" && s.disposition.attached_pic == 0) {
         bail!("This file has no picture. For its sound, use: {CLI} listen hear {}", json_text(&input));
@@ -2059,44 +3164,61 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
     if count < 1 {
         bail!("--count must be 1 or more.");
     }
+    every.map(seconds_between).transpose()?;
     let folder = run_folder("watch", input, output)?;
-    let length = match picture_length(input) {
-        0.0 => details.duration,
-        length => length,
-    };
+    let length = shown_length(input, &details);
     let mut out = json!({
         "file": input, "folder": folder, "duration": round(details.duration), "width": details.width, "height": details.height,
         "fps": round(details.fps), "hasAudio": details.has_audio,
     });
-    // What the AI models see, each only when it is installed: they look while the rest is worked out.
+    // Two readers at the same time: one of every frame, very small, for the shots and the movement; one of the few frames
+    // for the sheet, the colors and the AI models.
     let checks = every.unwrap_or_else(|| (length / 30.0).ceil().max(2.0));
-    let (mut missing, mut looking) = (Vec::new(), Vec::new());
-    for part in ["text", "things", "faces", "colors"] {
-        if let Some(model) = part_model(part).filter(|m| !is_model_installed(m)) {
-            missing.push(model);
-            continue;
-        }
-        let (input, folder) = (input.to_string(), folder.clone());
-        looking.push((part, std::thread::spawn(move || index_file(&input, "video", checks, Path::new(&folder), &[part.to_string()], false))));
-    }
+    let (sheet_times, title) = sheet_plan(input, &details, count)?;
+    let last = last_frame_time(input, &details);
+    let mut missing = Vec::new();
+    let wanted: Vec<&str> = ["text", "things", "faces"]
+        .into_iter()
+        .filter(|part| match part_model(part).filter(|m| !is_model_installed(m)) {
+            Some(model) => {
+                missing.push(model);
+                false
+            }
+            None => true,
+        })
+        .collect();
+    let mut also: Vec<(f64, bool)> = sheet_times.iter().map(|t| (*t, true)).chain(color_times(last).into_iter().map(|t| (t, false))).collect();
+    also.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let wide = frame_width(&details, tile_width(&details, count));
+    let (mut tiles, mut small) = (Vec::new(), Vec::new());
+    let (scan, found) = std::thread::scope(|scope| {
+        let scan = scope.spawn(|| Scan::read(input));
+        let found = look_at_video(input, &details, checks, &wanted, &also.iter().map(|a| a.0).collect::<Vec<_>>(), wide, |n, frame| {
+            let (time, on_sheet) = also[n];
+            if on_sheet {
+                add_tile(&mut tiles, input, frame, time, wide)?;
+            } else if let Some(frame) = frame {
+                small.push(resize_width(&picture_of(frame)?, 160).into_raw());
+            }
+            Ok(())
+        });
+        (scan.join().unwrap_or_else(|_| Err(anyhow!("The reader stopped."))), found)
+    });
+    let (scan, found) = (scan?, found?);
     // The whole video at a glance.
     let sheet_file = file_in(&folder, "sheet.png");
-    let (shown, found) = std::thread::scope(|scope| {
-        let shown = scope.spawn(|| sheet(input, &sheet_file, count, 320));
-        let found = scenes(input, 0.3);
-        (shown.join(), found)
-    });
-    let (shown, cuts) = (shown.map_err(|_| anyhow!("The contact sheet failed."))??, found?.cuts);
+    board(&tiles, sheet_columns(&details, count), &sheet_file, Some(&title))?;
     out["sheet"] = json!(sheet_file);
-    out["sheetTimes"] = json!(shown.times);
+    out["sheetTimes"] = json!(sheet_times.into_iter().map(round).collect::<Vec<_>>());
     // The shots.
+    let cuts = scan.cuts(0.3);
     let mut edges = vec![0.0];
     edges.extend(cuts.iter().copied().filter(|c| *c > 0.0 && *c < length));
     edges.push(round(length));
     out["scenes"] = json!(edges.windows(2).map(|pair| json!({ "start": pair[0], "end": pair[1] })).collect::<Vec<_>>());
     // Movement each second (each few seconds for videos over 10 minutes), and stretches of 2 s or more where nothing moves.
     let every_second = (length / 600.0).ceil().max(1.0);
-    let moves = motion(input, &details, length, every_second, &cuts)?;
+    let moves = scan.motion(length, every_second, &cuts);
     let average = moves.iter().sum::<f64>() / moves.len().max(1) as f64;
     let mut still = Vec::new();
     let mut run_start = None;
@@ -2128,7 +3250,6 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
         }
     }
     picked.sort_unstable();
-    let last = last_frame_time(input, &details);
     let mut busiest = Vec::new();
     for (n, i) in picked.into_iter().enumerate() {
         let start = ((i as f64 - 0.5) * every_second).max(0.0);
@@ -2141,15 +3262,19 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
         busiest.push(json!({ "start": round(start), "end": round(end), "motion": moves[i], "strip": file }));
     }
     out["busiest"] = json!(busiest);
-    // A model that fails is a warning: the rest still comes.
-    for (part, look) in looking {
-        match look.join().unwrap_or_else(|_| Err(anyhow!("it stopped"))) {
-            Ok(mut found) => out[if part == "things" { "objects" } else { part }] = found.remove(part).unwrap_or(Value::Null),
+    // What the AI models see, each only when it is installed. A model that fails is a warning: the rest still comes.
+    for (part, value) in found {
+        match value {
+            Ok(value) => out[if part == "things" { "objects" } else { part }] = value,
             Err(error) => warn(&format!("{part} were left out: {error}")),
         }
     }
+    match main_colors(&small, 5) {
+        Ok(colors) => out["colors"] = json!(colors.into_iter().map(|c| c.hex).collect::<Vec<_>>()),
+        Err(error) => warn(&format!("colors were left out: {error}")),
+    }
     if !missing.is_empty() {
-        out["notUsed"] = json!(format!("AI models not installed (their parts are left out): {}. Add with: {CLI} install <name>", missing.join(", ")));
+        out["notUsed"] = json!(not_used(&missing));
     }
     out["checkedEvery"] = json!(checks);
     let sound = if details.has_audio { format!(" For its sound: {CLI} listen hear {}", json_text(&input)) } else { String::new() };
@@ -2275,6 +3400,12 @@ impl Followed {
 // How alike two small pictures are, -1..1 (their correlation); 0 when the second has under 60% of the first's contrast
 // (words that are still fading in).
 fn alike(a: &[f32], b: &[f32]) -> f32 {
+    let (alike, contrast) = correlation(a, b);
+    if contrast < 0.6 { 0.0 } else { alike }
+}
+
+// The correlation of two pictures, and the second one's contrast as a part of the first's.
+fn correlation(a: &[f32], b: &[f32]) -> (f32, f32) {
     let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
     let (ma, mb) = (mean(a), mean(b));
     let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
@@ -2283,7 +3414,7 @@ fn alike(a: &[f32], b: &[f32]) -> f32 {
         aa += (a - ma).powi(2);
         bb += (b - mb).powi(2);
     }
-    if bb < 0.36 * aa || aa == 0.0 { 0.0 } else { ab / (aa * bb).sqrt() }
+    if aa == 0.0 || bb == 0.0 { (0.0, 0.0) } else { (ab / (aa * bb).sqrt(), (bb / aa).sqrt()) }
 }
 
 // A video read once from start to end, small: everything the review measures about the picture.
@@ -2305,7 +3436,7 @@ impl Reel {
     // keep: the frames to keep as pictures, and how wide.
     fn read(input: &str, details: &video::VideoInfo, fps: Option<f64>, keep: &HashMap<usize, u32>, followed: &mut [Followed]) -> Result<Reel> {
         let mut reader = read_frames(input, &FrameOptions { fps, width: Some(reel_width(details)), ..Default::default() })?;
-        let mut reel = Reel { fps: reader.fps, width: reader.width, height: reader.height, frames: Vec::new(), meter: CutMeter::default(), kept: HashMap::new() };
+        let mut reel = Reel { fps: reader.fps, width: reader.width, height: reader.height, frames: Vec::new(), meter: CutMeter::new(reader.fps), kept: HashMap::new() };
         let (width, height) = (reader.width as usize, reader.height as usize);
         let mut pixels = Vec::new();
         while reader.read_into(&mut pixels)?.is_some() {
@@ -2362,6 +3493,24 @@ impl Reel {
         runs
     }
 
+    // Is it only a number or a word that changes on a picture that stays, in the quarter seconds before and after this time?
+    // Then a small part of the picture changes. A larger part can also be footage beside black bars: a drawing has shown
+    // the plain ground at many of the places that change, footage has not.
+    fn small_part(&self, time: f64) -> bool {
+        let around = &self.frames[self.frame(time - 0.25)..=self.frame(time + 0.25).min(self.frames.len() - 1)];
+        let (before, after) = (&around[0].cells, &around[around.len() - 1].cells);
+        let changes = |cell: &usize| {
+            let (low, high) = around.iter().map(|f| f.cells[*cell]).fold((255, 0), |(low, high), c| (c.min(low), c.max(high)));
+            high - low > 2
+        };
+        let changed: Vec<usize> = (0..before.len()).filter(changes).collect();
+        let mut tones = [0; 256];
+        before.iter().for_each(|tone| tones[*tone as usize] += 1);
+        let ground = (0..=255u8).max_by_key(|tone| tones[*tone as usize]).unwrap_or(0);
+        let plain = changed.iter().filter(|cell| before[**cell].abs_diff(ground) <= 2 || after[**cell].abs_diff(ground) <= 2).count();
+        changed.len() * 10 < before.len() || (changed.len() * 10 < before.len() * 3 && plain * 4 > changed.len())
+    }
+
     // Where footage stops dead: the whole picture moves for 0.8 s or more, and from one frame to the next nothing does. An animation that
     // lands slows down first, and only a part of it moves.
     fn stops(&self, from: usize, to: usize) -> Option<(usize, usize)> {
@@ -2396,7 +3545,7 @@ impl Reel {
                 // A flash: one bright tone, or the same picture under white.
                 let light = |f: &ReelFrame| f.cells.iter().map(|c| f32::from(*c)).collect::<Vec<_>>();
                 let (now, was) = (light(stray), light(before));
-                let washed = now.iter().sum::<f32>() > was.iter().sum::<f32>() && alike(&now, &was) > 0.9;
+                let washed = now.iter().sum::<f32>() > was.iter().sum::<f32>() && correlation(&was, &now).0 > 0.9;
                 let flash = washed || (stray.flat() && stray.bright(0.5) > 60);
                 // A blend sits between its neighbours everywhere.
                 let between = stray.cells.iter().zip(before.cells.iter().zip(&after.cells)).filter(|(s, (a, b))| (**s as i32) >= **a.min(b) as i32 - 6 && (**s as i32) <= **a.max(b) as i32 + 6).count();
@@ -2578,8 +3727,8 @@ fn read_texts(input: &str, details: &video::VideoInfo, shots: &[ReviewShot], cle
         let mut waiting: Vec<usize> = texts.iter().filter(|t| t.read < 0.9).map(|t| t.shot).collect();
         waiting.dedup();
         let times: Vec<f64> = waiting.iter().map(|n| clear[*n][0] + (clear[*n][1] - clear[*n][0]) * part).collect();
-        for ((frame, time), shot) in grab_frames(input, &times, width)?.into_iter().zip(times).zip(waiting) {
-            let Some(frame) = frame else { continue };
+        for ((frame, time), shot) in frames_at(input, &times, width)?.zip(times).zip(waiting) {
+            let Some(frame) = frame? else { continue };
             let lines = read_lines(&rgb_from(&frame.pixels), frame.width, frame.height)?;
             for text in texts.iter_mut().filter(|t| t.shot == shot && t.read < 0.9) {
                 let (read, mine) = find_text(&plain_words(&text.words), &lines);
@@ -3038,10 +4187,11 @@ fn picture_faults(reel: &Reel, shots: &[ReviewShot], clear: &[[f64; 2]], plan_en
     }
     // The first thing a viewer sees.
     let begin = reel.frame(0.3).max(1).min(count);
-    let empty = reel.runs(0, begin, |f| f.black() || f.flat());
-    let opens_empty = empty.first() == Some(&(0, begin));
+    let empty = reel.frames.iter().take_while(|f| f.black() || f.flat()).count();
+    let opens_empty = empty >= begin;
     if opens_empty {
-        faults.push(fault("empty-opening", "P1", shots.first(), [0.0, 0.3], "the first 0.3 s show an empty frame, which is also what a feed shows before it plays".into(), "start on the picture: no fade in from black, and no title that waits"));
+        let until = reel.time(empty);
+        faults.push(fault("empty-opening", "P1", shots.first(), [0.0, until], format!("the first {} s show an empty frame, which is also what a feed shows before it plays", round(until)), "start on the picture: no fade in from black, and no title that waits"));
     }
     // A shot with a `hold` may be black for that long. It excuses its own frames, not black that goes on in the next shot.
     let mut black: Vec<bool> = reel.frames.iter().map(ReelFrame::black).collect();
@@ -3098,7 +4248,7 @@ fn picture_faults(reel: &Reel, shots: &[ReviewShot], clear: &[[f64; 2]], plan_en
             let near = shots.windows(2).any(|s| cut >= s[0].end.min(s[1].start) - 2.5 * frame && cut <= s[0].end.max(s[1].start) + 2.5 * frame);
             // The edges of a stray frame or a black stretch are that fault, not another one.
             let known = faults.iter().any(|f| ["flash-frame", "black", "empty-opening"].contains(&f.code) && f.at.iter().any(|at| (at - cut).abs() < 0.2));
-            if !near && !known && cut > 0.1 && cut < reel.length() - 0.05 {
+            if !near && !known && !reel.small_part(cut) && cut > 0.1 && cut < reel.length() - 0.05 {
                 faults.push(fault("unplanned-cut", "P1", shot_at(cut), [cut, cut], format!("the picture changes at {} s, inside the shot", round(cut)), "look at the shot: the take has a cut in it (trim to one side of it), or the plan's times are off"));
             }
         }
@@ -3150,7 +4300,8 @@ fn see_faults(shots: &[ReviewShot], vectors: &[Vec<f32>], clear: &[[f64; 2]]) ->
     if described.len() < 3 {
         return Ok(Vec::new());
     }
-    let words: Vec<Vec<f32>> = described.iter().map(|n| words_vector(&shots[*n].see)).collect::<Result<_>>()?;
+    forget_model("vision", "vision");
+    let words = words_vectors(&described.iter().map(|n| shots[*n].see.as_str()).collect::<Vec<_>>())?;
     let fits = |picture: usize, see: usize| vectors[described[picture]].iter().zip(&words[see]).map(|(a, b)| f64::from(a * b)).sum::<f64>();
     let mut faults = Vec::new();
     for (k, n) in described.iter().enumerate() {
@@ -3174,10 +4325,7 @@ pub fn review_cut(video: &str, shots: &[ReviewShot], folder: &str) -> Result<Val
     fs::create_dir_all(folder)?;
     let fps = steady_fps(video)?;
     let rate = fps.unwrap_or(if details.fps > 0.0 { details.fps } else { 30.0 });
-    let length = match picture_length(video) {
-        0.0 => details.duration,
-        length => length,
-    };
+    let length = shown_length(video, &details);
     let planned = !shots.is_empty();
     let plan_end = shots.last().map(|s| s.end);
     let shots: Vec<ReviewShot> = if planned {
@@ -3205,21 +4353,26 @@ pub fn review_cut(video: &str, shots: &[ReviewShot], folder: &str) -> Result<Val
         .collect();
     let upright = f64::from(details.height) > 1.5 * f64::from(details.width);
     let mut unseen: Vec<String> = Vec::new();
-    // The sound and the words on screen are read at the same time (each keeps other parts of the computer busy).
     let has_text = shots.iter().any(|s| s.text.as_ref().is_some_and(|t| !t.trim().is_empty()));
-    let (heard, texts) = std::thread::scope(|scope| {
-        let sound = details.has_audio.then(|| scope.spawn(|| hear_film(video, folder)));
-        let texts = if has_text && is_model_installed("read") { read_texts(video, &details, shots, &clear, rate) } else { Ok(Vec::new()) };
-        (sound.map(|s| s.join().unwrap_or_else(|_| Err(anyhow!("The sound check stopped.")))).transpose(), texts)
-    });
-    let (heard, mut texts) = (heard?, texts?);
     let plan = Plan::new(shots, &clear, rate, (length * rate).round().max(1.0) as usize, upright);
-    let mut followed: Vec<Followed> = texts.iter_mut().filter_map(|t| t.followed.take()).collect();
-    let reel = Reel::read(video, &details, fps, &plan.keep(), &mut followed)?;
-    let mut followed = followed.into_iter();
-    for text in texts.iter_mut().filter(|t| t.read > 0.0) {
-        text.followed = followed.next();
-    }
+    // The sound is heard while the picture is looked at: first the words on screen, then every frame (where the words are
+    // followed).
+    let (heard, looked) = std::thread::scope(|scope| {
+        let sound = details.has_audio.then(|| scope.spawn(|| hear_film(video, folder)));
+        let look = || -> Result<(Vec<ReadText>, Reel)> {
+            let mut texts = if has_text && is_model_installed("read") { read_texts(video, &details, shots, &clear, rate)? } else { Vec::new() };
+            let mut followed: Vec<Followed> = texts.iter_mut().filter_map(|t| t.followed.take()).collect();
+            let reel = Reel::read(video, &details, fps, &plan.keep(), &mut followed)?;
+            let mut followed = followed.into_iter();
+            for text in texts.iter_mut().filter(|t| t.read > 0.0) {
+                text.followed = followed.next();
+            }
+            Ok((texts, reel))
+        };
+        let looked = look();
+        (sound.map(|s| s.join().unwrap_or_else(|_| Err(anyhow!("The sound check stopped.")))).transpose(), looked)
+    });
+    let (heard, (texts, reel)) = (heard?, looked?);
 
     let mut faults = picture_faults(&reel, shots, &clear, plan_end, &texts);
     faults.extend(text_faults(&reel, shots, &texts, upright));
@@ -3246,8 +4399,8 @@ pub fn review_cut(video: &str, shots: &[ReviewShot], folder: &str) -> Result<Val
     draw_timeline(&timeline, shots, heard.as_ref(), &faults, length)?;
     pictures.insert("timeline".into(), json!(timeline));
 
-    if has_text && !is_model_installed("read") {
-        unseen.push(format!("the words on screen: {CLI} install read checks that they are there, big enough, readable and long enough"));
+    if let Some(why) = reading_left_out() {
+        unseen.push(format!("whether the words on screen are there, big enough, readable and long enough. {why}"));
     } else if shots.iter().filter_map(|s| s.text.as_ref()).flat_map(|t| t.lines()).any(|t| !t.trim().is_empty() && !looks_like_text(t)) {
         unseen.push("words on screen in this alphabet: read them in phone.png".into());
     } else if !planned {
@@ -3326,6 +4479,7 @@ fn review_take(clip: &str, still: Option<&str>, folder: Option<&str>) -> Result<
         }
     }
     let mut unseen = vec!["whether the action happens, hands and faces, and things that melt or appear: look at the strip".to_string()];
+    unseen.extend(reading_left_out().map(|why| format!("whether letters appear that nobody asked for. {why}")));
     let mut tiles = Vec::new();
     if let Some(still) = still {
         let picture = open_picture(still)?;
@@ -3397,11 +4551,11 @@ pub fn commands() -> Commands {
     Commands::from([
         (
             "objects",
-            Command::new("objects <picture|video> [--what person,car] [--min 0.5] [--every 1] [--draw boxes.png]  (needs: install objects)", |a| {
+            Command::new("objects <picture|video> [--what person,car] [--min 0.505] [--every 1] [--draw boxes.png]  (needs: install objects)", |a| {
                 let options = ObjectsOptions {
                     what: a.flag("what").map(|w| w.split(',').map(|w| w.trim().to_string()).collect()),
                     min: a.number("min")?,
-                    every: Some(optional_number_flag(a, "every", 1.0)?),
+                    every: Some(seconds_between(optional_number_flag(a, "every", 1.0)?)?),
                     draw: a.flag_string("draw"),
                 };
                 objects(&require_file(a.arg(0))?, &options)
@@ -3410,7 +4564,7 @@ pub fn commands() -> Commands {
         (
             "faces",
             Command::new("faces <picture|video> [--min 0.7] [--every 1] [--draw boxes.png]  (needs: install faces)", |a| {
-                let options = ObjectsOptions { what: None, min: a.number("min")?, every: Some(optional_number_flag(a, "every", 1.0)?), draw: a.flag_string("draw") };
+                let options = ObjectsOptions { what: None, min: a.number("min")?, every: Some(seconds_between(optional_number_flag(a, "every", 1.0)?)?), draw: a.flag_string("draw") };
                 faces(&require_file(a.arg(0))?, &options)
             }),
         ),
@@ -3419,11 +4573,7 @@ pub fn commands() -> Commands {
             Command::new(
                 "watch <video> [--output folder] [--count 12] [--every N]  (everything about one video: shots, motion each second, text, objects and faces with times, a contact sheet and close-up strips of the busiest moments)",
                 |a| {
-                    let every = a.number("every")?;
-                    if every.is_some_and(|e| e <= 0.0) {
-                        bail!("--every is seconds, more than 0.");
-                    }
-                    watch(a.arg(0), a.flag("output"), optional_number_flag(a, "count", 12.0)?.max(0.0) as usize, every)
+                    watch(a.arg(0), a.flag("output"), optional_number_flag(a, "count", 12.0)?.max(0.0) as usize, a.number("every")?)
                 },
             ),
         ),
@@ -3455,7 +4605,7 @@ pub fn commands() -> Commands {
                 "index <folder> [--output index.json] [--every 2] [--only cuts,colors,things,faces,text,speech,sounds]  (one JSON log of all the footage; uses the AI models that are installed)",
                 |a| {
                     let options = IndexOptions {
-                        every: Some(optional_number_flag(a, "every", 2.0)?),
+                        every: Some(seconds_between(optional_number_flag(a, "every", 2.0)?)?),
                         only: a.flag("only").map(|o| o.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string).collect()),
                     };
                     index(&require_file(a.arg(0))?, a.flag("output"), &options)
@@ -3465,21 +4615,21 @@ pub fn commands() -> Commands {
         (
             "read",
             Command::new("read <picture|video> [--every 1] [--draw boxes.png]  (the text in it, with boxes; video: when each text shows; needs: install read)", |a| {
-                read(&require_file(a.arg(0))?, optional_number_flag(a, "every", 1.0)?, a.flag("draw"))
+                read(&require_file(a.arg(0))?, seconds_between(optional_number_flag(a, "every", 1.0)?)?, a.flag("draw"))
             }),
         ),
         (
             "track",
-            Command::new("track <video> <track.json> [--what person|face|car|dog|...] [--every 0.2] [--min 0.5] [--draw track.png]  (needs: install objects or faces)", |a| {
+            Command::new("track <video> <track.json> [--what person|face|car|dog|...] [--every 0.2] [--min 0.505] [--draw track.png]  (needs: install objects or faces)", |a| {
                 let (input, output) = in_out(a)?;
-                let options = TrackOptions { every: Some(optional_number_flag(a, "every", 0.2)?), min: a.number("min")?, draw: a.flag_string("draw") };
+                let options = TrackOptions { every: Some(seconds_between(optional_number_flag(a, "every", 0.2)?)?), min: a.number("min")?, draw: a.flag_string("draw") };
                 track(&input, &output, a.flag("what").unwrap_or("person"), &options)
             }),
         ),
         (
             "find",
             Command::new(r#"find <video|picture|folder> --query "what to find" [--top 5] [--every 1] [--sheet matches.png]  (needs: install vision)"#, |a| {
-                let options = FindOptions { top: Some(optional_number_flag(a, "top", 5.0)? as usize), every: Some(optional_number_flag(a, "every", 1.0)?), sheet: a.flag_string("sheet") };
+                let options = FindOptions { top: Some(optional_number_flag(a, "top", 5.0)? as usize), every: Some(seconds_between(optional_number_flag(a, "every", 1.0)?)?), sheet: a.flag_string("sheet") };
                 find(&require_file(a.arg(0))?, a.flag("query").unwrap_or(""), &options)
             }),
         ),
@@ -3491,9 +4641,9 @@ pub fn commands() -> Commands {
         ),
         (
             "sheet",
-            Command::new("sheet <video> <output.png> [--count 12] [--width 320]", |a| {
+            Command::new("sheet <video> <output.png> [--count 12] [--width 376]", |a| {
                 let (input, output) = in_out(a)?;
-                answer(sheet(&input, &output, optional_number_flag(a, "count", 12.0)? as usize, optional_number_flag(a, "width", 320.0)? as u32)?)
+                answer(sheet(&input, &output, optional_number_flag(a, "count", 12.0)? as usize, optional_number_flag(a, "width", 0.0)? as u32)?)
             }),
         ),
         (
