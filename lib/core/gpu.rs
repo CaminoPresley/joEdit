@@ -35,6 +35,7 @@ pub struct Gpu {
     pub backend: String,
     /// True when a program on the processor plays the chip (Mesa's llvmpipe, Windows' WARP): right pictures, slowly.
     pub software: bool,
+    shares_memory: bool, // the chip reads the processor's memory as fast as its own (Apple's)
     smooth: wgpu::Sampler,
     sharp: wgpu::Sampler, // for pictures seen at an angle (anisotropic)
     cover: wgpu::ShaderModule,
@@ -82,7 +83,15 @@ fn start() -> Result<Gpu> {
         _ => "No graphics chip found (joEdit draws with Metal).",
     })?;
     let info = adapter.get_info();
-    let device = wgpu::DeviceDescriptor { label: Some("joEdit"), required_limits: adapter.limits(), memory_hints: wgpu::MemoryHints::Performance, ..Default::default() };
+    let shared = wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+    let shares_memory = info.backend == wgpu::Backend::Metal && info.device_type == wgpu::DeviceType::IntegratedGpu && adapter.features().contains(shared);
+    let device = wgpu::DeviceDescriptor {
+        label: Some("joEdit"),
+        required_features: if shares_memory { shared } else { wgpu::Features::empty() },
+        required_limits: adapter.limits(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        ..Default::default()
+    };
     let (device, queue) = pollster::block_on(adapter.request_device(&device)).map_err(|error| anyhow!("The graphics chip {} did not start: {error}", info.name))?;
     // A mistake in a drawing is kept and told by the next read (see `trouble`), instead of ending the program.
     device.on_uncaptured_error(Arc::new(|error| {
@@ -105,7 +114,7 @@ fn start() -> Result<Gpu> {
             "@vertex fn cover(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0); }".into(),
         ),
     });
-    Ok(Gpu { name: info.name.clone(), backend: info.backend.to_string(), software: info.device_type == wgpu::DeviceType::Cpu, device, queue, smooth, sharp, cover })
+    Ok(Gpu { name: info.name.clone(), backend: info.backend.to_string(), software: info.device_type == wgpu::DeviceType::Cpu, shares_memory, device, queue, smooth, sharp, cover })
 }
 
 // The first thing that went wrong on the chip since the last look.
@@ -218,18 +227,18 @@ impl Picture {
             bail!("A {width}x{height} {} frame is {size} bytes, got {}.", format.packing.ffmpeg(), bytes.len());
         }
         let picture = Picture::blank(width, height, 1)?;
-        // The shader reads whole 4-byte words.
-        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame"), size: size.next_multiple_of(4) as u64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: true });
-        buffer.get_mapped_range_mut(..).map_err(|error| anyhow!("{error}"))?.slice(..size).copy_from_slice(bytes);
-        buffer.unmap();
+        let upload = Upload::with(gpu, bytes)?;
         let numbers = number_buffer(gpu, &format.numbers(width, height, false));
         let pipeline = &frame_pipelines(gpu).unpack;
         let inputs = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: numbers.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: numbers.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: upload.seen().as_entire_binding() }],
         });
         let mut work = gpu.device.create_command_encoder(&Default::default());
+        if let Some(near) = &upload.near {
+            work.copy_buffer_to_buffer(&upload.open, 0, near, 0, near.size());
+        }
         {
             let mut pass = pass(&mut work, &picture.held.target, Some([0.0; 4]));
             pass.set_pipeline(pipeline);
@@ -237,6 +246,7 @@ impl Picture {
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit([work.finish()]);
+        upload.use_again();
         Ok(picture)
     }
 
@@ -266,7 +276,7 @@ impl Picture {
 
     /// The pixels as light: 4 linear, premultiplied floats for each pixel (tests, measuring). Waits for the chip.
     pub fn to_numbers(&self) -> Result<Vec<f32>> {
-        let bytes = self.to_frame(&Format { packing: Packing::RgbaFloat, premultiplied: true, colour: Colour { curve: Curve::Linear, ..Colour::SRGB }, dither: false })?;
+        let bytes = self.to_frame(&Format { packing: Packing::RgbaFloat, premultiplied: true, colour: Colour { curve: Curve::Linear, ..Colour::SRGB }, dither: false, even: false })?;
         Ok(bytes.chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect())
     }
 
@@ -369,6 +379,57 @@ fn pass<'a>(work: &'a mut wgpu::CommandEncoder, into: &wgpu::TextureView, clear:
         color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: into, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
         ..Default::default()
     })
+}
+
+// Memory that brings frames to the chip. A film brings thousands, all of one or two sizes, so it is used again.
+struct Upload {
+    open: wgpu::Buffer,         // the processor writes here
+    near: Option<wgpu::Buffer>, // the chip's own copy, where it cannot (or had better not) read `open` itself
+}
+
+// Those ready to be written, and the most bytes that wait here.
+static UPLOADS: Mutex<Vec<Upload>> = Mutex::new(Vec::new());
+const MOST_UPLOADS: u64 = 96 << 20;
+
+impl Upload {
+    // These bytes, on their way.
+    fn with(gpu: &Gpu, bytes: &[u8]) -> Result<Upload> {
+        let size = bytes.len().next_multiple_of(4) as u64; // shaders read whole 4-byte words
+        let ready = {
+            let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
+            uploads.iter().position(|upload| upload.open.size() == size).map(|at| uploads.swap_remove(at))
+        };
+        let upload = ready.unwrap_or_else(|| {
+            use wgpu::BufferUsages as Usage;
+            let buffer = |usage, open| gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame"), size, usage, mapped_at_creation: open });
+            if gpu.shares_memory {
+                return Upload { open: buffer(Usage::MAP_WRITE | Usage::STORAGE, true), near: None };
+            }
+            Upload { open: buffer(Usage::MAP_WRITE | Usage::COPY_SRC, true), near: Some(buffer(Usage::COPY_DST | Usage::STORAGE, false)) }
+        });
+        upload.open.get_mapped_range_mut(..).map_err(|error| anyhow!("{error}"))?.slice(..bytes.len()).copy_from_slice(bytes);
+        upload.open.unmap();
+        Ok(upload)
+    }
+
+    // What the shaders read.
+    fn seen(&self) -> &wgpu::Buffer {
+        self.near.as_ref().unwrap_or(&self.open)
+    }
+
+    // Once the chip has read it, it waits for the next frame.
+    fn use_again(self) {
+        let open = self.open.clone();
+        open.map_async(wgpu::MapMode::Write, .., move |result| {
+            let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
+            if result.is_ok() {
+                uploads.push(self);
+            }
+            while uploads.iter().map(|upload| upload.open.size() + upload.near.as_ref().map_or(0, wgpu::Buffer::size)).sum::<u64>() > MOST_UPLOADS {
+                uploads.remove(0);
+            }
+        });
+    }
 }
 
 // Numbers for a shader, ready to bind.
@@ -522,17 +583,21 @@ pub struct Format {
     pub colour: Colour,
     /// Out: spread rounding errors as fine, still noise so skies do not band. Whole values stay as they are.
     pub dither: bool,
+    /// 4:2:0 and 4:2:2 colour goes in as it is to all the pixels it is kept for, and comes out as their average. For frames
+    /// that go in and out at their own size: what a shader leaves alone keeps its colour exactly. Otherwise it is spread
+    /// smoothly around its place, which is right for footage that is moved or resized.
+    pub even: bool,
 }
 
 impl Format {
     /// RGBA, 8 bits, straight alpha: joEdit's `Frame`s, image's RgbaImage, ffmpeg's rgba.
-    pub const RGBA: Format = Format { packing: Packing::Rgba8, premultiplied: false, colour: Colour::SRGB, dither: true };
+    pub const RGBA: Format = Format { packing: Packing::Rgba8, premultiplied: false, colour: Colour::SRGB, dither: true, even: false };
     /// The pixels of a Skia raster surface: RGBA, 8 bits, premultiplied.
     pub const SKIA: Format = Format { premultiplied: true, ..Format::RGBA };
 
     /// Video frames of this layout: `Format::video(Packing::Nv12, Colour::VIDEO)`.
     pub const fn video(packing: Packing, colour: Colour) -> Format {
-        Format { packing, premultiplied: false, colour, dither: true }
+        Format { packing, premultiplied: false, colour, dither: true, even: false }
     }
 
     // Everything the two frame shaders need, in the order of their Frame struct.
@@ -576,7 +641,7 @@ impl Format {
             numbers.extend([row[0], row[1], row[2], 0.0]);
         }
         let top = if kind == 1.0 { 65535.0 } else { 256.0 * step - 1.0 };
-        numbers.extend([f32::from(u8::from(self.premultiplied)), f32::from(u8::from(self.dither)), top, 0.0]);
+        numbers.extend([f32::from(u8::from(self.premultiplied)), f32::from(u8::from(self.dither)), top, f32::from(u8::from(self.even))]);
         numbers
     }
 }
@@ -625,7 +690,8 @@ impl Reader {
             bail!("A {}x{} picture does not fit a {}x{} reader.", picture.width, picture.height, self.width, self.height);
         }
         let done = if self.coming.len() >= self.ahead { self.last()? } else { None };
-        let pipeline = &frame_pipelines(gpu).pack;
+        let blocks = self.blocks();
+        let pipeline = if blocks.is_some() { &frame_pipelines(gpu).blocks } else { &frame_pipelines(gpu).pack };
         let inputs = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
@@ -643,9 +709,13 @@ impl Reader {
             let mut pass = work.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &inputs, &[]);
-            // Groups of 64 words, in rows of 1024 groups.
-            let groups = (self.packed.size() / 4).div_ceil(64) as u32;
-            pass.dispatch_workgroups(groups.min(1024), groups.div_ceil(1024), 1);
+            if let Some((across, down)) = blocks {
+                pass.dispatch_workgroups(across.div_ceil(8), down.div_ceil(8), 1);
+            } else {
+                // Groups of 64 words, in rows of 1024 groups.
+                let groups = (self.packed.size() / 4).div_ceil(64) as u32;
+                pass.dispatch_workgroups(groups.min(1024), groups.div_ceil(1024), 1);
+            }
         }
         work.copy_buffer_to_buffer(&self.packed, 0, &buffer, 0, self.packed.size());
         let sent = gpu.queue.submit([work.finish()]);
@@ -655,6 +725,14 @@ impl Reader {
         });
         self.coming.push_back(Coming { buffer, sent, told });
         Ok(done)
+    }
+
+    // Video frames whose colour is kept for every second pixel are packed in blocks (see PACK), when their sides fit: how
+    // many blocks across and down.
+    fn blocks(&self) -> Option<(u32, u32)> {
+        let Planes { chroma: (2, rows), alpha: false, .. } = self.format.packing.planes()? else { return None };
+        // (A block's colour is weighted around its place there, not even.)
+        (!self.format.even && self.width.is_multiple_of(8) && self.height.is_multiple_of(rows)).then_some((self.width / 8, self.height / rows))
     }
 
     /// The oldest frame still on its way (waits for it). None when there is none.
@@ -688,6 +766,7 @@ impl Reader {
 struct FramePipelines {
     unpack: wgpu::RenderPipeline,
     pack: wgpu::ComputePipeline,
+    blocks: wgpu::ComputePipeline,
 }
 
 fn frame_pipelines(gpu: &'static Gpu) -> &'static FramePipelines {
@@ -695,6 +774,7 @@ fn frame_pipelines(gpu: &'static Gpu) -> &'static FramePipelines {
     MADE.get_or_init(|| {
         let module = |label, code: &str| gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(format!("{CURVES}{FRAME}{code}").into()) });
         let (unpack, pack) = (module("unpack", UNPACK), module("pack", PACK));
+        let packer = |entry: &str| gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: None, module: &pack, entry_point: Some(entry), compilation_options: Default::default(), cache: None });
         FramePipelines {
             unpack: gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("unpack"),
@@ -707,7 +787,8 @@ fn frame_pipelines(gpu: &'static Gpu) -> &'static FramePipelines {
                 multiview_mask: None,
                 cache: None,
             }),
-            pack: gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("pack"), layout: None, module: &pack, entry_point: None, compilation_options: Default::default(), cache: None }),
+            pack: packer("pack"),
+            blocks: packer("blocks"),
         }
     })
 }
@@ -733,7 +814,7 @@ struct Frame {
   low: f32, range: f32, middle: f32, chromaRange: f32,
   kr: f32, kb: f32, curve: f32, shift: f32,
   red: vec4f, green: vec4f, blue: vec4f,
-  premultiplied: f32, dither: f32, top: f32, unused: f32,
+  premultiplied: f32, dither: f32, top: f32, even: f32,
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 fn gamut(c: vec3f) -> vec3f { return vec3f(dot(f.red.xyz, c), dot(f.green.xyz, c), dot(f.blue.xyz, c)); }
@@ -781,6 +862,24 @@ fn chroma(at: vec2i) -> vec2f {
   if (f.paired > 0.0) { return vec2f(sample(first + n * 2u), sample(first + n * 2u + 1u)); }
   return vec2f(sample(first + n), sample(first + u32(size.x * size.y) + n));
 }
+// Colour kept for fewer pixels (each on the left luma pixel, halfway between rows), at every pixel. These weights are the
+// ones that PACK's way back undoes exactly, so a picture nobody touched keeps the colour planes it came with; they also
+// come closer to the full colour than the straight blend of the nearest ones, which PACK's weights would blur.
+fn across(at: vec2i, odd: bool) -> vec2f {
+  if (f.chroma.x < 2.0) { return chroma(at); }
+  let next = vec2i(1, 0);
+  if (odd) { return 0.59375 * (chroma(at) + chroma(at + next)) - 0.09375 * (chroma(at - next) + chroma(at + 2 * next)); }
+  return 1.40625 * chroma(at) - 0.25 * (chroma(at - next) + chroma(at + next)) + 0.046875 * (chroma(at - 2 * next) + chroma(at + 2 * next));
+}
+fn spread(p: vec2u) -> vec2f {
+  let at = vec2i(p / vec2u(f.chroma));
+  if (f.even > 0.0) { return chroma(at); }
+  let odd = (p.x & 1u) == 1u;
+  let here = across(at, odd);
+  if (f.chroma.y < 2.0) { return here; }
+  let slope = (across(at + vec2i(0, 1), odd) - across(at - vec2i(0, 1), odd)) / 8.0;
+  return select(here - slope, here + slope, (p.y & 1u) == 1u);
+}
 @fragment fn unpack(@builtin(position) at: vec4f) -> @location(0) vec4f {
   let p = vec2u(at.xy);
   let n = p.y * u32(f.size.x) + p.x;
@@ -790,14 +889,7 @@ fn chroma(at: vec2i) -> vec2f {
   else if (f.kind == 2.0) { c = vec4f(unpack2x16float(words[n * 2u]), unpack2x16float(words[n * 2u + 1u])); }
   else {
     let y = (sample(n) - f.low) / f.range;
-    // Colour is kept for fewer pixels (each on the left luma pixel, halfway between rows): blend the nearest ones.
-    let where_ = vec2f(vec2u(p)) / f.chroma - vec2f(0.0, select(0.0, 0.25, f.chroma.y > 1.0));
-    let corner = floor(where_);
-    let part = where_ - corner;
-    let i = vec2i(corner);
-    var uv = mix(chroma(i), chroma(i + vec2i(1, 0)), part.x);
-    if (part.y > 0.0) { uv = mix(uv, mix(chroma(i + vec2i(0, 1)), chroma(i + vec2i(1, 1)), part.x), part.y); }
-    uv = (uv - f.middle) / f.chromaRange;
+    let uv = (spread(p) - f.middle) / f.chromaRange;
     let r = y + uv.y * 2.0 * (1.0 - f.kr);
     let b = y + uv.x * 2.0 * (1.0 - f.kb);
     c = vec4f(r, (y - f.kr * r - f.kb * b) / (1.0 - f.kr - f.kb), b, 1.0);
@@ -819,6 +911,30 @@ fn chroma(at: vec2i) -> vec2f {
 const PACK: &str = "
 @group(0) @binding(1) var picture: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> words: array<u32>;
+fn luminance(c: vec3f) -> f32 { return dot(c, vec3f(f.kr, 1.0 - f.kr - f.kb, f.kb)); }
+fn codeOf(c: vec4f) -> vec3f { return encode(gamut(c.rgb / clamp(c.a, 1e-6, 1.0))); }
+// Footage keeps one colour for a block of pixels, so where their brightness differs the two make a red, green or
+// blue below 0 or above 1. The planes hold that, so there (1; elsewhere 0) it goes back as it came. Only where the block as a whole is a
+// real colour: a flat one that an effect made too strong is cut off, or it would come out brighter with every edit. And
+// nothing gets darker than black or brighter than white (y: how bright the pixel is), or a lamp would colour what is beside it.
+fn beside(at: vec2i, y: f32) -> vec3f {
+  // (Colour that is not taken evenly comes from the pixels around the block too.)
+  let reach = select(0, 1, f.chroma.x > 1.0 && f.even == 0.0);
+  let wide = vec2i(f.chroma) + 2 * reach;
+  let corner = clamp(at, vec2i(0), vec2i(f.size) - 1) / vec2i(f.chroma) * vec2i(f.chroma) - reach;
+  var mean = vec3f(0.0);
+  var low = vec3f(1000.0);
+  var high = vec3f(-1000.0);
+  for (var n = 0; n < wide.x * wide.y; n++) {
+    let code = codeOf(textureLoad(picture, clamp(corner + vec2i(n % wide.x, n / wide.x), vec2i(0), vec2i(f.size) - 1), 0));
+    mean += code / f32(wide.x * wide.y);
+    low = min(low, code);
+    high = max(high, code);
+  }
+  let real = 1.0 - smoothstep(vec3f(0.0), vec3f(0.05), abs(mean - clamp(mean, vec3f(0.0), vec3f(1.0))));
+  let apart = high - low;
+  return real * smoothstep(0.15, 0.3, max(apart.r, max(apart.g, apart.b))) * (1.0 - max(smoothstep(1.0, 1.07, y), smoothstep(0.0, 0.07, -y)));
+}
 // The code values (0..1) at a pixel, straight or premultiplied as asked (edges repeat).
 fn colour(at: vec2i) -> vec4f {
   let c = textureLoad(picture, clamp(at, vec2i(0), vec2i(f.size) - 1), 0);
@@ -830,9 +946,10 @@ fn colour(at: vec2i) -> vec4f {
     return clamp(light, vec4f(0.0), vec4f(1.0));
   }
   if (a <= 0.0) { return vec4f(0.0); }
-  let code = encode(gamut(c.rgb / a));
+  let code = codeOf(c);
   if (f.kind == 2.0) { return vec4f(select(code, code * a, f.premultiplied > 0.0), a); }
-  let kept = clamp(code, vec3f(0.0), vec3f(1.0));
+  var kept = clamp(code, vec3f(0.0), vec3f(1.0));
+  if (f.kind == 3.0 && any(kept != code)) { kept = mix(kept, clamp(code, vec3f(-0.2), vec3f(1.2)), beside(at, luminance(code))); }
   return vec4f(select(kept, kept * a, f.premultiplied > 0.0), a);
 }
 // To a whole number. Dither: still, even noise of 0.4 of a step, so whole 8-bit values stay as they are (a 16-bit float
@@ -841,14 +958,14 @@ fn whole(v: f32, at: vec2i, plane: f32) -> u32 {
   let noise = fract(52.9829189 * fract(dot(vec2f(at) + plane * 17.0, vec2f(0.06711056, 0.00583715)))) - 0.5;
   return u32(max(floor(v + 0.5 + noise * 0.8 * f.dither), 0.0));
 }
-fn luminance(c: vec3f) -> f32 { return dot(c, vec3f(f.kr, 1.0 - f.kr - f.kb, f.kb)); }
-// Blue and red chroma (-0.5..0.5) of a chroma pixel: the pixels it stands for, weighted around its place.
+// Blue and red chroma (-0.5..0.5) of a chroma pixel: the pixels it stands for, weighted around its place (or evenly).
 fn chroma(at: vec2i) -> vec2f {
   let p = at * vec2i(f.chroma);
   var c = vec3f(0.0);
   let rows = i32(f.chroma.y);
   for (var y = 0; y < rows; y++) {
-    if (f.chroma.x > 1.0) { c += colour(p + vec2i(-1, y)).rgb * 0.25 + colour(p + vec2i(0, y)).rgb * 0.5 + colour(p + vec2i(1, y)).rgb * 0.25; }
+    if (f.chroma.x > 1.0 && f.even > 0.0) { c += (colour(p + vec2i(0, y)).rgb + colour(p + vec2i(1, y)).rgb) * 0.5; }
+    else if (f.chroma.x > 1.0) { c += colour(p + vec2i(-1, y)).rgb * 0.25 + colour(p + vec2i(0, y)).rgb * 0.5 + colour(p + vec2i(1, y)).rgb * 0.25; }
     else { c += colour(p + vec2i(0, y)).rgb; }
   }
   c /= f32(rows);
@@ -875,6 +992,49 @@ fn sample(n: u32) -> u32 {
   m -= each * 2u;
   if (f.alpha == 0.0 || m >= first) { return 0u; }
   return u32(floor(colour(vec2i(vec2u(m % size.x, m / size.x))).a * f.top + 0.5));
+}
+// Video frames in blocks of 8 pixels across and a chroma row down: each pixel's code values are worked out once, for its
+// brightness and for the colour around it (see Reader::blocks for which frames).
+fn store(at: u32, v: array<u32, 8>, count: u32) {
+  let each = select(4u, 2u, f.bits > 8.0);
+  for (var i = 0u; i < count; i += each) {
+    var word = 0u;
+    for (var k = 0u; k < each; k++) { word |= (v[i + k] * u32(f.shift)) << (k * 32u / each); }
+    words[(at + i) / each] = word;
+  }
+}
+@compute @workgroup_size(8, 8) fn blocks(@builtin(global_invocation_id) id: vec3u) {
+  let size = vec2u(f.size);
+  let rows = u32(f.chroma.y);
+  let corner = id.xy * vec2u(8u, rows);
+  if (any(corner >= size)) { return; }
+  var around: array<vec3f, 4>;
+  for (var y = 0u; y < rows; y++) {
+    var row: array<vec3f, 9>;
+    for (var x = 0; x < 9; x++) { row[x] = colour(vec2i(corner) + vec2i(x - 1, i32(y))).rgb; }
+    var bright: array<u32, 8>;
+    for (var x = 0u; x < 8u; x++) { bright[x] = min(whole(f.low + f.range * luminance(row[x + 1u]), vec2i(corner + vec2u(x, y)), 0.0), u32(f.top)); }
+    store((corner.y + y) * size.x + corner.x, bright, 8u);
+    for (var k = 0u; k < 4u; k++) { around[k] += row[k * 2u] * 0.25 + row[k * 2u + 1u] * 0.5 + row[k * 2u + 2u] * 0.25; }
+  }
+  var blue: array<u32, 8>;
+  var red: array<u32, 8>;
+  var both: array<u32, 8>;
+  let small = corner / vec2u(2u, rows);
+  for (var k = 0u; k < 4u; k++) {
+    let c = around[k] / f32(rows);
+    let y = luminance(c);
+    let at = vec2i(small + vec2u(k, 0u));
+    blue[k] = min(whole(f.middle + f.chromaRange * ((c.b - y) / (2.0 * (1.0 - f.kb))), at, 1.0), u32(f.top));
+    red[k] = min(whole(f.middle + f.chromaRange * ((c.r - y) / (2.0 * (1.0 - f.kr))), at, 2.0), u32(f.top));
+    both[k * 2u] = blue[k];
+    both[k * 2u + 1u] = red[k];
+  }
+  let first = size.x * size.y;
+  if (f.paired > 0.0) { store(first + small.y * size.x + corner.x, both, 8u); return; }
+  let at = first + small.y * (size.x / 2u) + small.x;
+  store(at, blue, 4u);
+  store(at + size.x / 2u * (size.y / rows), red, 4u);
 }
 @compute @workgroup_size(64) fn pack(@builtin(global_invocation_id) id: vec3u) {
   let n = id.y * 65536u + id.x;

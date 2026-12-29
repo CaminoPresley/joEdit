@@ -260,7 +260,7 @@ fn measure_picture_length(input: &str) -> Option<f64> {
         (Some(all), Some(last)) if last + 0.25 >= all => says.or(Some(last)),
         (None, last) => last,
         // Frames may be missing at the end, or the sound goes on after the picture.
-        _ => cut_off(input, video["index"].as_u64()? as u32).or(says).or(last),
+        _ => real_picture_end(input).or(says).or(last),
     }
 }
 
