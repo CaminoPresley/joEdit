@@ -420,6 +420,52 @@ fn a_quick_zoom_is_no_cut() {
     assert_eq!(found["count"], 0, "{found}");
 }
 
+// The cuts of a film made by an ffmpeg graph that ends in [v].
+fn cuts_of(name: &str, graph: &str) -> Vec<f64> {
+    run_ffmpeg(&["-loglevel", "error", "-y", "-filter_complex", graph, "-map", "[v]", "-pix_fmt", "yuv420p", &file(name)]);
+    look::scenes(&file(name), 0.3).unwrap().cuts
+}
+
+#[test]
+fn a_fast_pan_is_no_cut() {
+    setup();
+    // The camera swings over one wide picture in 0.8 s, 2.3 times the width of the frame: to the right, to the left, and
+    // down with a shaking hand.
+    let part = "clip((t-0.6)/0.8,0,1)";
+    let shaking = format!("crop=320:180:x='100+3*sin(t*37)':y='420*{part}+3*sin(t*41)'");
+    for (name, crop) in [
+        ("pan-right", format!("crop=320:180:x='740*{part}':y=200")),
+        ("pan-left", format!("crop=320:180:x='740*(1-{part})':y=200")),
+        ("pan-down", shaking),
+    ] {
+        let clip = format!("{name}.mp4");
+        assert!(cuts_of(&clip, &format!("mandelbrot=s=1060x610:r=25,trim=start_frame=30:end_frame=31,loop=49:1,setpts=N/25/TB,{}[v]", crop.replace(',', "\\,"))).is_empty(), "{name}");
+        let take = ok_json(&["look", "take", &file(&clip), "--output", &file(name)]);
+        assert!(!codes(&take).iter().any(|code| code.contains("unasked-cut")), "{take}");
+    }
+}
+
+#[test]
+fn a_card_of_five_frames_keeps_both_cuts_at_60_fps() {
+    setup();
+    for fps in [25, 50, 60, 120] {
+        let frames = if fps == 120 { 10 } else { 5 };
+        let card = f64::from(frames) / f64::from(fps);
+        let graph = format!("testsrc2=s=320x180:r={fps}:d=1[a];color=blue:s=320x180:r={fps}:d={card}[b];smptebars=s=320x180:r={fps}:d=1[c];[a][b][c]concat=n=3[v]");
+        assert_eq!(cuts_of(&format!("card-{fps}.mp4"), &graph), [1.0, ((1.0 + card) * 100.0).round() / 100.0], "{fps} fps");
+    }
+}
+
+#[test]
+fn a_zoom_later_on_does_not_swallow_a_dissolve() {
+    setup();
+    // Two dissolves close together, and later a hard cut to a picture that is zoomed into.
+    let pair = "testsrc2=s=320x180:r=25:d=1.2[a];smptebars=s=320x180:r=25:d=0.56[b];testsrc2=s=320x180:r=25:d=4,hflip[c];\
+        [a][b]xfade=duration=0.2:offset=1[x];[x][c]xfade=duration=0.2:offset=1.36,format=yuv420p[p]";
+    let zoom = "testsrc2=s=1920x1080:d=0.04,zoompan=z='1+clip(on-15,0,12)*0.1':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=50:s=320x180:fps=25[z]";
+    assert_eq!(cuts_of("dissolves-zoom.mp4", &format!("{pair};{zoom};[p][z]concat[v]")), [1.12, 1.48, 5.36]);
+}
+
 #[test]
 fn scenes_keeps_both_cuts_around_a_short_card() {
     setup();

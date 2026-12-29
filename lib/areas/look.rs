@@ -565,57 +565,96 @@ struct Blend {
     last: usize,
     middle: usize,
     change: f64, // how different the two pictures are
-    zoom: Option<bool>, // it is one picture that zooms, not a blend (None: not looked at yet)
 }
 
-// How much bigger or smaller the second of two pictures close in time is.
-struct Zoom {
+// How the camera moved from one frame to the next.
+#[derive(Clone, Copy)]
+struct Move {
+    across: f64, // in parts of the width
+    down: f64,
     scale: f64,     // 1: the same size
-    explained: f64, // how much of the difference between the two it explains, 0..1 (0: it does not grow around a point in it)
+    explained: f64, // how much of the difference between the two frames it explains, 0..1
 }
 
-// The zoom, and the move across and down that goes with it, that make the first picture (`columns` wide) most like the second.
-fn best_zoom(a: &[f32], b: &[f32], columns: usize) -> Zoom {
-    if a.len() < 12 * columns {
-        return Zoom { scale: 1.0, explained: 0.0 }; // too thin to tell
-    }
-    // Half the size first, which finds the big moves; then what is left of them.
-    let small = |light: &[f32], columns: usize| -> Vec<f32> {
+// The move across and down, and the zoom around the middle, that make the first picture (SMALL wide) most like the second.
+// before: how the camera moved until then: the search starts there too.
+fn best_move(a: &[f32], b: &[f32], before: Option<Move>) -> Move {
+    // At a quarter and at half the size first, which finds the big moves.
+    let halved = |light: &[f32], columns: usize| -> Vec<f32> {
         let at = |x: usize, y: usize| light[y * columns + x];
         let rows = light.len() / columns;
-        (0..rows / 2 * 2).step_by(2).flat_map(|y| (0..columns / 2 * 2).step_by(2).map(move |x| (at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1)) / 4.0)).collect()
+        (0..rows / 2 * 2).step_by(2).flat_map(|y| (0..columns).step_by(2).map(move |x| (at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1)) / 4.0)).collect()
     };
-    let half = (small(a, columns), small(b, columns), columns / 2);
-    let quarter = (small(&half.0, half.2), small(&half.1, half.2), half.2 / 2);
-    let mut found = [0.0, 0.0, 1.0]; // across and down (parts of the width), and the scale around the middle
-    let mut explained = 0.0;
-    for (a, b, columns) in [&quarter, &half, &(a.to_vec(), b.to_vec(), columns)] {
-        let (width, rows) = (*columns as f64, a.len() / columns);
-        let middle = [(width - 1.0) / 2.0, (rows as f64 - 1.0) / 2.0];
-        // The first picture at a place of the second one (None: outside of it).
-        let moved = |x: usize, y: usize, by: &[f64; 3]| -> Option<f64> {
-            let u = middle[0] + (x as f64 - middle[0]) * by[2] + by[0] * width;
-            let v = middle[1] + (y as f64 - middle[1]) * by[2] + by[1] * width;
-            if u < 0.0 || v < 0.0 || u >= width - 1.0 || v >= rows as f64 - 1.0 {
-                return None;
+    let half = (halved(a, SMALL), halved(b, SMALL));
+    let quarter = (halved(&half.0, SMALL / 2), halved(&half.1, SMALL / 2));
+    let sizes = [(&quarter.0[..], &quarter.1[..], SMALL / 4), (&half.0, &half.1, SMALL / 2), (a, b, SMALL)];
+    let (across, down) = best_shift(&quarter.0, &quarter.1, SMALL / 4);
+    let found = refined([across, down, 1.0], &sizes);
+    match before.filter(|_| found.explained < 0.9) {
+        Some(before) => Some(refined([before.across, before.down, before.scale], &sizes)).filter(|other| other.explained > found.explained).unwrap_or(found),
+        None => found,
+    }
+}
+
+// The shift in whole spots, of up to 6 tenths of the picture, that makes two pictures most alike, in parts of the width.
+fn best_shift(a: &[f32], b: &[f32], columns: usize) -> (f64, f64) {
+    let (width, height) = (columns as isize, (a.len() / columns) as isize);
+    let mut best = (f32::INFINITY, 0, 0);
+    for down in -height * 6 / 10..=height * 6 / 10 {
+        for across in -width * 6 / 10..=width * 6 / 10 {
+            let (mut sum, mut count) = (0.0, 0);
+            for y in 0.max(-down)..height.min(height - down) {
+                for x in 0.max(-across)..width.min(width - across) {
+                    sum += (a[((y + down) * width + x + across) as usize] - b[(y * width + x) as usize]).powi(2);
+                    count += 1;
+                }
             }
-            let (left, top) = (u as usize, v as usize);
-            let (right, below) = (u - left as f64, v - top as f64);
-            let at = |x: usize, y: usize| f64::from(a[y * columns + x]);
-            Some((at(left, top) * (1.0 - right) + at(left + 1, top) * right) * (1.0 - below) + (at(left, top + 1) * (1.0 - right) + at(left + 1, top + 1) * right) * below)
-        };
+            // Of two that are as good, the shorter one.
+            let off = sum / count as f32 * (1.0 + 0.02 * (across.abs() + down.abs()) as f32);
+            if off < best.0 {
+                best = (off, across, down);
+            }
+        }
+    }
+    (best.1 as f64 / width as f64, best.2 as f64 / width as f64)
+}
+
+// Improve a move (across, down, scale) step by step, on small pictures (light, light, columns) and then on bigger ones.
+fn refined(mut by: [f64; 3], sizes: &[(&[f32], &[f32], usize)]) -> Move {
+    let mut explained = 0.0;
+    for &(a, b, columns) in sizes {
+        let (width, rows) = (columns as f64, a.len() / columns);
+        let middle = [(width - 1.0) / 2.0, (rows as f64 - 1.0) / 2.0];
         for round in 0..=4 {
+            // The first picture, moved (NAN: outside of it).
+            let mut moved = vec![f32::NAN; a.len()];
+            for y in 0..rows {
+                let v = middle[1] + (y as f64 - middle[1]) * by[2] + by[1] * width;
+                if v < 0.0 || v >= rows as f64 - 1.0 {
+                    continue;
+                }
+                let (top, below) = (v as usize * columns, v.fract() as f32);
+                for x in 0..columns {
+                    let u = middle[0] + (x as f64 - middle[0]) * by[2] + by[0] * width;
+                    if u >= 0.0 && u < width - 1.0 {
+                        let (at, right) = (top + u as usize, u.fract() as f32);
+                        moved[y * columns + x] = (a[at] * (1.0 - right) + a[at + 1] * right) * (1.0 - below) + (a[at + columns] * (1.0 - right) + a[at + columns + 1] * right) * below;
+                    }
+                }
+            }
             // Least squares: the products of the three slopes and of what is left, each with each.
             let mut sums = [[0.0f64; 4]; 4];
             let mut before = 0.0;
             for y in 1..rows - 1 {
                 for x in 1..columns - 1 {
-                    let near = [moved(x, y, &found), moved(x + 1, y, &found), moved(x - 1, y, &found), moved(x, y + 1, &found), moved(x, y - 1, &found)];
-                    let [Some(here), Some(right), Some(left), Some(below), Some(above)] = near else { continue };
-                    let (across, down) = ((right - left) / 2.0 / found[2], (below - above) / 2.0 / found[2]);
-                    let second = f64::from(b[y * columns + x]);
-                    let values = [across * width, down * width, across * (x as f64 - middle[0]) + down * (y as f64 - middle[1]), second - here];
-                    before += (second - f64::from(a[y * columns + x])).powi(2);
+                    let at = y * columns + x;
+                    let (across, down) = (f64::from(moved[at + 1] - moved[at - 1]) / 2.0 / by[2], f64::from(moved[at + columns] - moved[at - columns]) / 2.0 / by[2]);
+                    let left = f64::from(b[at] - moved[at]);
+                    if (across + down + left).is_nan() {
+                        continue;
+                    }
+                    before += f64::from(b[at] - a[at]).powi(2);
+                    let values = [across * width, down * width, across * (x as f64 - middle[0]) + down * (y as f64 - middle[1]), left];
                     for (row, one) in sums.iter_mut().zip(values) {
                         for (sum, two) in row.iter_mut().zip(values) {
                             *sum += one * two;
@@ -623,7 +662,7 @@ fn best_zoom(a: &[f32], b: &[f32], columns: usize) -> Zoom {
                     }
                 }
             }
-            explained = if before > 0.0 { 1.0 - sums[3][3] / before } else { 0.0 };
+            explained = if before > 0.0 { (1.0 - sums[3][3] / before).max(0.0) } else { 0.0 };
             if round == 4 {
                 break;
             }
@@ -639,13 +678,94 @@ fn best_zoom(a: &[f32], b: &[f32], columns: usize) -> Zoom {
             for n in (0..3).rev() {
                 let known: f64 = (n + 1..3).map(|k| sums[n][k] * better[k]).sum();
                 better[n] = (sums[n][3] - known) / sums[n][n].max(1e-9);
-                found[n] += better[n].clamp(-0.2, 0.2);
+                by[n] += better[n].clamp(-0.2, 0.2);
             }
-            found[2] = found[2].clamp(0.33, 3.0);
+            by[2] = by[2].clamp(0.33, 3.0);
         }
     }
-    let inside = found[0].abs().max(found[1].abs()) < 0.6 * (found[2] - 1.0).abs(); // the point that stays in place
-    Zoom { scale: found[2], explained: if inside { explained.max(0.0) } else { 0.0 } }
+    Move { across: by[0], down: by[1], scale: by[2], explained }
+}
+
+// Follows the camera from frame to frame, to tell a picture that moves from one that becomes another one.
+struct Camera {
+    fps: f64,
+    step: usize,              // frames in about 1/25 s
+    tall: f64,                // the picture's height in parts of its width
+    change: Vec<f64>,         // how much each frame differs from the one before it (the sum of squares)
+    moves: Vec<Option<Move>>, // None: nobody asked, or the picture is too thin to tell
+}
+
+impl Camera {
+    const AROUND: usize = 15; // steps before and after the middle of a blend that belong to it
+
+    // The next frame. look: find out how the camera moved.
+    fn add(&mut self, before: &SmallLight, now: &SmallLight, look: bool) {
+        self.change.push(before.light.iter().zip(&now.light).map(|(a, b)| f64::from((a - b).powi(2))).sum());
+        self.moves.push(None);
+        self.tall = now.rows as f64 / SMALL as f64;
+        if look {
+            self.look(self.moves.len(), before, now);
+        }
+    }
+
+    // Find out how the camera moved to a frame (from 1), if that is not known yet.
+    fn look(&mut self, frame: usize, before: &SmallLight, now: &SmallLight) {
+        if self.moves[frame - 1].is_none() && now.rows >= 12 {
+            let last = frame.checked_sub(2).and_then(|n| self.moves[n]);
+            self.moves[frame - 1] = Some(best_move(&before.light, &now.light, last));
+        }
+    }
+
+    // How the camera moved to a frame, if it can have: not faster than a camera zooms, and with a part of the picture in both.
+    fn real_move(&self, frame: usize) -> Option<Move> {
+        let found = self.moves[frame - 1]?;
+        let shown = |shift: f64| ((0.5 - shift.abs()) / found.scale + 0.5).clamp(0.0, 1.0);
+        (shown(found.across) * shown(found.down / self.tall) > 0.35 && found.scale.ln().abs() * self.fps < 7.0).then_some(found)
+    }
+
+    // Is all that happens in these frames one picture that the camera moves over? Then its move explains nearly every change.
+    // A picture that pushes another one out moves too, but by exactly its own size.
+    fn moves_through(&self, first: usize, last: usize, middle: usize) -> bool {
+        let first = first.max(1); // the first picture came from nowhere
+        let change = |frame: usize| self.change[frame - 1];
+        let most = (first..=last).map(change).fold(0.0, f64::max);
+        let moving = |frame: usize| (1..=self.change.len()).contains(&frame) && change(frame) >= 0.1 * most;
+        let explained = |frame: usize| self.real_move(frame).map_or(0.0, |found| found.explained);
+        let own: Vec<usize> = (first..=last).filter(|frame| moving(*frame)).collect();
+        let all: f64 = own.iter().map(|frame| change(*frame)).sum();
+        if own.iter().map(|frame| change(*frame) * explained(*frame)).sum::<f64>() < 0.85 * all
+            || own.iter().any(|frame| explained(*frame) < if change(*frame) > 0.7 * most { 0.88 } else { 0.5 })
+        {
+            return false;
+        }
+        // The whole movement, before and after these frames too (a video can show each picture for a few frames).
+        let Some(start) = Some(middle).filter(|frame| moving(*frame)).or_else(|| own.iter().copied().max_by(|a, b| change(*a).total_cmp(&change(*b)))) else { return false };
+        let (mut from, mut to) = (start, start);
+        while (1..=self.step + 1).any(|n| from > n && moving(from - n)) {
+            from -= 1;
+        }
+        while (1..=self.step + 1).any(|n| moving(to + n)) {
+            to += 1;
+        }
+        let sum = |part: fn(&Move) -> f64| (from..=to).filter_map(|frame| self.real_move(frame)).map(|found| part(&found)).sum::<f64>().abs();
+        let (across, down) = (sum(|found| found.across), sum(|found| found.down) / self.tall);
+        let pushed = |one: f64, other: f64| (one - 1.0).abs() < 0.04 && other < 0.15;
+        (from..=to).filter(|frame| moving(*frame)).count() >= 3 && !pushed(across, down) && !pushed(down, across)
+    }
+
+    // Is what looks like a blend around this frame one picture that a camera or a screen zooms into or out of? Then most of
+    // what changes is the picture growing or shrinking around a point in it.
+    fn zooms(&self, middle: usize) -> bool {
+        const FASTEST: std::ops::Range<f64> = 1.25..15.0; // how much bigger or smaller it gets: 1.25 is 125% a second
+        let frames = middle.saturating_sub(Self::AROUND * self.step).max(1)..=(middle + Self::AROUND * self.step).min(self.change.len());
+        let change = |frame: usize| self.change[frame - 1];
+        let most = frames.clone().map(change).fold(0.0, f64::max);
+        let all: f64 = frames.clone().map(change).sum();
+        let zoom = |frame: usize| self.moves[frame - 1].filter(|found| found.across.abs().max(found.down.abs()) < 0.6 * (found.scale - 1.0).abs());
+        let explained: f64 = frames.clone().filter_map(|frame| Some(change(frame) * zoom(frame)?.explained)).sum();
+        let fastest = frames.filter(|frame| change(*frame) > 0.1 * most).filter_map(|frame| self.moves[frame - 1]).map(|found| found.scale.ln().abs() * self.fps).fold(0.0, f64::max);
+        explained > 0.67 * all && FASTEST.contains(&fastest)
+    }
 }
 
 // True when two pictures hold nearly the same tones, wherever they are.
@@ -689,9 +809,10 @@ struct CutMeter {
     held: HashSet<(usize, usize)>,                 // two sudden frames close together with one picture between them: a short shot
     flashes: Vec<(usize, usize)>,                  // the first frame of a flash, and the first after it
     blends: Vec<Blend>,
-    fps: f64,
+    camera: Camera,
     step: usize,  // frames in about 1/25 s
     short: usize, // frames in about 0.45 s, the longest fast transition
+    shot: usize,  // frames in the shortest shot: about 0.05 s, and at least 3
 }
 
 impl CutMeter {
@@ -699,10 +820,10 @@ impl CutMeter {
     const MAYBE_CUT: f32 = 0.1;
     const HELD: f32 = 0.3; // how different the first and last frame of a short shot may be
     const LONGEST: usize = 24; // frames of a transition: longer is a scene that moves
-    const AROUND: usize = 15; // steps before and after the middle of a blend that are looked at for a zoom
     const BLENDS: [usize; 8] = [6, 8, 11, 15, 20, 26, 33, 42]; // the lengths of a slow change that are tried, in steps
 
     fn new(fps: f64) -> CutMeter {
+        let step = (fps / 25.0).round().max(1.0) as usize;
         CutMeter {
             recent: Default::default(),
             changes: Vec::new(),
@@ -712,9 +833,10 @@ impl CutMeter {
             held: HashSet::new(),
             flashes: Vec::new(),
             blends: Vec::new(),
-            fps,
-            step: (fps / 25.0).round().max(1.0) as usize,
+            camera: Camera { fps, step, tall: 1.0, change: Vec::new(), moves: Vec::new() },
+            step,
             short: (fps * 0.45).round() as usize,
+            shot: ((fps * 0.05).round() as usize).max(3),
         }
     }
 
@@ -725,10 +847,11 @@ impl CutMeter {
             let change = Change::between(last, &now);
             let frame = self.changes.len() + 1;
             self.changes.push(change);
+            self.camera.add(&last.small, &now.small, change.size() > 0.05);
             // Two sudden frames close together: a shot between them ends as it starts, a transition does not.
             if change.size() > Self::MAYBE_CUT {
                 let count = self.recent.len();
-                for long in 3 * self.step..=self.short.min(count - 1) {
+                for long in self.shot..=self.short.min(count - 1) {
                     if self.changes[frame - long - 1].size() > Self::MAYBE_CUT && Change::between(&self.recent[count - long], last).size() < Self::HELD {
                         self.held.insert((frame - long, frame));
                     }
@@ -753,9 +876,13 @@ impl CutMeter {
         }
         self.look_for_a_flash();
         self.look_for_a_blend();
-        let ready = self.blends.last().filter(|blend| blend.zoom.is_none() && self.changes.len() >= blend.middle + Self::AROUND * self.step).map(|blend| self.zooms(blend.middle));
-        if let Some(blend) = self.blends.last_mut().filter(|_| ready.is_some()) {
-            blend.zoom = ready;
+        // How the camera moved around the newest blend, while its frames are here.
+        let (count, frame) = (self.recent.len(), self.changes.len());
+        let around = Camera::AROUND * self.step;
+        if let Some(blend) = self.blends.last().filter(|blend| frame <= blend.last.max(blend.middle + around)) {
+            for back in (0..count.saturating_sub(1)).rev().filter(|back| frame - back + around >= blend.first) {
+                self.camera.look(frame - back, &self.recent[count - 2 - back].small, &self.recent[count - 1 - back].small);
+            }
         }
     }
 
@@ -830,7 +957,7 @@ impl CutMeter {
                 let half = left.iter().position(|v| *v < 0.5).unwrap_or(1).max(1);
                 let part = (half - 1) as f32 + (left[half - 1] - 0.5) / (left[half - 1] - left[half]).max(1e-6);
                 let first = frame - long;
-                best = Some(Blend { first, last: frame, middle: first + (part * long as f32 / (points + 1) as f32).round() as usize, change, zoom: None });
+                best = Some(Blend { first, last: frame, middle: first + (part * long as f32 / (points + 1) as f32).round() as usize, change });
             }
         }
         let Some(found) = best else { return };
@@ -843,27 +970,6 @@ impl CutMeter {
             }
             _ => self.blends.push(found),
         }
-    }
-
-    // Is what looked like a blend around this frame one picture that a camera or a screen zooms into or out of? Then nearly all
-    // that changes from frame to frame is the picture growing or shrinking around a point in it. In a blend nothing moves
-    // like that, and a picture that slides over another one does not grow.
-    fn zooms(&self, middle: usize) -> bool {
-        const EXPLAINED: f64 = 0.85;
-        const FASTEST: std::ops::Range<f64> = 1.25..7.0; // how much bigger or smaller it gets: 1.25 is 125% a second
-        let start = self.changes.len() + 1 - self.recent.len(); // the number of the first frame that is still here
-        let from = middle.saturating_sub(Self::AROUND * self.step).max(start) - start;
-        let to = (middle + Self::AROUND * self.step - start).min(self.recent.len() - 1);
-        let (mut all, mut explained, mut fastest) = (0.0, 0.0, 0.0f64);
-        for n in (from + self.step..=to).step_by(self.step) {
-            let (a, b) = (&self.recent[n - self.step].small.light, &self.recent[n].small.light);
-            let change: f64 = a.iter().zip(b).map(|(a, b)| f64::from((a - b).powi(2))).sum();
-            let zoom = best_zoom(a, b, SMALL);
-            all += change;
-            explained += change * zoom.explained;
-            fastest = fastest.max(zoom.scale.ln().abs());
-        }
-        explained > EXPLAINED * all && FASTEST.contains(&(fastest * self.fps / self.step as f64))
     }
 
     // How suddenly the picture becomes another one at a frame (counted from 0): about 0 inside a shot, up to 1 at a cut.
@@ -888,6 +994,7 @@ impl CutMeter {
         let middle = |(first, last): &(usize, usize)| (first + last) / 2;
         // The picture comes back after a flash.
         cuts.retain(|cut| !self.flashes.iter().any(|(first, after)| (*first..=*after).contains(&middle(cut))));
+        cuts.retain(|cut| !self.camera.moves_through(cut.0, cut.1, middle(cut)));
         let mut merged: Vec<(usize, usize)> = Vec::new();
         for cut in cuts {
             match merged.last_mut() {
@@ -896,7 +1003,7 @@ impl CutMeter {
             }
         }
         // A blend that touches one of these is the same change, seen again.
-        for blend in self.blends.iter().filter(|blend| blend.change * 1.35 >= threshold && !blend.zoom.unwrap_or_else(|| self.zooms(blend.middle))) {
+        for blend in self.blends.iter().filter(|blend| blend.change * 1.35 >= threshold && !self.camera.moves_through(blend.first, blend.last, blend.middle) && !self.camera.zooms(blend.middle)) {
             if !merged.iter().any(|(first, last)| blend.first <= *last && *first <= blend.last + 1) {
                 merged.push((blend.middle, blend.middle));
             }
