@@ -534,7 +534,12 @@ pub fn frame(input: &str, output: &str, time: f64) -> Result<()> {
         // The last frame: decode the last second and keep overwriting the picture, so the final one stays.
         ffmpeg(&strings!["-ss", (end - 1.0).max(0.0), "-i", input, "-map", "0:v:0", "-vf", chain, "-update", "1", output])?;
     } else {
-        ffmpeg(&strings!["-ss", time, "-i", input, "-map", "0:v:0", "-vf", chain, "-frames:v", "1", "-update", "1", output])?;
+        let mut args = strings!["-ss", time, "-i", input, "-map", "0:v:0", "-vf", chain, "-frames:v", "1", "-update", "1"];
+        if has_extension(output, &["png"]) {
+            args.extend(strings!["-compression_level", "1"]); // the command takes half the time, the file is 20% bigger
+        }
+        args.push(output.to_string());
+        ffmpeg(&args)?;
     }
     if fs::metadata(output).map(|m| m.len()).unwrap_or(0) == 0 {
         bail!("There is no frame at --time {time} (the picture ends earlier). Try a smaller --time.");
