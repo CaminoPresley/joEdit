@@ -571,7 +571,7 @@ pub fn fade(input: &str, output: &str, fade_in: f64, fade_out: f64, color: &str)
 }
 
 // How many bytes of decoded picture `reverse` holds at once.
-const REVERSE_BYTES: u64 = 400_000_000;
+const REVERSE_BYTES: u64 = 200_000_000;
 
 /// Play backwards, picture and sound. The picture is decoded a few frames at a time, from the end, straight into the
 /// encoder: memory stays small however long the video is, and nothing is encoded twice.
@@ -2318,8 +2318,8 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     let audio = details.has_audio.then(|| input.to_string());
     // Decoding and encoding run on their own threads, so decoding, blurring and encoding overlap.
     // (read_frames tone-maps HDR footage itself.)
-    let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, ..Default::default() })?.behind(3);
-    let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), ..Default::default() })?.ahead(3);
+    let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, transparent: stays_see_through(&details, output), ..Default::default() })?.behind(3);
+    let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), on_screen: true, ..Default::default() })?.ahead(3);
     let mut blurred = 0;
     for frame in frames {
         let mut frame = frame?;
@@ -2950,12 +2950,16 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
         let result = run_pack("videogen", &args)?;
         let number = |name: &str| result[name].as_f64().unwrap_or(0.0);
         let (rendered_width, rendered_height, fps) = (number("width"), number("height"), number("fps"));
-        let mut clip = file_in(folder, "raw.mp4");
-        ffmpeg(&strings!["-framerate", fps, "-i", file_in(&frames, "%05d.png"), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "12", clip])?;
+        // Every step on the way is an .mkv, which joEdit writes nearly without loss: the clip is only really encoded once.
+        let mut clip = file_in(folder, "raw.mkv");
+        let mut raw = strings!["-framerate", fps, "-i", file_in(&frames, "%05d.png")];
+        raw.extend(video_encoder(&clip, false, false));
+        raw.push(clip.clone());
+        ffmpeg(&raw)?;
         fs::remove_dir_all(&frames)?;
         // The 14B model makes 16 frames a second: the ones between are added, so the clip fits a 24 fps film.
         if fps < 24.0 && !options.draft {
-            let smooth = file_in(folder, "smooth.mp4");
+            let smooth = file_in(folder, "smooth.mkv");
             interpolate(&clip, &smooth, 24.0, "auto")?;
             clip = smooth;
         }
@@ -2966,7 +2970,7 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
             if style == "sharp" {
                 upscaled = style.to_string();
             } else if is_asset_installed("upscaler") {
-                let big = file_in(folder, "big.mp4");
+                let big = file_in(folder, "big.mkv");
                 upscale(&clip, &big, &UpscaleOptions { width: Some(rendered_width * bigger.min(4.0)), style: Some(style.to_string()), scale: None })?;
                 clip = big;
                 upscaled = style.to_string();
@@ -2979,13 +2983,12 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
         if options.sound {
             finish.extend(strings!["-i", sound, "-map", "0:v:0", "-map", "1:a:0", "-af", "apad", "-shortest", "-c:a", "aac", "-b:a", "192k"]);
         }
-        if style == "none" || (rendered_width == w && rendered_height == h) {
-            finish.extend(strings!["-c:v", "copy"]);
-        } else {
+        if style != "none" && (rendered_width, rendered_height) != (w, h) {
             let sharpen = if upscaled == "sharp" { ",cas=0.6" } else { "" };
             let fill = format!("scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height}{sharpen}");
-            finish.extend(strings!["-vf", fill, "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"]);
+            finish.extend(strings!["-vf", fill]);
         }
+        finish.extend(strings!["-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"]);
         finish.push(output.to_string());
         ffmpeg(&finish)?;
         // The pack's result, then what was made (width and height replace the rendered size, in place).
