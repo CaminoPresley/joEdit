@@ -6,6 +6,7 @@
 use crate::areas::{listen, sound};
 use crate::core::shared::*;
 use percent_encoding::percent_decode_str;
+use rayon::prelude::*;
 use rquickjs::loader::ImportAttributes;
 use rquickjs::module::Declared;
 use rquickjs::prelude::Rest;
@@ -21,7 +22,7 @@ use skia_safe::{
 use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command as Process, Stdio};
@@ -119,8 +120,9 @@ fn open_chrome(profile: &Path, timeout: Duration) -> Result<Chrome> {
     command
         .arg(format!("--user-data-dir={}", path_string(profile)))
         .args(["--headless=new", "--remote-debugging-port=0", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check", "--mute-audio", "--allow-file-access-from-files"])
-        // A screenshot does not wait for the screen's next refresh (3 times faster).
-        .args(["--disable-frame-rate-limit", "--disable-gpu-vsync"])
+        // A screenshot does not wait for the screen's next refresh (3 times faster). The graphics then run flat out, and
+        // on a busy machine a process of their own starves the page until it hangs: they stay in Chrome's main one.
+        .args(["--disable-frame-rate-limit", "--disable-gpu-vsync", "--in-process-gpu"])
         // The same picture on every system: sRGB colors, and text without the screen's colored edges or hinting.
         .args(["--force-color-profile=srgb", "--disable-lcd-text", "--font-render-hinting=none"])
         // Nothing goes online by itself, and the Mac's keychain is left alone.
@@ -403,6 +405,9 @@ const CLOCK_JS: &str = r##"(() => {
     const style = document.createElement("style");
     style.textContent = FONTS;
     document.head.prepend(style);
+    // Nothing plays by itself while the page loads.
+    for (const svg of document.querySelectorAll("svg")) if (!svg.ownerSVGElement) svg.pauseAnimations();
+    for (const v of document.querySelectorAll("video")) { v.autoplay = false; v.pause(); }
   });
 })();"##;
 
@@ -495,6 +500,9 @@ fn open_page(file: &str, options: &PageOptions, profile: &Path) -> Result<Page> 
     let mut page = Page { chrome, session };
 
     page.send("Page.enable", json!({}))?;
+    // Animations only move when the clock script moves them. (Left running, they would draw flat out while the page loads.)
+    page.send("Animation.enable", json!({}))?;
+    page.send("Animation.setPlaybackRate", json!({ "playbackRate": 0 }))?;
     // Script errors and console.error come back as warnings.
     page.send("Runtime.enable", json!({}))?;
     page.send("Log.enable", json!({}))?;
@@ -659,30 +667,47 @@ pub fn still(file: &str, output: &str, time: f64, options: &RenderOptions) -> Re
 struct FrameWriter {
     writer: WriterBehind,
     see_through: bool, // the video keeps transparency
+    spread: bool,      // its clear pixels carry the colors beside them (GIF has none to carry)
     last: Vec<u8>,     // the last frame, as written
 }
 
 impl FrameWriter {
     fn new(output: &str, options: &VideoOptions) -> Result<FrameWriter> {
         let see_through = options.transparent && has_extension(output, &["mov", "webm", "gif"]);
-        Ok(FrameWriter { writer: write_video(output, options)?.behind(3), see_through, last: Vec::new() })
+        let spread = see_through && !has_extension(output, &["gif"]);
+        Ok(FrameWriter { writer: write_video(output, options)?.behind(3), see_through, spread, last: Vec::new() })
     }
 
     // A frame as a picture file's bytes (Chrome's screenshot).
     fn write_picture(&mut self, picture: &[u8]) -> Result<()> {
         let image = Image::from_encoded(skia_safe::Data::new_copy(picture)).context("Could not read Chrome's screenshot.")?;
-        self.write_image(&image)
+        let info = self.layout(image.dimensions());
+        if !image.read_pixels(&info, &mut self.last, info.min_row_bytes(), (0, 0), skia_safe::image::CachingHint::Disallow) {
+            bail!("Could not read Chrome's screenshot.");
+        }
+        self.write_new(info.width() as usize)
     }
 
-    // A frame as a Skia image.
-    fn write_image(&mut self, image: &Image) -> Result<()> {
-        // A video that keeps no transparency gets the picture as it is over black: that is what premultiplied pixels are.
+    // How a frame's pixels are written: RGBA. A video that keeps no transparency gets the picture as it looks over
+    // black, which is what premultiplied pixels are.
+    fn layout(&mut self, size: skia_safe::ISize) -> skia_safe::ImageInfo {
+        self.last.resize(size.width as usize * size.height as usize * 4, 0);
         let alpha = if self.see_through { skia_safe::AlphaType::Unpremul } else { skia_safe::AlphaType::Premul };
-        let info = skia_safe::ImageInfo::new(image.dimensions(), skia_safe::ColorType::RGBA8888, alpha, None);
-        let row = info.min_row_bytes();
-        self.last.resize(row * image.height() as usize, 0);
-        if !image.read_pixels(&info, &mut self.last, row, (0, 0), skia_safe::image::CachingHint::Disallow) {
-            bail!("Could not read the frame.");
+        skia_safe::ImageInfo::new(size, skia_safe::ColorType::RGBA8888, alpha, None)
+    }
+
+    // A frame as a Skia canvas's pixels.
+    fn write_canvas(&mut self, surface: &mut Surface) -> Result<()> {
+        let info = self.layout(skia_safe::ISize::new(surface.width(), surface.height()));
+        if !surface.read_pixels(&info, &mut self.last, info.min_row_bytes(), (0, 0)) {
+            bail!("Could not read the drawing.");
+        }
+        self.write_new(info.width() as usize)
+    }
+
+    fn write_new(&mut self, width: usize) -> Result<()> {
+        if self.spread {
+            spread_colors(&mut self.last, width);
         }
         self.write_again()
     }
@@ -697,6 +722,39 @@ impl FrameWriter {
     fn finish(self) -> Result<()> {
         self.writer.finish()
     }
+}
+
+// Give clear pixels (black in RGBA) the color of what is beside them. Video codecs and players blend the colors of
+// neighbors before they apply the transparency, so black there would put a dark rim on every edge.
+// Works in blocks of 16x16 pixels, like the codecs: clear pixels take the average color of their block, and a block
+// with nothing in it takes the color of the one beside it.
+fn spread_colors(pixels: &mut [u8], width: usize) {
+    const BLOCK: usize = 16;
+    pixels.par_chunks_mut(width * 4 * BLOCK).for_each(|band| {
+        let mut colors: Vec<Option<[u8; 3]>> = Vec::with_capacity(width / BLOCK + 1);
+        for x in (0..width).step_by(BLOCK) {
+            let (mut sum, mut weight) = ([0u32; 3], 0u32);
+            for row in band.chunks(width * 4) {
+                for pixel in row[x * 4..(x + BLOCK).min(width) * 4].chunks(4) {
+                    let alpha = u32::from(pixel[3]);
+                    weight += alpha;
+                    for (sum, value) in sum.iter_mut().zip(pixel) {
+                        *sum += u32::from(*value) * alpha;
+                    }
+                }
+            }
+            colors.push((weight > 0).then(|| sum.map(|sum| (sum / weight) as u8)));
+        }
+        for row in band.chunks_mut(width * 4) {
+            for (n, block) in row.chunks_mut(BLOCK * 4).enumerate() {
+                let beside = || colors[n.saturating_sub(1)].or(colors.get(n + 1).copied().flatten());
+                let Some(color) = colors[n].or_else(beside) else { continue };
+                for pixel in block.chunks_mut(4).filter(|pixel| pixel[3] == 0) {
+                    pixel[..3].copy_from_slice(&color);
+                }
+            }
+        }
+    });
 }
 
 // ---------- The Canvas 2D context: the browser's drawing API, drawn by Skia ----------
@@ -754,7 +812,7 @@ struct Pattern {
 
 // A font: families (the first one found wins, then Inter), size in pixels, weight, slant, width
 // (1 ultra-condensed .. 5 normal .. 9 ultra-expanded) and small capitals (from the font shorthand).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Font {
     families: Vec<String>,
     size: f32,
@@ -854,7 +912,7 @@ fn parse_font(text: &str) -> Option<Font> {
 
 // Everything about how text is set: the font and the canvas's typography properties
 // (letterSpacing, wordSpacing, fontKerning, fontVariantCaps, textRendering, direction).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct TextLook {
     font: Font,
     letter_spacing: f32,
@@ -890,8 +948,8 @@ impl TextLook {
     }
 }
 
-// One line of text as a Skia paragraph (paint: how to draw it; None to only measure).
-fn paragraph(text: &str, look: &TextLook, paint: Option<&Paint>) -> Paragraph {
+// One line of text as a Skia paragraph.
+fn paragraph(text: &str, look: &TextLook) -> Paragraph {
     let font = &look.font;
     let mut style = skia_safe::textlayout::TextStyle::new();
     style.set_font_families(&font.family_list());
@@ -902,11 +960,9 @@ fn paragraph(text: &str, look: &TextLook, paint: Option<&Paint>) -> Paragraph {
     for (feature, value) in look.features() {
         style.add_font_feature(feature, value);
     }
-    if let Some(paint) = paint {
-        style.set_foreground_paint(paint);
-    }
     let mut paragraph_style = ParagraphStyle::new();
     paragraph_style.set_text_style(&style);
+    paragraph_style.set_text_align(skia_safe::textlayout::TextAlign::Left);
     if look.right_to_left {
         paragraph_style.set_text_direction(skia_safe::textlayout::TextDirection::RTL);
     }
@@ -916,6 +972,186 @@ fn paragraph(text: &str, look: &TextLook, paint: Option<&Paint>) -> Paragraph {
     let mut paragraph = builder.build();
     paragraph.layout(f32::INFINITY);
     paragraph
+}
+
+// The extra weight of white letters, in pixels.
+const LETTER_WEIGHT: f32 = 0.35;
+
+// Letters ready to draw at any place, size and turn: their outlines, and the glyphs that have none (emoji).
+// Skia's own text snaps each line to whole pixels, so text that moves or grows slowly shakes; outlines glide.
+#[derive(Clone, Default)]
+struct Letters {
+    outlines: SkPath,
+    pictures: Vec<(skia_safe::Font, Vec<skia_safe::GlyphId>, Vec<skia_safe::Point>)>,
+}
+
+impl Letters {
+    // The letters of a laid-out text drawn at `at`, one for each part (ranges of the text's bytes, in order).
+    // still: the text rests at `at`, so its lines stand on whole pixels there and are sharp.
+    fn of_parts(paragraph: &mut Paragraph, at: (f32, f32), parts: &[std::ops::Range<usize>], still: bool) -> Vec<Letters> {
+        let mut outlines: Vec<PathBuilder> = parts.iter().map(|_| PathBuilder::new()).collect();
+        let mut letters: Vec<Letters> = parts.iter().map(|_| Letters::default()).collect();
+        paragraph.visit(|_, run| {
+            let Some(run) = run else { return };
+            let mut font = run.font().clone();
+            font.set_hinting(skia_safe::FontHinting::None).set_subpixel(true).set_baseline_snap(false);
+            let colored = has_colors(&font);
+            let (x, mut y) = (at.0 + run.origin().x, at.1 + run.origin().y);
+            if still {
+                y = y.round();
+            }
+            for ((glyph, place), start) in run.glyphs().iter().zip(run.positions()).zip(run.utf8_starts()) {
+                let part = parts.partition_point(|part| part.end <= *start as usize);
+                if parts.get(part).is_none_or(|part| part.start > *start as usize) {
+                    continue; // a space between two parts
+                }
+                let place = skia_safe::Point::new(x + place.x, y + place.y);
+                if !colored {
+                    if let Some(outline) = font.get_path(*glyph) {
+                        outlines[part].add_path_with_offset(&outline, place, AddPathMode::Append);
+                    }
+                    continue;
+                }
+                let pictures = &mut letters[part].pictures;
+                match pictures.last_mut().filter(|(used, ..)| *used == font) {
+                    Some((_, glyphs, places)) => {
+                        glyphs.push(*glyph);
+                        places.push(place);
+                    }
+                    None => pictures.push((font.clone(), vec![*glyph], vec![place])),
+                }
+            }
+        });
+        for (letters, mut outline) in letters.iter_mut().zip(outlines) {
+            letters.outlines = outline.detach();
+        }
+        letters
+    }
+
+    // All the letters of a laid-out text.
+    fn of(paragraph: &mut Paragraph, at: (f32, f32), still: bool) -> Letters {
+        Letters::of_parts(paragraph, at, std::slice::from_ref(&(0..usize::MAX)), still).remove(0)
+    }
+
+    // Colors blend by their sRGB values, which makes the half-covered edges of light letters too dark and small white
+    // text thin. A hair of extra weight, by how light the letters are, puts that right.
+    fn draw(&self, canvas: &Canvas, paint: &Paint) {
+        let mut inked = paint.clone();
+        if paint.style() == PaintStyle::Fill && paint.mask_filter().is_none() {
+            let color = paint.color();
+            let light = (0.3 * f32::from(color.r()) + 0.6 * f32::from(color.g()) + 0.1 * f32::from(color.b())) / 255.0;
+            let scale = canvas.local_to_device_as_3x3().map_radius(1.0).unwrap_or(0.0);
+            if light > 0.0 && scale > 0.0 {
+                inked.set_style(PaintStyle::StrokeAndFill).set_stroke_join(PaintJoin::Round).set_stroke_width(LETTER_WEIGHT * light / scale);
+            }
+        }
+        canvas.draw_path(&self.outlines, &inked);
+        for (font, glyphs, places) in &self.pictures {
+            canvas.draw_glyphs_at(glyphs, places.as_slice(), (0.0, 0.0), font, paint);
+        }
+    }
+
+    // Where the letters have ink (emoji: about the square they stand in).
+    fn bounds(&self) -> Rect {
+        let mut bounds = *self.outlines.bounds();
+        for (font, _, places) in &self.pictures {
+            let size = font.size();
+            for place in places {
+                bounds.join(Rect::from_xywh(place.x, place.y - size, size * 1.3, size * 1.3));
+            }
+        }
+        bounds
+    }
+}
+
+// One line of text set on a canvas: its letters (from x 0, on a baseline at y 0), how wide it is, and how far its font
+// reaches above and below the baseline.
+struct Line {
+    letters: Letters,
+    width: f32,
+    ascent: f32,
+    descent: f32,
+}
+
+impl Line {
+    fn new(text: &str, look: &TextLook) -> Line {
+        let mut set = paragraph(text, look);
+        let baseline = set.alphabetic_baseline();
+        let (ascent, descent) = look.font.ascent_descent();
+        Line { letters: Letters::of(&mut set, (0.0, -baseline), false), width: set.max_intrinsic_width(), ascent, descent }
+    }
+}
+
+// A block of text in a TextStyle, set as shared's draw_text sets it: its letters and its box, from its anchor (0, 0).
+struct Block {
+    letters: Letters,
+    size: Size,
+    area: Rect,
+}
+
+impl Block {
+    fn new(text: &str, style: &TextStyle) -> Block {
+        let size = style.size.unwrap_or(48.0);
+        let TextBlock { width, height, lines } = measure_text(text, style);
+        let pad = if style.box_color.is_some() { style.padding.unwrap_or(size / 3.0) } else { 0.0 };
+        let inset = pad + if style.stroke.is_some() { style.stroke_width.unwrap_or(size / 8.0) / 2.0 } else { 0.0 };
+        // How much of the block (and of each line) is left of the anchor.
+        let share = match style.align.as_deref() {
+            Some("center") => 0.5,
+            Some("right") => 1.0,
+            _ => 0.0,
+        };
+        let mut outlines = PathBuilder::new();
+        let mut pictures = Vec::new();
+        for (n, line) in lines.iter().enumerate() {
+            let look = TextLook { font: Font::from_style(style), letter_spacing: style.letter_spacing.unwrap_or(0.0) as f32, right_to_left: right_to_left(line), ..DrawState::default().text };
+            let mut set = paragraph(line, &look);
+            let left = (inset - 2.0 * inset * share) as f32 - set.max_intrinsic_width() * share as f32;
+            let top = inset + n as f64 * size * style.line_height.unwrap_or(1.2) + size * 0.05;
+            let letters = Letters::of(&mut set, (left, top as f32), true);
+            outlines.add_path(&letters.outlines, AddPathMode::Append);
+            pictures.extend(letters.pictures);
+        }
+        let area = Rect::from_xywh((-width * share) as f32, 0.0, width as f32, height as f32);
+        Block { letters: Letters { outlines: outlines.detach(), pictures }, size: Size { width, height }, area }
+    }
+
+    // Draw it with its anchor at (0, 0): the box, the shadow (once, under the first thing), the outline and the letters.
+    fn draw(&self, canvas: &Canvas, style: &TextStyle) -> Result<()> {
+        let size = style.size.unwrap_or(48.0);
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        if let Some(color) = &style.box_color {
+            let radius = style.padding.unwrap_or(size / 3.0).min(size / 3.0) as f32;
+            canvas.draw_round_rect(self.area, radius, radius, paint.clone().set_color(parse_color(color)?));
+        }
+        let stroke_width = style.stroke_width.unwrap_or(size / 8.0) as f32;
+        let mut outline = paint.clone();
+        outline.set_style(PaintStyle::Stroke).set_stroke_width(stroke_width).set_stroke_join(PaintJoin::Round);
+        let outlined = style.stroke.is_some() && stroke_width > 0.0;
+        if let Some(blur) = style.shadow.filter(|blur| *blur > 0.0) {
+            // A drop shadow a little below the text, dark enough to read on bright footage (canvas blur is 2 sigma).
+            let drop = (size * 0.04).max(1.0) as f32;
+            let mut shadow = if outlined { outline.clone() } else { paint.clone() };
+            shadow.set_color(parse_color(style.shadow_color.as_deref().unwrap_or("rgba(0,0,0,0.8)"))?);
+            shadow.set_mask_filter(skia_safe::MaskFilter::blur(skia_safe::BlurStyle::Normal, blur as f32 / 2.0, false));
+            canvas.save();
+            canvas.translate((drop * 0.5, drop));
+            self.letters.draw(canvas, &shadow);
+            canvas.restore();
+        }
+        if let Some(color) = style.stroke.as_deref().filter(|_| outlined) {
+            self.letters.draw(canvas, outline.set_color(parse_color(color)?));
+        }
+        self.letters.draw(canvas, paint.set_color(parse_color(style.color.as_deref().unwrap_or("#FFFFFF"))?));
+        Ok(())
+    }
+}
+
+// Does this font draw its glyphs in colors of their own (emoji)?
+fn has_colors(font: &skia_safe::Font) -> bool {
+    let typeface = font.typeface();
+    [*b"COLR", *b"CBDT", *b"sbix", *b"SVG "].into_iter().any(|tag| typeface.get_table_size(u32::from_be_bytes(tag)).is_some_and(|size| size > 0))
 }
 
 // The canvas's composite operations as Skia blend modes.
@@ -1303,7 +1539,12 @@ struct Library {
     next_id: u32,
     images: Vec<Image>,
     image_ids: HashMap<String, usize>,
+    // Text set before, by its look and words: most of a frame's text is in the next frame too.
+    lines: HashMap<String, Rc<Line>>,
+    blocks: HashMap<String, Rc<Block>>,
 }
+
+const TEXTS_KEPT: usize = 1000;
 
 impl Library {
     fn new_id(&mut self) -> u32 {
@@ -1457,11 +1698,6 @@ impl Canvas2D {
         self.surface.height() as u32
     }
 
-    // The canvas's pixels as RGBA (not premultiplied).
-    fn pixels(&mut self) -> Vec<u8> {
-        surface_pixels(&mut self.surface)
-    }
-
     // ----- State -----
 
     fn save(&mut self) {
@@ -1589,12 +1825,6 @@ impl Canvas2D {
         if stroke { &mut self.state.stroke } else { &mut self.state.fill }
     }
 
-    // The font (and letter spacing) of a TextStyle.
-    fn set_font_style(&mut self, style: &TextStyle) {
-        self.state.text.font = Font::from_style(style);
-        self.state.text.letter_spacing = style.letter_spacing.unwrap_or(0.0) as f32;
-    }
-
     fn set_line_dash(&mut self, values: &[f64]) -> bool {
         if values.iter().any(|v| !v.is_finite() || *v < 0.0) {
             return false;
@@ -1649,14 +1879,6 @@ impl Canvas2D {
             }),
             _ => {}
         }
-    }
-
-    fn translate(&mut self, x: f64, y: f64) {
-        self.transform("translate", &[x, y]);
-    }
-
-    fn scale(&mut self, x: f64, y: f64) {
-        self.transform("scale", &[x, y]);
     }
 
     // The transform as a b c d e f.
@@ -1920,16 +2142,22 @@ impl Canvas2D {
         self.path = PathBuilder::new();
     }
 
-    // A rounded rectangle with the same radius at every corner.
-    fn round_rect(&mut self, x: f64, y: f64, width: f64, height: f64, radius: f64) -> Result<()> {
-        self.path_op("roundRect", &[x, y, width, height, radius, radius, radius, radius, radius, radius, radius, radius])
-    }
-
     // ----- Text -----
 
+    // A line of text in the current font and typography.
+    fn line(&self, text: &str) -> Rc<Line> {
+        let look = &self.state.text;
+        let lines = &mut self.library.borrow_mut().lines;
+        if lines.len() > TEXTS_KEPT {
+            lines.clear();
+        }
+        lines.entry(format!("{look:?} {text}")).or_insert_with(|| Rc::new(Line::new(text, look))).clone()
+    }
+
     // The left edge and baseline of text drawn at (0, 0) with the current textAlign, direction and textBaseline.
-    fn text_offset(&self, width: f32) -> (f32, f32) {
-        let (ascent, descent) = self.state.text.font.ascent_descent();
+    // The baseline is a whole number of pixels away, so text at a whole y is sharp.
+    fn text_offset(&self, line: &Line) -> (f32, f32) {
+        let (width, ascent, descent) = (line.width, line.ascent, line.descent);
         // start and end follow the direction: right to left, start is the right edge.
         let align = match (self.state.text_align.as_str(), self.state.text.right_to_left) {
             ("start", true) | ("end", false) => "right",
@@ -1948,12 +2176,7 @@ impl Canvas2D {
             "bottom" | "ideographic" => -descent,
             _ => 0.0,
         };
-        (dx, dy)
-    }
-
-    // How wide one line of text is in the current font and typography.
-    fn text_width(&self, text: &str) -> f64 {
-        f64::from(paragraph(text, &self.state.text, None).max_intrinsic_width())
+        (dx, dy.round())
     }
 
     // fillText or strokeText. max_width: squeeze the text to fit (infinite: no limit).
@@ -1961,23 +2184,23 @@ impl Canvas2D {
         if !x.is_finite() || !y.is_finite() || max_width.is_nan() || max_width <= 0.0 {
             return;
         }
-        let text = text.replace(['\n', '\r', '\t', '\u{c}'], " ");
-        let look = self.state.text.clone();
-        let width = paragraph(&text, &look, None).max_intrinsic_width();
-        let (dx, dy) = self.text_offset(width);
-        let squeeze = if f64::from(width) > max_width { (max_width / f64::from(width)) as f32 } else { 1.0 };
+        let line = self.line(&text.replace(['\n', '\r', '\t', '\u{c}'], " "));
+        let (dx, dy) = self.text_offset(&line);
+        let squeeze = if f64::from(line.width) > max_width { (max_width / f64::from(line.width)) as f32 } else { 1.0 };
         let paint = if stroke { self.stroke_paint() } else { self.fill_paint() };
-        // Where the glyphs land (with room for strokes, accents and slanted letters).
-        let (ascent, descent) = look.font.ascent_descent();
-        let reach = look.font.size * 0.5 + if stroke { self.state.line_width } else { 0.0 };
-        let (left, top) = (x as f32 + dx * squeeze, y as f32 + dy - ascent);
-        let bounds = Rect::from_xywh(left, top, width * squeeze, ascent + descent).with_outset((reach, reach));
+        // The line is drawn from its own (0, 0), moved to where it goes.
+        let place = Matrix::translate((x as f32 + dx * squeeze, y as f32 + dy)) * Matrix::scale((squeeze, 1.0));
+        let bounds = Canvas2D::paint_bounds(place.map_rect(line.letters.bounds()).0, &paint);
         self.draw_shape(Some(paint), Some(bounds), true, |canvas, paint| {
-            let paragraph = paragraph(&text, &look, Some(paint));
             canvas.save();
-            canvas.translate((x as f32, y as f32));
-            canvas.scale((squeeze, 1.0));
-            paragraph.paint(canvas, (dx, dy - paragraph.alphabetic_baseline()));
+            canvas.concat(&place);
+            // Gradients and patterns lie on the canvas, not on the line.
+            let shader = paint.shader().zip(place.invert()).map(|(shader, back)| shader.with_local_matrix(&back));
+            let mut paint = paint.clone();
+            if shader.is_some() {
+                paint.set_shader(shader);
+            }
+            line.letters.draw(canvas, &paint);
             canvas.restore();
         });
     }
@@ -1986,19 +2209,16 @@ impl Canvas2D {
     // emHeight ascent/descent, and the alphabetic, hanging and ideographic baselines (from the textBaseline).
     // The width has the letter and word spacing in it, like the drawn text.
     fn measure_text(&self, text: &str) -> Vec<f64> {
-        let look = &self.state.text;
-        let font = &look.font;
-        let width = paragraph(text, look, None).max_intrinsic_width();
-        let (ascent, descent) = font.ascent_descent();
-        let (dx, dy) = self.text_offset(width);
-        // The ink of the glyphs (from the font), stretched to the spaced width on the right.
-        let (advance, ink) = font.skia_font().map(|f| f.measure_str(text, None)).unwrap_or((width, Rect::from_xywh(0.0, -ascent, width, ascent + descent)));
-        let em = ascent + descent;
-        let (em_ascent, em_descent) = if em > 0.0 { (font.size * ascent / em, font.size * descent / em) } else { (font.size, 0.0) };
+        let line = self.line(text);
+        let (width, ascent, descent) = (line.width, line.ascent, line.descent);
+        let (dx, dy) = self.text_offset(&line);
+        let ink = line.letters.bounds();
+        let (em, size) = (ascent + descent, self.state.text.font.size);
+        let (em_ascent, em_descent) = if em > 0.0 { (size * ascent / em, size * descent / em) } else { (size, 0.0) };
         let values = [
             width,
             -(dx + ink.left),
-            dx + ink.right + (width - advance),
+            dx + ink.right,
             -ink.top - dy,
             ink.bottom + dy,
             ascent - dy,
@@ -2015,21 +2235,25 @@ impl Canvas2D {
     // A block of text in a TextStyle (joEdit's drawText: wrapping, stroke, box, shadow), with globalAlpha,
     // composite, shadow and filter. (x, y) is its top.
     fn text_block(&mut self, text: &str, x: f64, y: f64, style: &TextStyle) -> Result<Size> {
-        let mut drawn = Ok(Size::default());
-        // Where the block lands: its measured box, plus room for its own shadow, stroke and overhanging letters.
-        let bounds = (self.state.filter.is_some() || self.has_shadow() || self.state.blend != BlendMode::SrcOver || self.state.alpha < 1.0).then(|| {
-            let block = measure_text(text, style);
-            let left = match style.align.as_deref() {
-                Some("center") => x - block.width / 2.0,
-                Some("right") => x - block.width,
-                _ => x,
-            };
-            let size = style.size.unwrap_or(48.0);
-            let reach = (size * 0.5 + style.shadow.unwrap_or(0.0) * 2.0 + style.stroke_width.unwrap_or(size / 8.0)) as f32;
-            Rect::from_xywh(left as f32, y as f32, block.width as f32, block.height as f32).with_outset((reach, reach))
+        let block = {
+            let blocks = &mut self.library.borrow_mut().blocks;
+            if blocks.len() > TEXTS_KEPT {
+                blocks.clear();
+            }
+            blocks.entry(format!("{style:?} {text}")).or_insert_with(|| Rc::new(Block::new(text, style))).clone()
+        };
+        // Where the block lands: its box, plus room for its own shadow, stroke and overhanging letters.
+        let size = style.size.unwrap_or(48.0);
+        let reach = (size * 0.5 + style.shadow.unwrap_or(0.0) * 2.0 + style.stroke_width.unwrap_or(size / 8.0)) as f32;
+        let at = (x as f32, y as f32);
+        let mut drawn = Ok(());
+        self.draw_shape(None, Some(block.area.with_offset(at).with_outset((reach, reach))), false, |canvas, _| {
+            canvas.save();
+            canvas.translate(at);
+            drawn = block.draw(canvas, style);
+            canvas.restore();
         });
-        self.draw_shape(None, bounds, false, |canvas, _| drawn = draw_text(canvas, text, x, y, style));
-        drawn
+        drawn.map(|()| block.size)
     }
 
     // ----- Pictures -----
@@ -2176,20 +2400,25 @@ fn frame_canvas(output: Out, size: &FrameSize) -> Result<Canvas2D> {
 }
 
 // Draw every frame of a video on `ctx`, or one picture (at still_time) when the output is .png/.jpg/.webp.
-// draw(time) draws one frame on a clear canvas in the starting state.
+// draw(time) draws one frame on a clear canvas in the starting state. same(before, time): the frame at `time` is the
+// one at `before`, so it is not drawn again.
 // canvas(): the canvas that becomes the picture or video. The video is encoded on another thread while the next
 // frames are drawn.
-fn paint_frames<'a>(output: Out, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'a, Canvas2D>, draw: &mut dyn FnMut(f64) -> Result<()>, still_time: f64) -> Result<Drawn> {
+fn paint_frames<'a>(output: Out, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'a, Canvas2D>, draw: &mut dyn FnMut(f64) -> Result<()>, same: &dyn Fn(f64, f64) -> bool, still_time: f64) -> Result<Drawn> {
     let mut paint = |time: f64| -> Result<()> {
         canvas().reset();
         draw(time)
     };
+    let time_of = |n: u32| f64::from(n) / size.fps;
+    let again = |n: u32| n > 0 && same(time_of(n - 1), time_of(n));
     let frames = js_round(size.duration * size.fps).max(1.0) as u32;
     let output = match output {
         Out::File(file) => file,
         Out::Frames(each) => {
             for n in 0..frames {
-                paint(f64::from(n) / size.fps)?;
+                if !again(n) {
+                    paint(time_of(n))?;
+                }
                 let more = each(canvas().surface.peek_pixels().and_then(|pixels| pixels.bytes()).context("Could not read the drawing.")?)?;
                 if !more {
                     return Ok(Drawn { frames: n + 1, ..Default::default() });
@@ -2209,11 +2438,14 @@ fn paint_frames<'a>(output: Out, size: &FrameSize, canvas: &dyn Fn() -> RefMut<'
         (canvas.width(), canvas.height())
     };
     let options = VideoOptions { width, height, fps: size.fps, audio: size.audio.clone(), audio_end: Some(f64::from(frames) / size.fps), transparent: size.transparent, draft: false };
-    let mut writer = write_video(output, &options)?.behind(3);
+    let mut writer = FrameWriter::new(output, &options)?;
     for n in 0..frames {
-        paint(f64::from(n) / size.fps)?;
-        let pixels = canvas().pixels();
-        writer.write(pixels)?;
+        if again(n) {
+            writer.write_again()?;
+        } else {
+            paint(time_of(n))?;
+            writer.write_canvas(&mut canvas().surface)?;
+        }
     }
     writer.finish()?;
     Ok(Drawn { frames, ..Default::default() })
@@ -2243,28 +2475,24 @@ fn stands_alone(c: char) -> bool {
     matches!(c as u32, 0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FFFF)
 }
 
-// The words of a text (CJK: characters) as ranges of UTF-16 units (Skia's text positions), and whether each is
-// a space-separated word.
-fn text_units(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+// The words of a text (CJK: characters) as ranges of its bytes.
+fn text_units(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut units = Vec::new();
     let mut start: Option<usize> = None;
-    let mut at = 0;
-    for c in text.chars() {
-        let length = c.len_utf16();
+    for (at, c) in text.char_indices() {
         if c.is_whitespace() || stands_alone(c) {
             if let Some(from) = start.take() {
-                units.push((from..at, true));
+                units.push(from..at);
             }
             if !c.is_whitespace() {
-                units.push((at..at + length, false));
+                units.push(at..at + c.len_utf8());
             }
         } else if start.is_none() {
             start = Some(at);
         }
-        at += length;
     }
     if let Some(from) = start {
-        units.push((from..at, true));
+        units.push(from..text.len());
     }
     units
 }
@@ -2307,14 +2535,16 @@ struct Type {
     color: Color,
     letter_spacing: f32, // extra pixels between letters
     line_height: f32,    // line spacing, times the size
+    word_spacing: f32,   // extra pixels between words
     tabular: bool,       // every digit as wide as the others (a counting number does not wobble)
     shadow: bool,        // a wide, soft shadow, so light text over footage stays readable
+    display: bool,       // Inter in its shapes for big text (tighter, finer); without, small text keeps its letters apart
 }
 
 impl Type {
     fn new(font: &str, size: f32, weight: i32, color: &str) -> Type {
         let color = parse_color(color).unwrap_or(Color::WHITE);
-        Type { font: font.to_string(), size, weight, color, letter_spacing: 0.0, line_height: 1.15, tabular: false, shadow: false }
+        Type { font: font.to_string(), size, weight, color, letter_spacing: 0.0, line_height: 1.15, word_spacing: 0.0, tabular: false, shadow: false, display: false }
     }
 
     // Text over footage: light text gets a shadow, dark text (over something bright) would only look dirty.
@@ -2323,8 +2553,10 @@ impl Type {
         Type { shadow: transparent && light, ..self }
     }
 
+    // The same at another size, with its spacing in proportion.
     fn sized(&self, size: f32) -> Type {
-        Type { size, ..self.clone() }
+        let scale = size / self.size;
+        Type { size, letter_spacing: self.letter_spacing * scale, word_spacing: self.word_spacing * scale, ..self.clone() }
     }
 }
 
@@ -2334,22 +2566,19 @@ fn is_light(color: Color) -> bool {
 
 // Text laid out in `width` pixels (see above), aligned "left", "center" or "right".
 fn lay_out(text: &str, look: &Type, width: f32, align: &str) -> Paragraph {
-    use skia_safe::textlayout::{TextAlign, TextDirection, TextShadow};
+    use skia_safe::textlayout::{TextAlign, TextDirection};
     let mut style = skia_safe::textlayout::TextStyle::new();
-    let family = if look.font == "Inter" && look.size >= 40.0 { INTER_DISPLAY } else { look.font.as_str() };
+    let family = if look.font == "Inter" && look.display { INTER_DISPLAY } else { look.font.as_str() };
     style.set_font_families(&[family, "Inter"]);
     style.set_font_size(look.size);
     style.set_font_style(FontStyle::new(look.weight.into(), skia_safe::font_style::Width::NORMAL, skia_safe::font_style::Slant::Upright));
     style.set_letter_spacing(look.letter_spacing);
+    style.set_word_spacing(look.word_spacing);
+    style.set_font_hinting(skia_safe::FontHinting::None);
     style.set_height(look.line_height);
     style.set_height_override(true);
-    style.set_color(look.color);
     if look.tabular {
         style.add_font_feature("tnum", 1);
-    }
-    if look.shadow {
-        let shadow = Color::from_argb((f32::from(look.color.a()) * 0.38) as u8, 0, 0, 0);
-        style.add_shadow(TextShadow::new(shadow, (0.0, look.size * 0.02), f64::from(look.size) * 0.12));
     }
     let mut paragraph_style = ParagraphStyle::new();
     paragraph_style.set_text_style(&style);
@@ -2381,31 +2610,44 @@ fn fit_text(text: &str, look: &Type, width: f32, align: &str, max_lines: usize, 
     }
 }
 
-// A word of a laid-out text (CJK: a character), set on its own so it can move: its paragraph, where it is drawn
-// (top-left) and the box it covers.
-struct Word {
-    paragraph: Paragraph,
-    at: (f32, f32),
-    area: Rect,
+// Text laid out and placed: a word of it (CJK: a character), or all of it.
+struct Words {
+    letters: Letters,
+    look: Type,
 }
 
-// The words of a laid-out text, in reading order, each at the place the layout gave it (right-to-left and CJK too).
-fn words_of(paragraph: &Paragraph, text: &str, look: &Type) -> Vec<Word> {
-    use skia_safe::textlayout::{RectHeightStyle, RectWidthStyle};
-    let utf16: Vec<u16> = text.encode_utf16().collect();
-    let mut words = Vec::new();
-    for (range, _) in text_units(text) {
-        let found = paragraph.get_rects_for_range(range.clone(), RectHeightStyle::Max, RectWidthStyle::Tight);
-        let Some(first) = found.first() else { continue };
-        let Some(line) = paragraph.get_line_number_at_utf16_offset(range.start).and_then(|n| paragraph.get_line_metrics_at(n)) else { continue };
-        let word = String::from_utf16_lossy(&utf16[range]);
-        let alone = lay_out(&word, look, 1.0e6, "left");
-        // Left edge from the layout, baseline on the line's baseline.
-        let at = (first.rect.left, line.baseline as f32 - alone.alphabetic_baseline());
-        let area = Rect::from_xywh(at.0, at.1, alone.max_intrinsic_width(), alone.height()).with_outset((look.size * 0.15, look.size * 0.15));
-        words.push(Word { paragraph: alone, at, area });
+impl Words {
+    // A whole laid-out text, drawn with its top left at `at`.
+    fn of(paragraph: &mut Paragraph, at: (f32, f32), look: &Type) -> Words {
+        Words { letters: Letters::of(paragraph, at, true), look: look.clone() }
     }
-    words
+
+    // Each word of a laid-out text, in reading order, where the layout put it (right-to-left and CJK text too).
+    fn each(paragraph: &mut Paragraph, text: &str, at: (f32, f32), look: &Type) -> Vec<Words> {
+        Letters::of_parts(paragraph, at, &text_units(text), true).into_iter().map(|letters| Words { letters, look: look.clone() }).collect()
+    }
+
+    // Draw it in its color and with its shadow, see-through by alpha.
+    fn draw(&self, canvas: &Canvas, alpha: f32) {
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true).set_color(self.look.color);
+        if !self.look.shadow {
+            paint.set_alpha_f(paint.alpha_f() * alpha.clamp(0.0, 1.0));
+            self.letters.draw(canvas, &paint);
+            return;
+        }
+        let size = self.look.size;
+        faded(canvas, self.letters.bounds().with_outset((size * 0.5, size * 0.5)), alpha, |canvas| {
+            let mut shadow = Paint::default();
+            shadow.set_anti_alias(true).set_color(Color::BLACK).set_alpha_f(0.38 * paint.alpha_f());
+            shadow.set_mask_filter(skia_safe::MaskFilter::blur(skia_safe::BlurStyle::Normal, size * 0.12, false));
+            canvas.save();
+            canvas.translate((0.0, size * 0.02));
+            self.letters.draw(canvas, &shadow);
+            canvas.restore();
+            self.letters.draw(canvas, &paint);
+        });
+    }
 }
 
 // Lay text out in `width`, then make the lines as even as they can be with the same number of lines (no word left
@@ -2530,7 +2772,8 @@ fn template_defaults(o: &TemplateOptions, layout: &TemplateLayout) -> Template {
 }
 
 // Draw a template's frames (on a Skia canvas that starts clear each frame). Warns about fonts that are not installed.
-fn draw_template(output: Out, o: &Template, still_time: f64, draw: impl Fn(&Canvas, f64)) -> Result<Drawn> {
+// rests: the stretch of time in which nothing on it moves.
+fn draw_template(output: Out, o: &Template, still_time: f64, rests: std::ops::Range<f64>, draw: impl Fn(&Canvas, f64)) -> Result<Drawn> {
     let size = FrameSize { width: o.width as u32, height: o.height as u32, fps: o.fps, duration: o.duration, transparent: o.transparent, audio: None };
     let ctx = RefCell::new(frame_canvas(output, &size)?);
     let mut drawn = paint_frames(
@@ -2541,6 +2784,7 @@ fn draw_template(output: Out, o: &Template, still_time: f64, draw: impl Fn(&Canv
             draw(ctx.borrow_mut().surface.canvas(), t);
             Ok(())
         },
+        &|before, t| rests.contains(&before) && rests.contains(&t),
         still_time,
     )?;
     drawn.warnings = font_warnings(&[&o.brand.fonts.heading, &o.brand.fonts.body]);
@@ -2605,18 +2849,19 @@ fn aligned_left(align: &str, frame_width: f32, width: f32, margin: f32) -> f32 {
 
 // The title, worked out once: the heading and subtitle laid out to fit the frame, and where each word lands.
 struct TitlePlan {
-    heading_at: (f32, f32),
-    words: Vec<Word>, // each word (CJK: each character), in reading order, relative to heading_at
+    words: Vec<Words>, // each word (CJK: each character), in reading order
     stagger: f64,     // seconds between one word and the next
     rule: Option<Rect>, // a thin rule in the accent color, grown
     rule_from: f32,     // where the rule grows from (its x when it has no width)
-    subtitle: Option<(Paragraph, (f32, f32))>,
+    subtitle: Option<Words>,
     subtitle_at: f64, // when the subtitle starts to come in
+    settled: f64,     // when everything stands still
     still: f64,       // the moment everything is on screen (for a picture)
 }
 
 const TITLE_IN: f64 = 0.6; // how long a title's word takes to come in
 const TITLE_OUT: f64 = 0.35; // and the title to go
+const RULE_IN: f64 = 0.8; // when the rule is fully grown
 
 fn plan_title(o: &Template, warnings: &mut Vec<String>) -> TitlePlan {
     let unit = unit_of(o);
@@ -2630,21 +2875,25 @@ fn plan_title(o: &Template, warnings: &mut Vec<String>) -> TitlePlan {
     let few_words = o.text.chars().count() <= 24;
     let wanted = o.layout.size.map_or(unit * if few_words { 9.5 } else { 7.0 }, |s| s as f32);
     let body = Type { line_height: 1.3, ..Type::new(&fonts.body, (unit * 2.4).min(wanted * 0.5), 400, &o.text_color) }.over_footage(o.transparent);
-    let subtitle = o.subtitle.as_deref().map(|text| balanced(text, &body.sized(fit_text(text, &body, text_width, align, 3, height * 0.3, unit * 1.2).1), text_width, align));
-    let subtitle_height = subtitle.as_ref().map_or(0.0, |(p, _)| unit * 1.4 + p.height());
+    let subtitle = o.subtitle.as_deref().map(|text| {
+        let look = body.sized(fit_text(text, &body, text_width, align, 3, height * 0.3, unit * 1.2).1);
+        let (paragraph, offset) = balanced(text, &look, text_width, align);
+        (paragraph, offset, look)
+    });
+    let subtitle_height = subtitle.as_ref().map_or(0.0, |(p, ..)| unit * 1.4 + p.height());
     // The heading: made smaller until it fits the frame (its longest word on a line, at most max_lines lines, and
     // the whole block in 80% of the height).
     let has_rule = o.layout.accent.is_some();
     let (gap, rule_height) = (unit * 1.8, unit * 0.2);
     let rule_room = if has_rule { gap + rule_height } else { 0.0 };
-    let heading_type = Type { line_height: 1.05, ..Type::new(&fonts.heading, wanted, 600, &o.text_color) }.over_footage(o.transparent);
+    let heading_type = Type { line_height: 1.05, display: true, ..Type::new(&fonts.heading, wanted, 600, &o.text_color) }.over_footage(o.transparent);
     let max_lines = o.layout.max_lines.unwrap_or(3).max(1) as usize;
     let room = (height * 0.8 - rule_room - subtitle_height).max(unit * 4.0);
     let (_, size) = fit_text(&o.text, &heading_type, text_width, align, max_lines, room, unit * 1.5);
     // Big capitals need air between them, big small letters do not.
     let capitals = o.text == o.text.to_uppercase() && o.text != o.text.to_lowercase();
     let heading_type = Type { letter_spacing: size * if capitals { 0.02 } else { -0.02 }, ..heading_type.sized(size) };
-    let (heading, heading_offset) = balanced(&o.text, &heading_type, text_width, align);
+    let (mut heading, heading_offset) = balanced(&o.text, &heading_type, text_width, align);
     if o.layout.size.is_some() && size < wanted - 0.5 {
         warnings.push(format!("The title was made smaller ({} px instead of {}) to fit the frame.", size.round(), wanted.round()));
     } else if size < wanted * 0.5 {
@@ -2662,7 +2911,7 @@ fn plan_title(o: &Template, warnings: &mut Vec<String>) -> TitlePlan {
         Some("bottom") => height * if portrait { 0.78 } else { 0.9 } - block,
         _ => (height - block) / 2.0,
     };
-    let words = words_of(&heading, &o.text, &heading_type);
+    let words = Words::each(&mut heading, &o.text, (margin + heading_offset, top), &heading_type);
     // Words come in one after another; many words come in faster, so all are in before the title fades out.
     let count = words.len().max(1) as f64;
     let room_in_time = (o.duration - TITLE_OUT - TITLE_IN - 0.2).max(0.3);
@@ -2682,11 +2931,12 @@ fn plan_title(o: &Template, warnings: &mut Vec<String>) -> TitlePlan {
         _ => rule_x + rule_width / 2.0,
     };
     let still = if animation == "none" { 0.0 } else { 1.6f64.max(heading_done + 0.05).max(subtitle_at + 0.8).min((o.duration - TITLE_OUT).max(o.duration / 2.0)) };
+    let subtitle_top = top + heading.height() + rule_room + unit * 1.4;
     TitlePlan {
-        heading_at: (margin + heading_offset, top),
         words,
         stagger,
-        subtitle: subtitle.map(|(p, offset)| (p, (margin + offset, top + heading.height() + rule_room + unit * 1.4))),
+        settled: if animation == "none" { 0.0 } else { heading_done.max(subtitle_at + TITLE_IN).max(RULE_IN) },
+        subtitle: subtitle.map(|(mut p, offset, look)| Words::of(&mut p, (margin + offset, subtitle_top), &look)),
         rule: has_rule.then(|| Rect::from_xywh(rule_x, rule_y, rule_width, rule_height)),
         rule_from,
         subtitle_at,
@@ -2694,8 +2944,7 @@ fn plan_title(o: &Template, warnings: &mut Vec<String>) -> TitlePlan {
     }
 }
 
-// Big title: the words come in (each a little later), then the subtitle, and then it all stands still until it goes. Each word is the heading drawn through that word's box, so the words sit exactly where the
-// text layout put them (right-to-left and CJK text too).
+// Big title: the words come in (each a little later), then the subtitle, and then it all stands still until it goes.
 fn draw_title(canvas: &Canvas, t: f64, o: &Template, plan: &TitlePlan) {
     let unit = unit_of(o);
     let animation = o.layout.animation.as_deref().unwrap_or("rise");
@@ -2703,7 +2952,6 @@ fn draw_title(canvas: &Canvas, t: f64, o: &Template, plan: &TitlePlan) {
     background(canvas, o);
     let out = if moving { clamp01((t - (o.duration - TITLE_OUT).max(0.0)) / TITLE_OUT) } else { 0.0 };
     let fade = (1.0 - out) as f32;
-    let (x, y) = plan.heading_at;
     let leftward = if right_to_left(&o.text) { 1.0 } else { -1.0 };
     for (n, word) in plan.words.iter().enumerate() {
         let delay = n as f64 * plan.stagger;
@@ -2718,7 +2966,6 @@ fn draw_title(canvas: &Canvas, t: f64, o: &Template, plan: &TitlePlan) {
             continue; // a word that is not in yet is not drawn at all
         }
         canvas.save();
-        canvas.translate((x, y));
         match animation {
             "rise" => {
                 canvas.translate((0.0, unit * 1.2 * (1.0 - p as f32)));
@@ -2728,40 +2975,36 @@ fn draw_title(canvas: &Canvas, t: f64, o: &Template, plan: &TitlePlan) {
             }
             "pop" => {
                 let scale = 0.6 + 0.4 * back_out((t - delay) / 0.5) as f32;
-                let centre = word.area.center();
-                canvas.translate(centre);
-                canvas.scale((scale, scale));
-                canvas.translate((-centre.x, -centre.y));
+                grow(canvas, word.letters.bounds().center(), scale);
             }
             _ => {}
         }
-        faded(canvas, word.area, alpha, |canvas| word.paragraph.paint(canvas, word.at));
+        word.draw(canvas, alpha);
         canvas.restore();
     }
-    let grow = if moving { ease_out((t - 0.2) / 0.6) as f32 } else { 1.0 };
+    let grow = if moving { ease_out((t - 0.2) / (RULE_IN - 0.2)) as f32 } else { 1.0 };
     if let (Some(rule), Some(accent)) = (plan.rule, &o.layout.accent)
         && grow > 0.0
     {
         let (left, right) = (plan.rule_from + (rule.left - plan.rule_from) * grow, plan.rule_from + (rule.right - plan.rule_from) * grow);
         fill(canvas, Rect::new(left, rule.top, right, rule.bottom), accent, fade);
     }
-    if let Some((subtitle, (sx, sy))) = &plan.subtitle {
+    if let Some(subtitle) = &plan.subtitle {
         let p = if moving { ease_out((t - plan.subtitle_at) / TITLE_IN) as f32 } else { 1.0 };
         if p > 0.0 {
-            let lift = unit * 0.6 * (1.0 - p);
-            let bounds = Rect::from_xywh(*sx, sy + lift, subtitle.max_width(), subtitle.height()).with_outset((unit, unit));
-            faded(canvas, bounds, 0.78 * p * fade, |canvas| subtitle.paint(canvas, (*sx, sy + lift)));
+            canvas.save();
+            canvas.translate((0.0, unit * 0.6 * (1.0 - p)));
+            subtitle.draw(canvas, 0.78 * p * fade);
+            canvas.restore();
         }
     }
 }
 
 // The lower third, worked out once: the name and role laid out to fit, and where they sit.
 struct LowerThirdPlan {
-    name: Paragraph,
-    role: Option<Paragraph>,
-    at: (f32, f32),     // the top left of the name
-    role_top: f32,      // the top of the role
-    rule: Option<Rect>, // a thin rule beside the text, in the accent color
+    lines: Vec<(Words, Rect)>, // the name, then the role, each with the box it stands in
+    text: Rect,                // the box of both
+    rule: Option<Rect>,        // a thin rule beside the text, in the accent color
 }
 
 fn plan_lower_third(o: &Template) -> LowerThirdPlan {
@@ -2772,16 +3015,16 @@ fn plan_lower_third(o: &Template) -> LowerThirdPlan {
     let align = o.layout.align.as_deref().unwrap_or(text_align);
     // The text wraps at half of the frame (80% on a phone) and is made smaller when a word does not fit.
     let text_width = width * if is_portrait(o) { 0.8 } else { 0.5 };
-    let name_type = Type { line_height: 1.1, ..Type::new(&fonts.heading, o.layout.size.map_or(unit * 2.9, |s| s as f32), 600, &o.text_color) }.over_footage(true);
+    let name_type = Type { line_height: 1.1, display: true, ..Type::new(&fonts.heading, o.layout.size.map_or(unit * 2.9, |s| s as f32), 600, &o.text_color) }.over_footage(true);
     let (name, name_size) = fit_text(&o.text, &name_type, text_width, text_align, o.layout.max_lines.unwrap_or(2) as usize, height * 0.25, unit * 1.2);
     let role_type = Type { line_height: 1.25, ..Type::new(&fonts.body, unit * 1.7, 400, &o.text_color) }.over_footage(true);
     let role = o.subtitle.as_deref().map(|text| fit_text(text, &role_type, text_width, text_align, 2, height * 0.15, unit));
     // Lay the text out again at its own width, so right-to-left lines line up on the right.
     let content = name.longest_line().max(role.as_ref().map_or(0.0, |(r, _)| r.longest_line())).ceil() + 1.0;
-    let name_type = Type { letter_spacing: name_size * -0.01, ..name_type.sized(name_size) };
-    let name = lay_out(&o.text, &name_type, content, text_align);
-    let role = o.subtitle.as_deref().zip(role).map(|(text, (_, size))| lay_out(text, &role_type.sized(size), content, text_align));
-    let block = name.height() + role.as_ref().map_or(0.0, |r| unit * 0.35 + r.height());
+    let name_type = name_type.sized(name_size);
+    let mut name = lay_out(&o.text, &name_type, content, text_align);
+    let role = o.subtitle.as_deref().zip(role).map(|(text, (_, size))| (lay_out(text, &role_type.sized(size), content, text_align), role_type.sized(size)));
+    let block = name.height() + role.as_ref().map_or(0.0, |(r, _)| unit * 0.35 + r.height());
     // The rule stands in the margin, so the text keeps its edge.
     let margin = unit * 6.0;
     let left = aligned_left(align, width, content, margin);
@@ -2792,14 +3035,16 @@ fn plan_lower_third(o: &Template) -> LowerThirdPlan {
     };
     let rule_width = unit * 0.2;
     let rule_x = if align == "right" { left + content + unit * 1.2 } else { left - unit * 1.2 - rule_width };
-    LowerThirdPlan {
-        at: (left, top),
-        role_top: top + name.height() + unit * 0.35,
-        rule: o.layout.accent.is_some().then(|| Rect::from_xywh(rule_x, top, rule_width, block)),
-        name,
-        role,
+    let mut lines = vec![(Words::of(&mut name, (left, top), &name_type), Rect::from_xywh(left, top, content, name.height()))];
+    if let Some((mut role, look)) = role {
+        let role_top = top + name.height() + unit * 0.35;
+        lines.push((Words::of(&mut role, (left, role_top), &look), Rect::from_xywh(left, role_top, content, role.height())));
     }
+    LowerThirdPlan { lines, text: Rect::from_xywh(left, top, content, block), rule: o.layout.accent.is_some().then(|| Rect::from_xywh(rule_x, top, rule_width, block)) }
 }
+
+const NAME_OUT: f64 = 0.3; // how long a lower third takes to go
+const NAME_SETTLED: f64 = 0.67; // when it stands still
 
 // Lower third: a name and a role near the bottom, straight on the picture, which is shaded softly behind them (with no
 // edge to see). They come up from behind their own baselines, and fade away together.
@@ -2808,33 +3053,27 @@ fn draw_lower_third(canvas: &Canvas, t: f64, o: &Template, plan: &LowerThirdPlan
     let animation = o.layout.animation.as_deref().unwrap_or("slide");
     background(canvas, o);
     let (moving, sliding) = (animation != "none", animation == "slide");
-    let out = if moving { clamp01((t - (o.duration - 0.3).max(0.0)) / 0.3) as f32 } else { 0.0 };
+    let out = if moving { clamp01((t - (o.duration - NAME_OUT).max(0.0)) / NAME_OUT) as f32 } else { 0.0 };
     let alpha = (1.0 - out) * if moving { ease_out(t / 0.5) as f32 } else { 1.0 };
     if alpha <= 0.0 {
         return;
     }
-    let (left, top) = plan.at;
-    let bottom = plan.role.as_ref().map_or(top + plan.name.height(), |role| plan.role_top + role.height());
-    let text = Rect::new(left, top, left + plan.name.max_width(), bottom);
-    let everything = text.with_outset((unit * 14.0, unit * 14.0));
-    faded(canvas, everything, alpha, |canvas| {
+    faded(canvas, plan.text.with_outset((unit * 14.0, unit * 14.0)), alpha, |canvas| {
         let light = is_light(parse_color(&o.text_color).unwrap_or(Color::WHITE));
         let mut shade = Paint::default();
         shade.set_color(if light { Color::from_argb(105, 0, 0, 0) } else { Color::from_argb(105, 255, 255, 255) });
         shade.set_mask_filter(skia_safe::MaskFilter::blur(skia_safe::BlurStyle::Normal, unit * 3.4, false));
-        canvas.draw_rect(text.with_outset((unit * 2.0, unit * 0.8)), &shade);
-        let line = |words: &Paragraph, y: f32, delay: f64| {
-            let p = if sliding { ease_out((t - delay) / 0.55) as f32 } else { 1.0 };
+        canvas.draw_rect(plan.text.with_outset((unit * 2.0, unit * 0.8)), &shade);
+        for (n, (words, area)) in plan.lines.iter().enumerate() {
+            let p = if sliding { ease_out((t - n as f64 * 0.12) / 0.55) as f32 } else { 1.0 };
             canvas.save();
             if p < 1.0 {
-                canvas.clip_rect(Rect::new(left - unit, y - unit, left + words.max_width() + unit, y + words.height()), ClipOp::Intersect, true);
+                // The edge it comes up from gives way as it lands, so the shadow is not cut and nothing jumps.
+                canvas.clip_rect(Rect::new(area.left - unit, area.top - unit, area.right + unit, area.bottom + unit * p), ClipOp::Intersect, true);
+                canvas.translate((0.0, area.height() * (1.0 - p)));
             }
-            words.paint(canvas, (left, y + words.height() * (1.0 - p)));
+            words.draw(canvas, 1.0);
             canvas.restore();
-        };
-        line(&plan.name, top, 0.0);
-        if let Some(role) = &plan.role {
-            line(role, plan.role_top, 0.12);
         }
         if let (Some(rule), Some(accent)) = (plan.rule, &o.layout.accent) {
             let grow = if sliding { ease_out(t / 0.5) as f32 } else { 1.0 };
@@ -2893,11 +3132,15 @@ pub fn counter_final(count: &CounterOptions) -> String {
 struct CounterPlan {
     number: Type,
     decimals: i32,
-    label: Option<Paragraph>,
+    label: Option<Words>,
     align: String,
     margin: f32,
     top: f32,
-    number_height: f32,
+}
+
+// How long a counter counts, in seconds.
+fn counting_time(o: &Template) -> f64 {
+    (o.duration * 0.7).max(0.5)
 }
 
 fn plan_counter(o: &Template, count: &CounterOptions) -> CounterPlan {
@@ -2908,21 +3151,22 @@ fn plan_counter(o: &Template, count: &CounterOptions) -> CounterPlan {
     let margin = unit * 8.0;
     let from = count.from.unwrap_or(0.0);
     let decimals = counter_decimals(count);
-    let number = Type { tabular: true, letter_spacing: -unit * 0.3, line_height: 1.0, ..Type::new(&fonts.heading, o.layout.size.map_or(unit * 13.0, |s| s as f32), 600, &o.text_color) }.over_footage(o.transparent);
+    let number = Type { tabular: true, letter_spacing: -unit * 0.3, line_height: 1.0, display: true, ..Type::new(&fonts.heading, o.layout.size.map_or(unit * 13.0, |s| s as f32), 600, &o.text_color) }.over_footage(o.transparent);
     // The widest text it shows (the start or the end) must fit the frame.
     let widest = [from, count.to].map(|v| counter_text(v, decimals, count)).into_iter().max_by_key(|text| text.chars().count()).unwrap_or_default();
     let (laid, size) = fit_text(&widest, &number, width - 2.0 * margin, &align, 1, height * 0.6, unit * 2.0);
     let number = number.sized(size);
     let number_height = laid.height();
     let label_type = Type { line_height: 1.3, ..Type::new(&fonts.body, unit * 2.4, 400, &o.text_color) }.over_footage(o.transparent);
-    let label = (!o.text.trim().is_empty()).then(|| fit_text(&o.text, &label_type, width - 2.0 * margin, &align, 2, height * 0.25, unit).0);
-    let block = number_height + label.as_ref().map_or(0.0, |l| unit * 1.2 + l.height());
+    let label = (!o.text.trim().is_empty()).then(|| fit_text(&o.text, &label_type, width - 2.0 * margin, &align, 2, height * 0.25, unit));
+    let block = number_height + label.as_ref().map_or(0.0, |(l, _)| unit * 1.2 + l.height());
     let top = match o.layout.position.as_deref() {
         Some("top") => height * 0.12,
         Some("bottom") => height * if is_portrait(o) { 0.78 } else { 0.88 } - block,
         _ => (height - block) / 2.0,
     };
-    CounterPlan { number, decimals, label, align, margin, top, number_height }
+    let label = label.map(|(mut label, size)| Words::of(&mut label, (margin, top + number_height + unit * 1.2), &label_type.sized(size)));
+    CounterPlan { number, decimals, label, align, margin, top }
 }
 
 // Counter: a number that counts up (great for stats), with a label underneath. The digits are all the same width,
@@ -2931,17 +3175,18 @@ fn draw_counter(canvas: &Canvas, t: f64, o: &Template, count: &CounterOptions, p
     let unit = unit_of(o);
     background(canvas, o);
     let from = count.from.unwrap_or(0.0);
-    let run = (o.duration * 0.7).max(0.5);
+    let run = counting_time(o);
     let still = o.layout.animation.as_deref() == Some("none");
     let value = if t >= run || still { count.to } else { from + (count.to - from) * (1.0 - (1.0 - clamp01(t / run)).powi(3)) };
     let width = o.width as f32 - 2.0 * plan.margin;
-    let number = lay_out(&counter_text(value, plan.decimals, count), &plan.number, width, &plan.align);
-    number.paint(canvas, (plan.margin, plan.top));
+    let mut number = lay_out(&counter_text(value, plan.decimals, count), &plan.number, width, &plan.align);
+    Words::of(&mut number, (plan.margin, plan.top), &plan.number).draw(canvas, 1.0);
     if let Some(label) = &plan.label {
         let p = if still { 1.0 } else { ease_out((t - 0.2) / 0.6) as f32 };
-        let y = plan.top + plan.number_height + unit * 1.2 + unit * 0.6 * (1.0 - p);
-        let bounds = Rect::from_xywh(plan.margin, y, width, label.height()).with_outset((unit, unit));
-        faded(canvas, bounds, 0.78 * p, |canvas| label.paint(canvas, (plan.margin, y)));
+        canvas.save();
+        canvas.translate((0.0, unit * 0.6 * (1.0 - p)));
+        label.draw(canvas, 0.78 * p);
+        canvas.restore();
     }
 }
 
@@ -2961,7 +3206,7 @@ fn title_to(output: Out, options: &TemplateOptions, layout: &TemplateLayout) -> 
     let o = template_defaults(options, layout);
     let mut warnings = Vec::new();
     let plan = plan_title(&o, &mut warnings);
-    let mut drawn = draw_template(output, &o, plan.still, |canvas, t| draw_title(canvas, t, &o, &plan))?;
+    let mut drawn = draw_template(output, &o, plan.still, plan.settled..o.duration - TITLE_OUT, |canvas, t| draw_title(canvas, t, &o, &plan))?;
     drawn.warnings.extend(warnings);
     Ok(drawn)
 }
@@ -2985,7 +3230,7 @@ fn lower_third_to(output: Out, options: &TemplateOptions, layout: &TemplateLayou
     let mut o = template_defaults(options, layout);
     o.transparent = true;
     let plan = plan_lower_third(&o);
-    draw_template(output, &o, 1.6f64.min(o.duration / 2.0), |canvas, t| draw_lower_third(canvas, t, &o, &plan))
+    draw_template(output, &o, 1.6f64.min(o.duration / 2.0), NAME_SETTLED..o.duration - NAME_OUT, |canvas, t| draw_lower_third(canvas, t, &o, &plan))
 }
 
 /// The counter's own options: counts from `from` (default 0) to `to`, with an optional prefix and suffix.
@@ -3007,7 +3252,7 @@ pub fn counter_with(output: &str, options: &TemplateOptions, count: &CounterOpti
     }
     let o = template_defaults(options, layout);
     let plan = plan_counter(&o, count);
-    draw_template(Out::File(output), &o, o.duration * 0.8, |canvas, t| draw_counter(canvas, t, &o, count, &plan))
+    draw_template(Out::File(output), &o, o.duration * 0.8, counting_time(&o).max(0.8)..o.duration, |canvas, t| draw_counter(canvas, t, &o, count, &plan))
 }
 
 // ---------- Canvas: the agent's own drawing code ----------
@@ -3806,6 +4051,7 @@ fn canvas_to(script: &str, output: Out, options: &CanvasOptions) -> Result<Drawn
                 }
                 Ok(())
             },
+            &|_, _| false,
             options.time.unwrap_or(0.0),
         )
     })
@@ -4047,127 +4293,158 @@ impl CaptionLook {
     }
 }
 
-// Draw one caption: the words of a group, with word `active` highlighted (None: none), `entrance` of the way in
-// (1: fully in). Styles: karaoke (words light up as they are said), pop (the word being said jumps out on a colored
-// tag), bold (big outlined capitals), minimal (plain words on a dark box). The layout is the same for every word of
-// the group, so nothing moves while words light up.
-fn draw_caption(ctx: &mut Canvas2D, group: &[CaptionWord], active: Option<usize>, o: &CaptionLook, entrance: f64, animation: &str) -> Result<()> {
-    use CaptionStyle::*;
-    let weight = match o.style {
-        Pop | Bold => 900.0,
-        Minimal => 500.0,
-        Karaoke => 800.0,
-    };
-    let words: Vec<String> = group.iter().map(|w| if o.uppercase { w.word.trim().to_uppercase() } else { w.word.trim().to_string() }).collect();
-    let rtl = right_to_left(&words.join(" "));
-    // The space before each word: none between two Chinese or Japanese words (Pop tags keep a little room).
-    let tight = if o.style == Pop { 0.3 } else { 0.0 };
-    let gaps: Vec<f64> = (0..words.len()).map(|i| if i > 0 && joined_words(&words[i - 1], &words[i]) { tight } else { 1.0 }).collect();
-    // Lines that fit in the middle 88% of the frame; a caption that needs more than max_lines lines is set smaller.
-    let mut size = o.size;
-    let (lines, widths, space, font) = loop {
-        let font = TextStyle { size: Some(size), font: Some(o.font.clone()), weight: Some(Weight::Number(weight)), ..Default::default() };
-        ctx.set_font_style(&font);
-        // Pop words get a little more room between them, for the tag around the word being said.
-        let space = ctx.text_width("a a") - ctx.text_width("aa") + if o.style == Pop { size * 0.2 } else { 0.0 };
-        let widths: Vec<f64> = words.iter().map(|w| ctx.text_width(w)).collect();
-        let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
-        let mut line_width = 0.0;
-        for (i, width) in widths.iter().enumerate() {
-            let gap = gaps[i] * space;
-            if !lines.last().expect("a line").is_empty() && line_width + gap + width > o.width * 0.88 {
-                lines.push(Vec::new());
-                line_width = 0.0;
+// A caption laid out: where each of its words stands. The same for every moment of the caption, so nothing moves
+// while words light up.
+struct SetCaption {
+    words: Vec<(Letters, Rect)>, // each word's letters and the box it stands in
+    size: f32,
+    block: Rect, // the box of all the lines
+}
+
+fn set_caption(group: &[CaptionWord], o: &CaptionLook) -> SetCaption {
+    use skia_safe::textlayout::{RectHeightStyle, RectWidthStyle};
+    // One text, with a space between the words (none between two Chinese or Japanese words; Pop tags need a little
+    // room there too). A word stays on one line.
+    let mut text = String::new();
+    let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut before = "";
+    for word in group.iter().map(|w| w.word.trim()) {
+        if !text.is_empty() {
+            text.push_str(if !joined_words(before, word) { " " } else if o.style == CaptionStyle::Pop { "\u{200a}" } else { "" });
+        }
+        let start = text.len();
+        let word_text = if o.uppercase { word.to_uppercase() } else { word.to_string() };
+        let mut letters = word_text.chars().peekable();
+        while let Some(letter) = letters.next() {
+            text.push(letter);
+            if letters.peek().is_some() && (letter == '-' || stands_alone(letter)) {
+                text.push('\u{2060}'); // no line break here
             }
-            let line = lines.last_mut().expect("a line");
-            line_width += if line.is_empty() { 0.0 } else { gap } + width;
-            line.push(i);
         }
-        let widest = widths.iter().copied().fold(0.0, f64::max);
-        if (lines.len() <= o.max_lines && widest <= o.width * 0.88) || size < o.size * 0.45 {
-            break (lines, widths, space, font);
-        }
-        size *= 0.9;
+        parts.push(start..text.len());
+        before = word;
+    }
+    let weight = match o.style {
+        CaptionStyle::Pop | CaptionStyle::Bold => 900,
+        CaptionStyle::Minimal => 500,
+        CaptionStyle::Karaoke => 800,
     };
-    let line_height = size * 1.25;
-    let block_height = lines.len() as f64 * line_height;
+    let (width, height, size) = (o.width as f32, o.height as f32, o.size as f32);
+    let look = Type { line_height: 1.25, word_spacing: if o.style == CaptionStyle::Pop { size * 0.25 } else { 0.0 }, ..Type::new(&o.font, size, weight, &o.color) };
+    // Lines as even as they can be in the middle 88% of the frame; a caption that needs more than max_lines lines is
+    // set smaller.
+    let room = width * 0.88;
+    let (_, size) = fit_text(&text, &look, room, "center", o.max_lines, f32::INFINITY, size * 0.45);
+    let (mut paragraph, offset) = balanced(&text, &look.sized(size), room, "center");
+    let margin = o.margin as f32;
     let top = match o.position.as_str() {
-        "top" => o.height * o.margin.min(0.4),
-        "center" => (o.height - block_height) / 2.0,
-        _ => o.height * (1.0 - o.margin) - block_height,
+        "top" => height * margin.min(0.4),
+        "center" => (height - paragraph.height()) / 2.0,
+        _ => height * (1.0 - margin) - paragraph.height(),
     };
-    let width_of = |line: &[usize]| line.iter().map(|i| widths[*i]).sum::<f64>() + line.iter().skip(1).map(|i| gaps[*i] * space).sum::<f64>();
+    let at = ((width - room) / 2.0 + offset, top);
+    let letters = Letters::of_parts(&mut paragraph, at, &parts, true);
+    let utf16 = |byte: usize| text[..byte].encode_utf16().count();
+    let boxes = parts.iter().map(|part| {
+        let found = paragraph.get_rects_for_range(utf16(part.start)..utf16(part.end), RectHeightStyle::Max, RectWidthStyle::Tight);
+        let mut area = Rect::new_empty();
+        for found in &found {
+            area.join(found.rect.with_offset(at));
+        }
+        area
+    });
+    let boxes: Vec<Rect> = boxes.collect();
+    let wide = paragraph.longest_line();
+    SetCaption { words: letters.into_iter().zip(boxes).collect(), size, block: Rect::from_xywh((width - wide) / 2.0, top, wide, paragraph.height()) }
+}
+
+// Draw a caption with word `active` highlighted (None: none), `entrance` of the way in (1: fully in). Styles: karaoke
+// (words light up as they are said), pop (the word being said jumps out on a colored tag), bold (big outlined
+// capitals), minimal (plain words on a dark box).
+fn draw_caption(canvas: &Canvas, group: &[CaptionWord], caption: &SetCaption, active: Option<usize>, o: &CaptionLook, entrance: f32, animation: &str) -> Result<()> {
+    use CaptionStyle::*;
+    let size = caption.size;
+    let paint = |color: Color| {
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true).set_color(color);
+        paint
+    };
     // How the caption comes in: faded, or growing from a little smaller.
-    ctx.save();
-    if entrance < 1.0 {
-        if animation == "fade" {
-            ctx.set_number("globalAlpha", entrance);
-        } else if animation == "pop" {
-            let (cx, cy) = (o.width / 2.0, top + block_height / 2.0);
-            let scale = 0.8 + 0.2 * back_out(entrance);
-            ctx.translate(cx, cy);
-            ctx.scale(scale, scale);
-            ctx.translate(-cx, -cy);
-            ctx.set_number("globalAlpha", clamp01(entrance * 2.0));
+    let mut layer = Paint::default();
+    let entering = entrance < 1.0 && animation != "none";
+    if entering {
+        layer.set_alpha_f(if animation == "pop" { (entrance * 2.0).min(1.0) } else { entrance });
+        canvas.save_layer(&SaveLayerRec::default().bounds(&caption.block.with_outset((size, size))).paint(&layer));
+        if animation == "pop" {
+            let scale = 0.8 + 0.2 * back_out(f64::from(entrance)) as f32;
+            grow(canvas, caption.block.center(), scale);
         }
     }
     if let Some(background) = &o.background {
-        let box_width = lines.iter().map(|l| width_of(l)).fold(f64::NEG_INFINITY, f64::max) + size * 0.9;
-        ctx.set_color(false, background);
-        ctx.begin_path();
-        ctx.round_rect((o.width - box_width) / 2.0, top - size * 0.2, box_width, block_height + size * 0.4, size * 0.15)?;
-        ctx.fill(0, "nonzero");
+        canvas.draw_round_rect(caption.block.with_outset((size * 0.45, size * 0.2)), size * 0.15, size * 0.15, &paint(parse_color(background)?));
     }
-    ctx.set_text("textBaseline", "middle");
-    ctx.set_text("textAlign", "center");
-    ctx.set_text("lineJoin", "round");
-    for (row, line) in lines.iter().enumerate() {
-        let mut x = (o.width - width_of(line)) / 2.0;
-        let y = top + row as f64 * line_height + line_height / 2.0;
-        // Right-to-left words are placed from the right.
-        let order: Vec<usize> = if rtl { line.iter().rev().copied().collect() } else { line.clone() };
-        for (n, &i) in order.iter().enumerate() {
-            let on = Some(i) == active;
-            let said = active.is_some_and(|a| i < a);
-            let mut color = o.word_color(&group[i]);
-            if (o.style == Karaoke && (on || said)) || (o.style == Bold && on) {
-                color = &o.highlight;
+    // The word being said jumps out in Pop, but never as far as its neighbours.
+    let popped = |n: usize| o.style == Pop && Some(n) == active;
+    let word = |n: usize, draw: &dyn Fn(&Letters, Rect)| {
+        let (letters, area) = &caption.words[n];
+        canvas.save();
+        if popped(n) {
+            grow(canvas, area.center(), 1.0 + (0.2 * size / area.width().max(1.0)).min(0.12));
+        }
+        draw(letters, *area);
+        canvas.restore();
+    };
+    let count = caption.words.len();
+    // Everything under the words comes first, so no word's shadow or outline falls on another word.
+    if o.background.is_none() {
+        // A tight dark edge and a soft shadow keep words readable on any footage (not needed on a box).
+        for (alpha, blur, drop) in [(0.75, 0.125, 0.05), (0.5, 0.03, 0.0)] {
+            let mut shadow = paint(Color::BLACK);
+            shadow.set_alpha_f(alpha).set_mask_filter(skia_safe::MaskFilter::blur(skia_safe::BlurStyle::Normal, size * blur, false));
+            for n in (0..count).filter(|n| !popped(*n)) {
+                word(n, &|letters, _| {
+                    canvas.translate((0.0, size * drop));
+                    letters.draw(canvas, &shadow);
+                });
             }
-            let centre = x + widths[i] / 2.0;
-            ctx.save();
-            ctx.set_font_style(&font);
-            if o.style == Pop && on {
-                ctx.translate(centre, y);
-                ctx.scale(1.12, 1.12);
-                ctx.translate(-centre, -y);
-                let tag = widths[i] + size * 0.3;
-                ctx.set_color(false, &o.highlight);
-                ctx.begin_path();
-                ctx.round_rect(centre - tag / 2.0, y - line_height * 0.42, tag, line_height * 0.84, size * 0.18)?;
-                ctx.fill(0, "nonzero");
-                color = "#111111";
-            } else if o.background.is_none() {
-                // A soft shadow keeps words readable on any footage (not needed on a box).
-                ctx.set_text("shadowColor", "rgba(0,0,0,0.75)");
-                ctx.set_number("shadowBlur", size * 0.25);
-                ctx.set_number("shadowOffsetY", size * 0.05);
-            }
-            if o.style == Bold {
-                ctx.set_color(true, "#000000");
-                ctx.set_number("lineWidth", size * 0.12);
-                ctx.fill_text(&words[i], centre, y, f64::INFINITY, true);
-                ctx.set_text("shadowColor", "transparent");
-            }
-            ctx.set_color(false, color);
-            ctx.fill_text(&words[i], centre, y, f64::INFINITY, false);
-            ctx.restore();
-            // The gap to the next word on screen (the one after it in reading order, or before it right to left).
-            let next = order.get(n + 1).map_or(1.0, |&j| gaps[i.max(j)]);
-            x += widths[i] + next * space;
         }
     }
-    ctx.restore();
+    if o.style == Bold {
+        let mut outline = paint(Color::BLACK);
+        outline.set_style(PaintStyle::Stroke).set_stroke_width(size * 0.12).set_stroke_join(PaintJoin::Round);
+        for n in 0..count {
+            word(n, &|letters, _| letters.draw(canvas, &outline));
+        }
+    }
+    let highlight = parse_color(&o.highlight)?;
+    for (n, said_word) in group.iter().enumerate().take(count) {
+        let on = Some(n) == active;
+        let said = active.is_some_and(|active| n < active);
+        let color = if popped(n) {
+            Color::from_rgb(0x11, 0x11, 0x11)
+        } else if (o.style == Karaoke && (on || said)) || (o.style == Bold && on) {
+            highlight
+        } else {
+            parse_color(o.word_color(said_word))?
+        };
+        word(n, &|letters, area| {
+            if popped(n) {
+                canvas.draw_round_rect(area.with_outset((size * 0.15, area.height() * -0.05)), size * 0.18, size * 0.18, &paint(highlight));
+            }
+            letters.draw(canvas, &paint(color));
+        });
+    }
+    if entering {
+        canvas.restore();
+    }
     Ok(())
+}
+
+// Make what is drawn next bigger or smaller around a point.
+fn grow(canvas: &Canvas, centre: skia_safe::Point, scale: f32) {
+    canvas.translate(centre);
+    canvas.scale((scale, scale));
+    canvas.translate((-centre.x, -centre.y));
 }
 
 // What is on screen from `start` to `end`: a group (None: nothing), its active word, and how far it has come in.
@@ -4176,8 +4453,11 @@ struct CaptionState {
     end: f64,
     group: Option<usize>,
     active: Option<usize>,
-    entrance: u8, // 0, 1, 2: coming in (the first frames of the caption); 3: fully in
+    entrance: f64, // how far the caption has come in (1: fully)
 }
+
+const CAPTION_IN: f64 = 0.2; // how long a caption takes to come in, in seconds
+const CAPTION_GAP: f64 = 0.3; // a shorter gap between two captions is filled by the first one (it would only flicker)
 
 // Every caption state from start to end of the video, in order.
 fn caption_states(groups: &[Vec<CaptionWord>], style: CaptionStyle, duration: f64, fps: f64, animated: bool) -> Vec<CaptionState> {
@@ -4189,34 +4469,36 @@ fn caption_states(groups: &[Vec<CaptionWord>], style: CaptionStyle, duration: f6
         let next_start = groups.get(g + 1).and_then(|next| next.first()).map_or(duration, |w| w.start);
         // A word never stays up long after it was said (a transcript's last word can claim a long silence).
         let last_end = last.end.min(last.start + 1.5);
-        let group_end = (last_end + 0.4).min(next_start).min(duration.max(first.start));
+        let group_end = if next_start - (last_end + 0.4) < CAPTION_GAP { next_start } else { last_end + 0.4 };
+        let group_end = group_end.min(duration.max(first.start));
         if first.start > time {
-            states.push(CaptionState { start: time, end: first.start, group: None, active: None, entrance: 3 });
+            states.push(CaptionState { start: time, end: first.start, group: None, active: None, entrance: 1.0 });
         }
         let group_start = first.start.max(time);
         for (i, word) in group.iter().enumerate() {
             let start = word.start.max(time);
             let end = if i + 1 < group.len() { group[i + 1].start.max(start) } else { group_end };
             let active = if style == CaptionStyle::Minimal { None } else { Some(i) };
-            // The caption's first three frames bring it in.
+            // The caption's first frames bring it in.
             let mut from = start;
             if animated {
-                for step in 0..3u8 {
-                    let step_end = (group_start + f64::from(step + 1) * frame).min(end);
+                let steps = (CAPTION_IN / frame).round().max(3.0) as u32;
+                for step in 1..=steps {
+                    let step_end = (group_start + f64::from(step) * frame).min(end);
                     if step_end > from {
-                        states.push(CaptionState { start: from, end: step_end, group: Some(g), active, entrance: step });
+                        states.push(CaptionState { start: from, end: step_end, group: Some(g), active, entrance: f64::from(step) / f64::from(steps + 1) });
                         from = step_end;
                     }
                 }
             }
             if end > from {
-                states.push(CaptionState { start: from, end, group: Some(g), active, entrance: 3 });
+                states.push(CaptionState { start: from, end, group: Some(g), active, entrance: 1.0 });
             }
             time = time.max(end);
         }
     }
     if time < duration || states.is_empty() {
-        states.push(CaptionState { start: time, end: duration.max(time), group: None, active: None, entrance: 3 });
+        states.push(CaptionState { start: time, end: duration.max(time), group: None, active: None, entrance: 1.0 });
     }
     states
 }
@@ -4227,6 +4509,13 @@ struct Captions {
     states: Vec<CaptionState>,
     look: CaptionLook,
     animation: String,
+}
+
+impl Captions {
+    // The number of the state on screen at a moment.
+    fn state_at(&self, time: f64) -> usize {
+        self.states.partition_point(|s| s.end <= time + 1e-6).min(self.states.len() - 1)
+    }
 }
 
 fn plan_captions(words: &[CaptionWord], options: &CaptionsOverlayOptions, layout: &CaptionLayout) -> Result<Captions> {
@@ -4244,55 +4533,146 @@ fn plan_captions(words: &[CaptionWord], options: &CaptionsOverlayOptions, layout
 }
 
 // Draw one caption state on a clear canvas.
-fn draw_caption_state(ctx: &mut Canvas2D, captions: &Captions, state: &CaptionState) -> Result<()> {
-    ctx.reset();
-    if let Some(group) = state.group {
-        let entrance = f64::from(state.entrance + 1) / 4.0;
-        draw_caption(ctx, &captions.groups[group], state.active, &captions.look, entrance.min(1.0), &captions.animation)?;
-    }
-    Ok(())
+fn draw_caption_state(surface: &mut Surface, captions: &Captions, state: &CaptionState) -> Result<()> {
+    let canvas = surface.canvas();
+    canvas.clear(Color::TRANSPARENT);
+    let Some(n) = state.group else { return Ok(()) };
+    let group = &captions.groups[n];
+    draw_caption(canvas, group, &set_caption(group, &captions.look), state.active, &captions.look, state.entrance as f32, &captions.animation)
 }
 
 /// A see-through video (.mov) of animated captions for these words, to lay over a video, drawn by Skia, with their
 /// own font, size, colors, box, capitals, caption length, lines, margin and animation.
-/// Only one picture per caption state is drawn (not one per frame), so long videos are quick.
+/// Only one picture per caption state is drawn and kept in the file, however many frames show it, so long videos are
+/// quick and their files small.
 /// speaker_colors: words that carry a "speaker" (from listen speakers) get a color per speaker.
 pub fn captions_overlay_with(words: &[CaptionWord], output: &str, options: &CaptionsOverlayOptions, layout: &CaptionLayout) -> Result<CaptionGroups> {
     let captions = plan_captions(words, options, layout)?;
-    let mut ctx = Canvas2D::new(options.width, options.height)?;
+    // What each frame shows: a caption state, or nothing.
+    let frames = js_round(options.duration * options.fps).max(1.0) as usize;
+    let shown: Vec<Option<usize>> = (0..frames).map(|n| Some(captions.state_at(n as f64 / options.fps)).filter(|state| captions.states[*state].group.is_some())).collect();
+    let mut pictures = shown.clone();
+    pictures.dedup();
+    pictures.sort_unstable();
+    pictures.dedup();
+    // Each picture once, drawn on every core and encoded as ProRes 4444, which every editor and player opens.
     with_temp_dir(|folder| {
-        // One picture per distinct caption state.
-        let key = |s: &CaptionState| format!("{}_{}_{}", s.group.map_or(-1, |g| g as i64), s.active.map_or(-1, |a| a as i64), s.entrance);
-        let mut pictures: HashMap<String, String> = HashMap::new();
-        for state in &captions.states {
-            let name = key(state);
-            if pictures.contains_key(&name) {
-                continue;
+        let once = file_in(folder, "pictures.mov");
+        let video = VideoOptions { width: options.width, height: options.height, fps: options.fps, audio: None, audio_end: None, transparent: true, draft: false };
+        let mut writer = FrameWriter::new(&once, &video)?;
+        for pictures in pictures.chunks(rayon::current_num_threads()) {
+            let drawn = pictures.par_iter().map(|state| {
+                let mut surface = new_surface(options.width, options.height)?;
+                if let Some(state) = state {
+                    draw_caption_state(&mut surface, &captions, &captions.states[*state])?;
+                }
+                Ok(surface_pixels(&mut surface))
+            });
+            for pixels in drawn.collect::<Result<Vec<_>>>()? {
+                writer.last = pixels;
+                writer.write_new(options.width as usize)?;
             }
-            draw_caption_state(&mut ctx, &captions, state)?;
-            let file = file_in(folder, &format!("{name}.png"));
-            save_canvas(&mut ctx.surface, &file, 0)?;
-            pictures.insert(name, file);
         }
-        // An ffmpeg "concat" list: each picture with how long it stays on screen.
-        let states = &captions.states;
-        let picture_of = |s: &CaptionState| pictures[&key(s)].clone();
-        let mut list: Vec<String> = states.iter().map(|s| format!("{}\nduration {}", concat_line(&picture_of(s)), round_to(s.end - s.start, 3))).collect();
-        list.push(concat_line(&picture_of(states.last().expect("a state"))));
-        let list_file = file_in(folder, "list.txt");
-        fs::write(&list_file, list.join("\n"))?;
-        run(
-            "ffmpeg",
-            &strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list_file, "-r", options.fps, "-t", options.duration, "-c:v", "png", "-pix_fmt", "rgba", output],
-        )?;
-        Ok(CaptionGroups { groups: captions.groups.len() })
-    })
+        writer.finish()?;
+        let frames: Vec<usize> = shown.iter().map(|state| pictures.partition_point(|picture| picture < state)).collect();
+        repeat_pictures(&once, output, options, &frames)
+    })?;
+    Ok(CaptionGroups { groups: captions.groups.len() })
+}
+
+// Write a .mov that shows the pictures of the ProRes video `once` in the order of `frames` (which picture each frame
+// shows). Each picture is in the file once, however many frames show it: the list of frames points at it again.
+// ffmpeg cannot write such a file.
+fn repeat_pictures(once: &str, output: &str, options: &CaptionsOverlayOptions, frames: &[usize]) -> Result<()> {
+    // The pictures' format and the place of their data, from the atoms of the file: a size, a name and the content.
+    let mut source = fs::File::open(once)?;
+    let end = source.metadata()?.len();
+    let (mut at, mut format, mut data) = (0, None, None);
+    while at < end {
+        let mut head = [0; 16];
+        source.seek(SeekFrom::Start(at))?;
+        source.read_exact(&mut head[..8])?;
+        let mut size = u64::from(u32::from_be_bytes(head[..4].try_into()?));
+        let mut start = at + 8;
+        if size == 1 {
+            source.read_exact(&mut head[8..])?;
+            size = u64::from_be_bytes(head[8..].try_into()?);
+            start += 8;
+        }
+        match &head[4..8] {
+            b"mdat" => data = Some((start, at + size - start)),
+            b"moov" => {
+                let mut moov = vec![0; (at + size - start) as usize];
+                source.read_exact(&mut moov)?;
+                let place = moov.windows(4).position(|name| name == b"stsd").context("The caption pictures have no format.")? - 4;
+                let length = u32::from_be_bytes(moov[place..place + 4].try_into()?) as usize;
+                format = Some(moov[place..place + length].to_vec());
+            }
+            _ => {}
+        }
+        at += size.max(8);
+    }
+    let ((data, data_size), stsd) = data.zip(format).context("Could not read the caption pictures.")?;
+    // A ProRes picture begins with its size.
+    let mut sizes: Vec<u32> = Vec::new();
+    let mut places = Vec::new();
+    let mut place = 0;
+    while place < data_size {
+        let mut size = [0; 4];
+        source.seek(SeekFrom::Start(data + place))?;
+        source.read_exact(&mut size)?;
+        sizes.push(u32::from_be_bytes(size));
+        places.push(place);
+        place += u64::from(u32::from_be_bytes(size)).max(8);
+    }
+    let (width, height, fps) = (options.width, options.height, options.fps);
+
+    // An atom: its size, its name and its content.
+    fn atom(name: &str, content: &[&[u8]]) -> Vec<u8> {
+        let content = content.concat();
+        [&(content.len() as u32 + 8).to_be_bytes(), name.as_bytes(), &content].concat()
+    }
+    let long = |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    let short = |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    // Time is counted in 1/scale seconds: 30 fps is 1000 of 30000, 29.97 is 1001 of 30000.
+    let (scale, step) = if (fps - fps.round()).abs() < 1e-6 { (fps.round() as u32 * 1000, 1000) } else { (js_round(fps * 1001.0 / 1000.0) as u32 * 1000, 1001) };
+    let (scale, step) = if (f64::from(scale) / f64::from(step) - fps).abs() < 1e-3 { (scale, step) } else { (js_round(fps * 1000.0) as u32, 1000) };
+    let count = frames.len() as u32;
+    let length = count * step;
+
+    let head = [atom("ftyp", &[b"qt  ", &long(&[0x200]), b"qt  "]), long(&[1]), b"mdat".to_vec(), (data_size + 16).to_be_bytes().to_vec()].concat();
+
+    let matrix = long(&[0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000]);
+    let mvhd = atom("mvhd", &[&long(&[0, 0, 0, scale, length, 0x10000]), &short(&[0x100, 0, 0, 0, 0, 0]), &matrix, &long(&[0, 0, 0, 0, 0, 0, 2])]);
+    let tkhd = atom("tkhd", &[&long(&[0xf, 0, 0, 1, 0, length, 0, 0]), &short(&[0, 0, 0, 0]), &matrix, &long(&[width << 16, height << 16])]);
+    let mdhd = atom("mdhd", &[&long(&[0, 0, 0, scale, length]), &short(&[0x7fff, 0])]);
+    let hdlr = |kind: &[u8], name: &[u8]| atom("hdlr", &[&long(&[0]), kind, name, &long(&[0, 0, 0]), &[0]]);
+    let stts = atom("stts", &[&long(&[0, 1, count, step])]);
+    let stsc = atom("stsc", &[&long(&[0, 1, 1, 1, 1])]);
+    let sizes: Vec<u32> = frames.iter().map(|n| sizes[*n]).collect();
+    let stsz = atom("stsz", &[&long(&[0, 0, count]), &long(&sizes)]);
+    let offsets: Vec<u8> = frames.iter().flat_map(|n| (head.len() as u64 + places[*n]).to_be_bytes()).collect();
+    let co64 = atom("co64", &[&long(&[0, count]), &offsets]);
+    let stbl = atom("stbl", &[&stsd, &stts, &stsc, &stsz, &co64]);
+    let dinf = atom("dinf", &[&atom("dref", &[&long(&[0, 1]), &atom("url ", &[&long(&[1])])])]);
+    let vmhd = atom("vmhd", &[&long(&[1]), &short(&[0, 0, 0, 0])]);
+    let minf = atom("minf", &[&vmhd, &hdlr(b"dhlr", b"url "), &dinf, &stbl]);
+    let mdia = atom("mdia", &[&mdhd, &hdlr(b"mhlr", b"vide"), &minf]);
+    let moov = atom("moov", &[&mvhd, &atom("trak", &[&tkhd, &mdia])]);
+
+    let mut file = std::io::BufWriter::new(fs::File::create(output)?);
+    file.write_all(&head)?;
+    source.seek(SeekFrom::Start(data))?;
+    std::io::copy(&mut source.take(data_size), &mut file)?;
+    file.write_all(&moov)?;
+    file.flush()?;
+    Ok(())
 }
 
 /// Captions drawn for a film as it is composed: a picture only when what is on screen changes.
 pub struct CaptionPainter {
     captions: Captions,
-    canvas: Canvas2D,
+    surface: Surface,
 }
 
 /// What the captions show at a moment.
@@ -4305,7 +4685,7 @@ pub enum CaptionPicture<'a> {
 
 impl CaptionPainter {
     pub fn new(words: &[CaptionWord], options: &CaptionsOverlayOptions, layout: &CaptionLayout) -> Result<CaptionPainter> {
-        Ok(CaptionPainter { captions: plan_captions(words, options, layout)?, canvas: Canvas2D::new(options.width, options.height)? })
+        Ok(CaptionPainter { captions: plan_captions(words, options, layout)?, surface: new_surface(options.width, options.height)? })
     }
 
     /// Everything on screen between two moments, with times from the first one: equal for equal pictures. Where the
@@ -4317,35 +4697,30 @@ impl CaptionPainter {
         states.map(|s| json!([round_to(s.start - from, 4), round_to(s.end - from, 4), s.group.map(words), look.position, s.active, s.entrance])).collect()
     }
 
-    // The number of the state on screen at a moment.
-    fn state_at(&self, time: f64) -> usize {
-        self.captions.states.partition_point(|s| s.end <= time + 1e-6).min(self.captions.states.len() - 1)
-    }
-
     /// The captions at `time` seconds. `before`: the moment of the picture you have (None: you have none).
     pub fn at(&mut self, time: f64, before: Option<f64>) -> Result<CaptionPicture<'_>> {
-        let now = self.state_at(time);
+        let now = self.captions.state_at(time);
         if self.captions.states[now].group.is_none() {
             return Ok(CaptionPicture::Nothing);
         }
-        if before.is_some_and(|before| self.state_at(before) == now) {
+        if before.is_some_and(|before| self.captions.state_at(before) == now) {
             return Ok(CaptionPicture::Same);
         }
-        draw_caption_state(&mut self.canvas, &self.captions, &self.captions.states[now])?;
-        Ok(CaptionPicture::New(self.canvas.surface.peek_pixels().and_then(|pixels| pixels.bytes()).context("Could not read the captions.")?))
+        draw_caption_state(&mut self.surface, &self.captions, &self.captions.states[now])?;
+        Ok(CaptionPicture::New(self.surface.peek_pixels().and_then(|pixels| pixels.bytes()).context("Could not read the captions.")?))
     }
 }
 
 /// One picture of the captions at `time` seconds (to check a caption's look before rendering).
 pub fn caption_still(words: &[CaptionWord], output: &str, time: f64, options: &CaptionsOverlayOptions, layout: &CaptionLayout) -> Result<CaptionGroups> {
     let captions = plan_captions(words, options, layout)?;
-    let mut ctx = Canvas2D::new(options.width, options.height)?;
+    let mut surface = new_surface(options.width, options.height)?;
     // The moment's state, fully in (a still shows the caption, not its first frame).
-    let state = captions.states.iter().find(|s| s.start <= time && time < s.end && s.entrance == 3).or_else(|| captions.states.iter().rev().find(|s| s.start <= time));
+    let state = captions.states.iter().find(|s| s.start <= time && time < s.end && s.entrance == 1.0).or_else(|| captions.states.iter().rev().find(|s| s.start <= time));
     if let Some(state) = state {
-        draw_caption_state(&mut ctx, &captions, state)?;
+        draw_caption_state(&mut surface, &captions, state)?;
     }
-    save_canvas(&mut ctx.surface, output, 0)?;
+    save_canvas(&mut surface, output, 0)?;
     Ok(CaptionGroups { groups: captions.groups.len() })
 }
 

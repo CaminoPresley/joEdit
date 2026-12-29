@@ -1321,7 +1321,13 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
         rest.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
         rest.extend(audio_encoder(output));
     }
-    rest.extend(video_encoder(output, options.transparent, options.draft));
+    let mut encoder = video_encoder(output, options.transparent, options.draft);
+    if encoder.iter().any(|arg| arg == "prores_ks") && options.width.is_multiple_of(2) {
+        // The same picture in the same size for a quarter of the work; it takes only even widths. A thread holds about
+        // 60 MB in full HD, and more than 6 are hardly faster.
+        encoder = strings!["-c:v", "prores_aw", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-threads", "6"];
+    }
+    rest.extend(encoder);
     rest.push(output.to_string());
     args.extend(bt709(&rest));
     let (messages, stderr) = Messages::new()?;

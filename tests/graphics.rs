@@ -698,3 +698,146 @@ fn a_page_font_used_only_on_a_canvas_is_ready_on_the_first_frame() {
     ok(&["graphics", "still", &file("dom-font.html"), &file("font-dom.png"), "--time", "0", "--width", "400", "--height", "100"]);
     assert!(region_diff(&file("font-canvas.png"), &file("font-dom.png"), "400x100+0+0") < 0.001, "the first frame is not in Inter");
 }
+
+#[test]
+fn a_page_with_timers_transitions_and_dates_runs_on_the_virtual_clock() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    // Three boxes: moved by a transition that a timer starts at 0.5 s, by a clock that ticks every 0.1 s, and by an SVG
+    // animation. A fourth has the color of the seconds since the page began.
+    fs::write(
+        file("clock.html"),
+        r##"<!doctype html><html><body style="margin:0;background:#000">
+<style>div{position:absolute;left:0;width:20px;height:20px;background:#fff} #a{top:0;transition:transform 1s linear} #a.go{transform:translateX(200px)}</style>
+<div id="a"></div><div id="b" style="top:30px"></div>
+<svg width="320" height="20" style="position:absolute;top:60px;left:0"><rect width="20" height="20" fill="#fff"><animate attributeName="x" from="0" to="200" dur="2s" fill="freeze"/></rect></svg>
+<div id="d" style="top:90px"></div>
+<script>
+  const began = Date.now();
+  setTimeout(() => a.classList.add("go"), 500);
+  let ticks = 0; setInterval(() => { b.style.left = ++ticks * 10 + "px"; }, 100);
+  window.joedit.render = () => { d.style.left = (Date.now() - began) / 10 + "px"; };
+</script></body></html>"##,
+    )
+    .unwrap();
+    let size = ["--width", "320", "--height", "120"];
+    ok(&[&["graphics", "still", &file("clock.html"), &file("clock.png"), "--time", "1"], &size[..]].concat());
+    ok(&[&["graphics", "render", &file("clock.html"), &file("clock.mp4"), "--duration", "1.5", "--fps", "10"], &size[..]].concat());
+    frame_at(&file("clock.mp4"), 0.95, &file("clock-frame.png"));
+    for picture in ["clock.png", "clock-frame.png"] {
+        for (y, what) in [(10, "the transition"), (40, "the interval"), (70, "the SVG animation"), (100, "the date")] {
+            // Each box is at 100 px after one second (the last tick may be the one before).
+            assert!(mean(&file(picture), Some(&format!("6x6+107+{}", y - 3))) > 0.9, "{picture}: {what} is not at 100 px");
+            assert!(mean(&file(picture), Some(&format!("20x6+60+{}", y - 3))) < 0.1, "{picture}: {what} is behind");
+        }
+    }
+}
+
+#[test]
+fn a_page_that_stands_still_and_moves_again_keeps_every_frame() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    fs::write(
+        file("pause.html"),
+        r##"<!doctype html><html><body style="margin:0;background:#000"><script>
+window.joedit.render = (t) => { document.body.style.background = t < 1 ? "#f00" : "#00f"; };
+</script></body></html>"##,
+    )
+    .unwrap();
+    let result = ok_json(&["graphics", "render", &file("pause.html"), &file("pause.mp4"), "--duration", "2", "--fps", "10", "--width", "160", "--height", "90"]);
+    assert_eq!(result["frames"], 20);
+    for (time, red) in [(0.05, true), (0.85, true), (1.05, false), (1.85, false)] {
+        frame_at(&file("pause.mp4"), time, &file("pause.png"));
+        let color = rgba(&file("pause.png"), Some("1x1+80+45"));
+        assert_eq!(color[0] > 200 && color[2] < 60, red, "at {time} s: {color:?}");
+    }
+}
+
+// How far down the brightness of a picture lies on average, in pixels.
+fn middle_line(path: &str, width: usize) -> f64 {
+    let (mut sum, mut weight) = (0.0, 0.0);
+    for (i, pixel) in rgba(path, None).chunks(4).enumerate() {
+        let light = f64::from(pixel[0].saturating_sub(20));
+        sum += light * (i / width) as f64;
+        weight += light;
+    }
+    sum / weight
+}
+
+#[test]
+fn text_moves_by_less_than_a_pixel() {
+    // Text that sinks a quarter of a pixel each frame does so in every frame, not a whole pixel every fourth.
+    fs::write(
+        file("glide.mjs"),
+        r##"export default function draw(ctx, t, info) {
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, info.width, info.height);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 48px Inter"; ctx.fillText("Glide", 40, 80 + t);
+  info.text(ctx, "Glide", 40, 100 + t, { size: 48 });
+}"##,
+    )
+    .unwrap();
+    let mut before = None;
+    for quarter in 0..5 {
+        let out = file("glide.png");
+        ok(&["graphics", "canvas", &file("glide.mjs"), &out, "--time", &format!("{}", f64::from(quarter) * 0.25), "--width", "320", "--height", "200"]);
+        let now = middle_line(&out, 320);
+        if let Some(before) = before {
+            near(now - before, 0.25, 0.08);
+        }
+        before = Some(now);
+    }
+}
+
+#[test]
+fn see_through_edges_have_no_dark_rim() {
+    // White text with no shadow, see-through, over white: nothing may show.
+    fs::write(file("rim.mjs"), r##"export default function draw(ctx, t, info) { ctx.fillStyle = "#fff"; ctx.font = "bold 90px Inter"; ctx.fillText("Edges", 20, 120); }"##).unwrap();
+    for name in ["rim.webm", "rim.mov"] {
+        ok(&["graphics", "canvas", &file("rim.mjs"), &file(name), "--duration", "0.2", "--fps", "10", "--width", "320", "--height", "180", "--transparent"]);
+        let decoder: &[&str] = if name.ends_with("webm") { &["-c:v", "libvpx-vp9"] } else { &[] };
+        let input = file(name);
+        let over = [&["-f", "lavfi", "-i", "color=white:s=320x180:r=10:d=0.2"], decoder, &["-i", &input, "-filter_complex", "[0][1]overlay=format=rgb", "-frames:v", "1"]].concat();
+        run_ffmpeg(&[&over[..], &[&file("rim.png")]].concat());
+        let darkest = rgba(&file("rim.png"), None).chunks(4).map(|pixel| pixel[0]).min().unwrap();
+        assert!(darkest > 235, "{name}: a rim of {darkest} on white");
+    }
+}
+
+#[test]
+fn a_captions_movie_holds_each_picture_once_and_plays_in_full() {
+    let out = file("once.mov");
+    ok(&["graphics", "captions", &caption_words(), &out, "--style", "bold", "--width", "640", "--height", "360", "--fps", "29.97", "--duration", "20"]);
+    let probed = probe(&out).unwrap();
+    let video = probed.video().unwrap();
+    assert!(video.pix_fmt.as_deref().unwrap_or("").contains('a'), "not see-through: {:?}", video.pix_fmt);
+    near(probed.duration(), 20.0, 0.05);
+    // 20 s of pictures of about 10 KB each: 600 of them would be megabytes.
+    assert!(fs::metadata(&out).unwrap().len() < 1_500_000, "{} bytes", fs::metadata(&out).unwrap().len());
+    // A frame read by jumping to it is the caption's picture at that moment.
+    ok(&["graphics", "captions", &caption_words(), &file("once.png"), "--style", "bold", "--width", "640", "--height", "360", "--time", "0.5"]);
+    // (Both as they look over black: clear pixels have no color of their own.)
+    run_ffmpeg(&["-ss", "0.5", "-i", &out, "-frames:v", "1", "-vf", "format=rgba,premultiply=inplace=1", &file("once-frame.png")]);
+    run_ffmpeg(&["-i", &file("once.png"), "-vf", "format=rgba,premultiply=inplace=1", &file("once-still.png")]);
+    let difference = region_diff(&file("once-still.png"), &file("once-frame.png"), "640x360+0+0");
+    assert!(difference < 0.002, "the frame differs by {difference}");
+}
+
+#[test]
+fn right_to_left_captions_end_at_the_left() {
+    // The full stop of an Arabic caption is at its left end, and the first word at its right.
+    let words = file("rtl-words.json");
+    fs::write(&words, r#"{"words": [{"word": "مرحبا", "start": 0, "end": 0.5}, {"word": "بكم", "start": 0.5, "end": 1}, {"word": "جميعا.", "start": 1, "end": 1.5}]}"#).unwrap();
+    let colored = |time: &str, name: &str| {
+        ok(&["graphics", "captions", &words, &file(name), "--style", "bold", "--highlight", "#FF0000", "--color", "#0000FF", "--time", time]);
+        let pixels = rgba(&file(name), None);
+        let red = pixels.chunks(4).enumerate().filter(|(_, p)| p[3] > 200 && p[0] > 200 && p[2] < 80).map(|(i, _)| i % 1920);
+        let blue = pixels.chunks(4).enumerate().filter(|(_, p)| p[3] > 200 && p[2] > 200 && p[0] < 80).map(|(i, _)| i % 1920);
+        (red.clone().min().unwrap(), red.max().unwrap(), blue.clone().min().unwrap(), blue.max().unwrap())
+    };
+    let (first, _, _, others) = colored("0.3", "rtl-first.png");
+    assert!(first > others, "the first word is not at the right");
+    let (_, last, others, _) = colored("1.3", "rtl-last.png");
+    assert!(last < others, "the last word is not at the left");
+}
