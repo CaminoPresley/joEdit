@@ -677,6 +677,11 @@ fn points_between() -> [[f32; TAPS]; 3] {
     })
 }
 
+// The highest of these values, up or down. (Compared as whole numbers, which sort the same and take far less time.)
+fn highest(values: &[f32]) -> f32 {
+    f32::from_bits(values.iter().fold(0, |most, v| most.max(v.abs().to_bits())))
+}
+
 /// Finds the true peak at every sample (the loudest channel's), block by block.
 struct PeakFinder {
     points: [[f32; TAPS]; 3],
@@ -699,14 +704,18 @@ impl PeakFinder {
         self.peaks.resize(frames, 0.0);
         for (c, channel) in self.channels.iter_mut().enumerate() {
             channel.extend(block.chunks_exact(count).map(|frame| frame[c]));
-            let tops: Vec<f32> = channel.chunks(GROUP).map(|group| group.iter().fold(0.0f32, |most, v| most.max(v.abs()))).collect();
+            // How sharply the wave turns in each group.
+            let turns: Vec<f32> = channel.windows(3).map(|v| v[0] - 2.0 * v[1] + v[2]).collect();
+            let bends: Vec<f32> = turns.chunks(GROUP).map(highest).collect();
             for (group, peaks) in self.peaks.chunks_mut(GROUP).enumerate() {
                 let near = &channel[group * GROUP..];
                 for (peak, v) in peaks.iter_mut().zip(&near[AHEAD - 1..]) {
                     *peak = peak.max(v.abs());
                 }
-                // Between samples a wave can stand up to 2.36 times as high as at the samples around it.
-                if tops[group..].iter().take(3).fold(0.0f32, |most, top| most.max(*top)) * 2.36 <= over {
+                // Between two samples the wave passes the higher one by at most 0.43 of its sharpest turn around them.
+                let top = highest(&near[AHEAD - 1..AHEAD + peaks.len()]);
+                let bend = bends[group..].iter().take(3).fold(0.0f32, |most, bend| most.max(*bend));
+                if top + 0.43 * bend <= over {
                     continue;
                 }
                 for taps in &self.points {
