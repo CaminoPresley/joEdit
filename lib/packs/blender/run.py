@@ -51,7 +51,7 @@ def run_script():
     scope = {name: getattr(kit, name) for name in dir(kit) if not name.startswith("_")}
     scope.update({"bpy": bpy, "kit": kit, "__name__": "__main__", "__file__": script})
     # The script's print() output goes to a file that joEdit shows (Blender's own log is not shown).
-    with open(settings["printed"], "w", encoding="utf8") as printed, contextlib.redirect_stdout(printed):
+    with open(settings["printed"], "w", encoding="utf8") as printed, contextlib.redirect_stdout(printed), kit.noticing_samples() as chosen:
         try:
             exec(compile(open(script, encoding="utf-8-sig").read(), script, "exec"), scope)
         except Exception as error:
@@ -85,6 +85,7 @@ def run_script():
         if untouched and all(alive(light) for light in default_lights) and not any(kit._is_stage(o) for o in scene.objects):
             with contextlib.suppress(ValueError):
                 kit.rig("soft_product")
+    kit.spend_samples(chosen)
     if scene.rigidbody_world or any(m.type == "CLOTH" for o in scene.objects for m in o.modifiers):
         with contextlib.suppress(RuntimeError):
             bpy.ops.ptcache.bake_all(bake=True)  # falling and folding, worked out before the first frame
@@ -332,10 +333,11 @@ def make_passes(frames, wanted):
 
 
 def is_black(path):
-    """True if a finished picture shows nothing at all: every pixel (nearly) black."""
+    """True if a finished picture shows nothing at all: every pixel (nearly) black, or see-through where that is asked for."""
     import OpenImageIO as oiio
 
-    return oiio.ImageBuf(path).get_pixels(oiio.FLOAT)[..., :3].max() < 0.02
+    pixels = oiio.ImageBuf(path).get_pixels(oiio.FLOAT)
+    return (pixels if scene.render.film_transparent else pixels[..., :3]).max() < 0.02
 
 
 def check(result):
@@ -426,9 +428,12 @@ try:
     result["scene"] = kit.look_over()
 except Exception as error:  # a report that fails must not stop the render
     result["scene"] = {"faults": [], "note": f"the placement report failed: {error}"}
-if settings["engine"] == "cycles":
-    result["device"] = kit.device
-    result["samples"] = scene.cycles.samples
+# What really renders: a script may have chosen another engine, or the processor.
+if scene.render.engine == "CYCLES":
+    result["engine"], result["samples"] = "cycles", scene.cycles.samples
+    result["device"] = kit.device if scene.cycles.device == "GPU" else "CPU"
+elif "EEVEE" in scene.render.engine:
+    result["engine"], result["samples"] = "eevee", scene.eevee.taa_render_samples
 if kit.used_assets:
     result["assets"] = kit.used_assets
 if settings.get("check"):

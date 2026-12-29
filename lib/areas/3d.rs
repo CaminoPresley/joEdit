@@ -303,6 +303,15 @@ fn plan(options: &RenderOptions, still: bool) -> Result<Plan> {
 // Run a scene script in Blender, which writes its pictures into <folder>/frames. Answers what it found out (the
 // placement report, the device, seconds a frame ...) and what the script printed.
 fn run_blender(script: &str, folder: &Path, options: &RenderOptions, plan: &Plan, still: f64, view: &str, job: Job) -> Result<(Value, String)> {
+    // One Blender at a time, also when an agent asks for several shots at once: each fills the graphics memory, and
+    // together they would swap for minutes. The lock goes when this ends, however it ends. (Taken first: the forecast
+    // of `check` counts from here, without the wait.)
+    std::fs::create_dir_all(&*PACK_ENVIRONMENTS)?;
+    let turn = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(PACK_ENVIRONMENTS.join("blender.lock"))?;
+    if turn.try_lock().is_err() {
+        job_progress("3d: waiting for another 3D render to finish");
+        turn.lock()?;
+    }
     let settings = folder.join("settings.json");
     let frame_folder = folder.join("frames");
     let printed_file = folder.join("printed.txt");
@@ -325,16 +334,9 @@ fn run_blender(script: &str, folder: &Path, options: &RenderOptions, plan: &Plan
     let mut command = std::process::Command::new(find_blender()?);
     command.args(["-b", "--factory-startup", "--python-exit-code", "1", "--python"]).arg(&run_py).arg("--").arg(&settings).stdin(std::process::Stdio::null());
     // An NVIDIA card follows twice as many light paths at once: the same picture in 4% less time, for 0.4 GB.
-    if hardware().cards > 0 && hardware().vram_gb >= 7.5 && std::env::var_os("CYCLES_CONCURRENT_STATES_FACTOR").is_none() {
+    // (Of several cards only the first one's memory is known.)
+    if hardware().cards == 1 && hardware().vram_gb >= 7.5 && std::env::var_os("CYCLES_CONCURRENT_STATES_FACTOR").is_none() {
         command.env("CYCLES_CONCURRENT_STATES_FACTOR", "2");
-    }
-    // One Blender at a time, also when an agent asks for several shots at once: each fills the graphics memory, and
-    // together they would swap for minutes. The lock goes when this ends, however it ends.
-    std::fs::create_dir_all(&*PACK_ENVIRONMENTS)?;
-    let turn = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(PACK_ENVIRONMENTS.join("blender.lock"))?;
-    if turn.try_lock().is_err() {
-        job_progress("3d: waiting for another 3D render to finish");
-        turn.lock()?;
     }
     // Meanwhile: letters for the script, and a background job says which frame it is at (counted as they appear).
     let done = std::sync::atomic::AtomicBool::new(false);
@@ -389,7 +391,7 @@ fn pass_file(output: &str, pass: &str, still: bool) -> String {
 
 // Put what Blender found out into an answer: the report, the credits of the assets, what was printed.
 fn tell(result: &mut Answer, found: &Value, printed: &str) {
-    for key in ["device", "samples", "secondsPerFrame", "secondsToRenderAll", "depthMeters", "scene"] {
+    for key in ["engine", "device", "samples", "secondsPerFrame", "secondsToRenderAll", "depthMeters", "scene"] {
         if let Some(value) = found.get(key) {
             result.insert(key.into(), value.clone());
         }

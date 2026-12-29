@@ -954,20 +954,21 @@ def surface(name, color=None, scale=1.0, rough=None):
     grain = look.get("grain", 0.06) * scale
     pattern = look.get("pattern")
     where = nodes.new("ShaderNodeTexCoord").outputs["Object"]
-    if pattern in ("marble", "wood", "planks", "cloudy"):
+    if pattern:
         # Every thing is cut from another place of the slab or trunk, so four table legs are not four copies.
         where = _moved(nodes, links, where, nodes.new("ShaderNodeObjectInfo").outputs["Random"])
-    if pattern in ("brushed", "weave"):
-        where = _along_the_face(nodes, links, where)
     gaps = None
     if pattern == "planks":
         where, gaps = _planks(nodes, links, where, scale)
     fine = where
-    if pattern in ("wood", "planks", "brushed"):
-        where = _stretched(nodes, links, where, (1, 1, 0.01) if pattern == "brushed" else (1, 0.06, 1))
+    if pattern in ("wood", "planks"):
+        where = _stretched(nodes, links, where, (1, 0.06, 1))
     if pattern == "brushed":
-        grain = 0.0015 * scale
-    texture = _noise(nodes, links, where, 1 / grain, detail=8 if pattern else 4, distortion={"marble": 1.6, "wood": 0.6, "planks": 0.6}.get(pattern, 0))
+        # Brushed upwards on the sides, and to the back on top.
+        up, back = (_noise(nodes, links, _stretched(nodes, links, where, way), 1 / (0.0015 * scale), detail=4) for way in ((1, 1, 0.01), (1, 0.01, 1)))
+        texture = _by_face(nodes, links, up, up, back)
+    else:
+        texture = _noise(nodes, links, where, 1 / grain, detail=8 if pattern else 4, distortion={"marble": 1.6, "wood": 0.6, "planks": 0.6}.get(pattern, 0))
     links.new(_ramp(nodes, links, texture, ((0.3, (low,) * 3), (0.7, (high,) * 3))), shader.inputs["Roughness"])
     if look.get("dark"):
         light, dark = hex_color(base)[:3], hex_color(look["dark"])[:3]
@@ -1001,9 +1002,10 @@ def surface(name, color=None, scale=1.0, rough=None):
             height = fibres
         elif not pattern or pattern == "cloudy":
             height = _noise(nodes, links, where, 4 / grain, detail=6)
-        _bump(nodes, links, shader, height, look["bump"] * scale)
-        if gaps:
-            _bump(nodes, links, shader, gaps[1], 0.0012 * scale)
+        depth = look["bump"]
+        if gaps:  # one bump for both: each one costs the whole pattern twice more
+            height, depth = _math(nodes, links, "ADD", gaps[1], _math(nodes, links, "MULTIPLY", height, depth / 0.0012)), 0.0012
+        _bump(nodes, links, shader, height, depth * scale)
     return mat
 
 
@@ -1045,23 +1047,20 @@ def _moved(nodes, links, where, amount):
     return far.outputs[0]
 
 
-def _along_the_face(nodes, links, where):
-    """The place on a surface as (across, 0, up) whichever way it faces, so brushing and weaving run along it: on top of
-    a thing up is towards the back, on its sides across is."""
-    parts_, faces = nodes.new("ShaderNodeSeparateXYZ"), nodes.new("ShaderNodeSeparateXYZ")
-    links.new(where, parts_.inputs[0])
-    links.new(nodes.new("ShaderNodeTexCoord").outputs["Normal"], faces.inputs[0])
-    square = [_math(nodes, links, "MULTIPLY", faces.outputs[i], faces.outputs[i]) for i in range(3)]
-    level, sideways = _math(nodes, links, "GREATER_THAN", square[2], 0.6), _math(nodes, links, "GREATER_THAN", square[0], 0.6)
-
-    def either(which, yes, no):
-        return _math(nodes, links, "ADD", _math(nodes, links, "MULTIPLY", yes, which), _math(nodes, links, "MULTIPLY", no, _math(nodes, links, "SUBTRACT", 1.0, which)))
-
-    x, y, z = parts_.outputs
-    flat = nodes.new("ShaderNodeCombineXYZ")
-    links.new(either(sideways, y, x), flat.inputs[0])
-    links.new(either(level, y, z), flat.inputs[2])
-    return flat.outputs[0]
+def _by_face(nodes, links, along_x, along_y, along_z):
+    """Three patterns, each for the faces that look along one axis. In between they blend, so a round thing has no seams."""
+    size = nodes.new("ShaderNodeTexCoord").outputs["Normal"]
+    for _ in range(2):  # to the fourth power: a face shows its own pattern alone until it is well turned away
+        size = _shaded(nodes, links, size, size)
+    total, share, parts_ = nodes.new("ShaderNodeVectorMath"), nodes.new("ShaderNodeVectorMath"), nodes.new("ShaderNodeSeparateXYZ")
+    total.operation, share.operation = "DOT_PRODUCT", "DIVIDE"
+    links.new(size, total.inputs[0])
+    total.inputs[1].default_value = (1, 1, 1)
+    links.new(size, share.inputs[0])
+    links.new(total.outputs["Value"], share.inputs[1])
+    links.new(share.outputs[0], parts_.inputs[0])
+    x, y, z = (_math(nodes, links, "MULTIPLY", pattern, part) for pattern, part in zip((along_x, along_y, along_z), parts_.outputs))
+    return _math(nodes, links, "ADD", _math(nodes, links, "ADD", x, y), z)
 
 
 def _planks(nodes, links, where, scale):
@@ -1104,18 +1103,16 @@ def _noise(nodes, links, where, scale, detail=4, distortion=0.0):
 
 
 def _weave(nodes, links, where, scale):
+    """Threads across and up every face."""
     waves = []
-    for direction in ("X", "Z"):
+    for direction in ("X", "Y", "Z"):
         wave = nodes.new("ShaderNodeTexWave")
         wave.bands_direction = direction
         wave.inputs["Scale"].default_value = scale / 3
         links.new(where, wave.inputs["Vector"])
         waves.append(wave.outputs[1])
-    both = nodes.new("ShaderNodeMath")
-    both.operation = "MULTIPLY"
-    links.new(waves[0], both.inputs[0])
-    links.new(waves[1], both.inputs[1])
-    return both.outputs[0]
+    x, y, z = waves
+    return _by_face(nodes, links, *(_math(nodes, links, "MULTIPLY", a, b) for a, b in ((y, z), (x, z), (x, y))))
 
 
 def _ramp(nodes, links, value, stops):
@@ -1135,8 +1132,6 @@ def _bump(nodes, links, shader, height, depth):
     bump.inputs["Strength"].default_value = 1.0
     bump.inputs["Distance"].default_value = depth
     links.new(height, bump.inputs["Height"])
-    if shader.inputs["Normal"].is_linked:  # on top of the bumps it has
-        links.new(shader.inputs["Normal"].links[0].from_socket, bump.inputs["Normal"])
     links.new(bump.outputs["Normal"], shader.inputs["Normal"])
 
 
@@ -2528,6 +2523,7 @@ def setup(settings):
 
 device = "CPU"  # what Cycles renders on, for joEdit's answer
 _own_samples = None  # joEdit's own choice of samples; None when --samples or --draft chose
+_dark = False  # the light is a dark studio's
 
 
 def cycles_quality(samples):
@@ -2554,13 +2550,36 @@ def cycles_quality(samples):
 
 
 def dark_studio(dark=True):
+    """Say that the light is a dark studio's (see spend_samples)."""
+    global _dark
+    _dark = dark
+
+
+@contextlib.contextmanager
+def noticing_samples():
+    """Collects which sampling settings of Cycles are set meanwhile, also to the value they have."""
+    kind, chosen = type(bpy.context.scene.cycles), set()
+    set_plainly = kind.__setattr__
+
+    def notice(cycles, name, value):
+        set_plainly(cycles, name, value)
+        if name in ("samples", "use_adaptive_sampling", "adaptive_min_samples", "adaptive_threshold"):
+            chosen.add(name)
+
+    kind.__setattr__ = notice
+    try:
+        yield chosen
+    finally:
+        del kind.__setattr__
+
+
+def spend_samples(chosen):
     """Samples where the light is: most of a dark studio is clean after 16 samples, and its bright edges get a quarter
     more than usual. The same quality in 15% less time. Rooms and daylight need the usual minimum: their soft bounced
-    light would come out too dark. Samples that --samples or the script chose are kept."""
-    cycles = bpy.context.scene.cycles
-    usual, more = (_own_samples or 0, 0), (round((_own_samples or 0) * 1.25), 16)
-    if _own_samples and (cycles.samples, cycles.adaptive_min_samples) in (usual, more):
-        cycles.samples, cycles.adaptive_min_samples = more if dark else usual
+    light would come out too dark. chosen: what the script set itself; then, or with --samples, nothing is changed."""
+    if _dark and _own_samples and not chosen:
+        cycles = bpy.context.scene.cycles
+        cycles.samples, cycles.adaptive_min_samples = round(_own_samples * 1.25), 16
 
 
 def _use_gpu():
