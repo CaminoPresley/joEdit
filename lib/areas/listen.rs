@@ -387,8 +387,8 @@ struct HeardBeats {
 // where loudness alone says little.
 fn heard_beats(input: &str) -> Result<HeardBeats> {
     const FRAME: usize = 441; // samples between measurements at 22050 a second: 50 a second
-    const PART: usize = 1500; // frames the model hears at once: 30 s
-    const EDGE: usize = 6; // frames at a part's ends that the neighbouring part hears better
+    const PART: usize = 1000; // frames the model hears at once: 20 s (30 s takes half as much memory again, for the same beats)
+    const EDGE: usize = 50; // frames at a part's ends that the neighbouring part hears better
     let model = onnx_model("beats", "beat_this_small0.onnx")?;
     let filters = mel_filter_bank(513, 128, 30.0, 11000.0, 22050.0, false);
     let window = hann_window(1024);
@@ -412,6 +412,8 @@ fn heard_beats(input: &str) -> Result<HeardBeats> {
         sound.drain(..(PART - 2 * EDGE) * FRAME);
         first += PART - 2 * EDGE;
     }
+    drop(model);
+    forget_model("beats", "beats"); // small, but it keeps a gigabyte to work in
     // A beat is where the number is over 0 and the highest within 60 ms.
     let peaks = |values: &[f32]| -> Vec<f64> {
         let mut found: Vec<usize> = Vec::new();
@@ -461,8 +463,7 @@ fn steady_grid(beats: &[f64]) -> Option<(Vec<f64>, f64)> {
 pub fn beats(input: &str, beats_per_bar: u32) -> Result<Beats> {
     if is_model_installed("beats") {
         let HeardBeats { beats: heard, bars, down, sure } = heard_beats(input)?;
-        // (250 beats a minute and more is no tempo: the model lost count)
-        if !heard.is_empty() && beat_length(&heard) > 0.24 {
+        if !heard.is_empty() {
             let steady = steady_grid(&heard);
             let (times, length) = steady.clone().unwrap_or_else(|| (heard.clone(), beat_length(&heard)));
             let mut downbeats: Vec<f64> = if beats_per_bar == 0 {
@@ -2777,20 +2778,22 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
     let wave_file = file_in(&folder, "wave.png");
     let window = window.unwrap_or((duration / 600.0).max(2.0));
     let clap = is_model_installed("sounds");
-    // The picture, the numbers and the beat are made while the sounds model names the stretches.
-    let (drawn, level, beat, stretches) = std::thread::scope(|all| {
+    // The picture and the loudness are made while the sounds model names the stretches.
+    let (drawn, level, stretches) = std::thread::scope(|all| {
         let drawn = all.spawn(|| wave(input, &wave_file, 1200, 240));
         let level = all.spawn(|| loudness(input));
-        let beat = all.spawn(|| beats(input, 0));
         let stretches = silences(input, -35.0, 0.5).and_then(|quiet| Ok((hear_windows(input, heard_end, window, &quiet.silences, clap)?, quiet.silences)));
-        (drawn.join().expect("wave"), level.join().expect("loudness"), beat.join().expect("beats"), stretches)
+        (drawn.join().expect("wave"), level.join().expect("loudness"), stretches)
     });
     drawn?;
-    forget_model("sounds", "sounds"); // the memory is for the speech model now
+    forget_model("sounds", "sounds"); // the memory is for the next models
     let (level, (mut heard, quiet)) = (level?, stretches?);
     let mut out = json!({ "file": input, "folder": folder, "duration": round(duration), "wave": wave_file, "loudness": level, "silences": quiet });
     // The beat: every beat time only while the list stays short. The beat tracker carries the pulse on through
     // silence: beats there are left out.
+    // (Where the sounds model hears no music, the beat model is not needed: a pulse in the loudness is found without.)
+    let music = !clap || heard.iter().any(|piece| piece.kind == "music");
+    let beat = if music { beats(input, 0) } else { pulse_beats(input, 4) };
     out["beats"] = match beat {
         Err(error) => json!({ "note": error.to_string() }),
         Ok(mut beat) => {
