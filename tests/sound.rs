@@ -888,6 +888,12 @@ fn lengthen_fills_a_long_clip_without_a_gap() {
     let loudness: Vec<f64> = audio[..16000 * 169 / 10].chunks(1600).map(|c| (c.iter().map(|v| f64::from(v * v)).sum::<f64>() / c.len() as f64).sqrt()).collect();
     let average = loudness.iter().sum::<f64>() / loudness.len() as f64;
     assert!(loudness.iter().all(|l| (l / average - 1.0).abs() < 0.25), "{loudness:?}");
+    // A steady tone does not cancel itself where the repeats meet.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=442:r=48000:d=1", &file("hum1.wav")]);
+    sound::lengthen(&file("hum1.wav"), &file("hum4.wav"), 4.0).unwrap();
+    let hum = joedit::areas::listen::mono_samples(&file("hum4.wav"), 16000, 0.0, None).unwrap();
+    let levels: Vec<f64> = hum[..16000 * 39 / 10].chunks(320).map(|c| 10.0 * (c.iter().map(|v| f64::from(v * v)).sum::<f64>() / c.len() as f64).log10()).collect();
+    assert!(levels.iter().all(|level| (level - levels[5]).abs() < 1.0), "{levels:?}");
     // Shorter than the sound: only cut.
     sound::lengthen(&file("noise5.wav"), &file("noise3.wav"), 3.0).unwrap();
     near(duration(&file("noise3.wav")), 3.0, 0.01);

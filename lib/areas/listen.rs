@@ -2081,6 +2081,14 @@ struct Whisper {
     max_length: usize, // most tokens in one pass
 }
 
+/// Whether `transcribe` can run here with this size of the model; the error names what to install.
+pub fn require_whisper(size: &str) -> Result<()> {
+    if let Some((_, name)) = WHISPER_MODELS.iter().find(|(s, _)| *s == size) {
+        require_model(name)?;
+    }
+    require_add_on("onnxruntime").map(|_| ())
+}
+
 // Load a Whisper size once per run.
 fn whisper(size: &str) -> Result<Arc<Whisper>> {
     let Some((_, name)) = WHISPER_MODELS.iter().find(|(s, _)| *s == size) else {

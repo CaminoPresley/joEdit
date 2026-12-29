@@ -2105,6 +2105,25 @@ fn a_sound_or_picture_that_starts_late_in_its_file_starts_late_in_the_film() {
     }
 }
 
+// Slower than half speed a beat is heard once, sharp and in its place, not smeared; and a scene can be very short.
+#[test]
+fn beats_stay_sharp_in_slow_motion() {
+    let dir = folder("movie-slow-sound", &[]);
+    let beats = "aevalsrc='0.8*sin(2*PI*1000*t)*lt(mod(t,0.5),0.03)*gte(t,0.4)':s=48000:d=2";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=white:s=64x64:r=10:d=2", "-f", "lavfi", "-i", beats, "-c:a", "pcm_s16le", &at(&dir, "beats.mov")]);
+    let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "master": "none", "scenes": [
+        { "video": "beats.mov", "speed": 0.2, "duration": 9 },
+        { "video": "beats.mov", "speed": 0.1, "duration": 0.1 },
+        { "video": "beats.mov", "from": 0.4, "duration": 1 }
+    ] }));
+    let sound = at(&dir, "out.wav");
+    ok(&["movie", "render", &movie, &sound]);
+    for beat in [2.5, 5.0, 7.5, 9.2] {
+        let (before, on, after) = (level(&sound, beat - 0.3, beat - 0.02), level(&sound, beat, beat + 0.03), level(&sound, beat + 0.17, beat + 0.45));
+        assert!(before < -50.0 && on > -20.0 && after < -50.0, "at {beat}: {before}, {on}, {after}");
+    }
+}
+
 // A .ts or .mpg whose picture starts after its sound: ffmpeg's times then begin with the picture, wherever it was sent to.
 #[test]
 fn a_late_picture_in_a_ts_or_mpg_shows_the_frame_that_is_due() {

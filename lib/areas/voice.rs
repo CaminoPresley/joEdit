@@ -839,6 +839,15 @@ fn kokoro_here() -> bool {
     is_model_installed("kokoro") && require_add_on("onnxruntime").is_ok()
 }
 
+/// Whether the voice this text would be spoken with is installed here; the error names what to install.
+pub fn require_voice(text: &str, options: &SpeakOptions) -> Result<()> {
+    match choose_engine(text, options)?.0 {
+        "kokoro" => require_model("kokoro").and_then(|_| require_add_on("onnxruntime")).map(|_| ()),
+        "expressive" => require_audio_model("expressive").map(|_| ()),
+        _ => Ok(()), // macOS' own
+    }
+}
+
 /// Can `speak` run here: { installed, engine (the best one here), install, expressive, secondsPerItem (its last line) }.
 pub fn can_generate() -> Value {
     let expressive = require_audio_model("expressive").is_ok();

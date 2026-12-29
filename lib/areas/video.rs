@@ -615,10 +615,10 @@ fn bare_sound(input: &str, file: &str, filter: &str, [channels, rate]: [u32; 2],
     Ok(())
 }
 
-// Sound (48 kHz, its channels in turn) at a slower speed and the same pitch. Where it jumps up or down (a beat, a clap, a
-// word), it plays as it is, at its exact place; what lies between two jumps is stretched by going back a little again and
-// again, each time to where the wave goes on alike.
-fn slow_sound(samples: &[f32], channels: usize, speed: f64, mut write: impl FnMut(f32) -> std::io::Result<()>) -> Result<()> {
+/// Sound (48 kHz, its channels in turn) at a slower speed and the same pitch. Where it jumps up or down (a beat, a clap, a
+/// word), it plays as it is, at its exact place; what lies between two jumps is stretched by going back a little again and
+/// again, each time to where the wave goes on alike.
+pub fn slow_sound(samples: &[f32], channels: usize, speed: f64, mut write: impl FnMut(f32) -> std::io::Result<()>) -> Result<()> {
     let mono: Vec<f32> = samples.chunks_exact(channels).map(|moment| moment.iter().sum::<f32>() / channels as f32).collect();
     let alike = |a: usize, b: usize, length: usize, step: usize| -> f32 {
         let (mut both, mut one, mut other) = (0.0, 1e-9, 1e-9);
