@@ -20,7 +20,7 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
+use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -329,6 +329,36 @@ pub fn spawn_safely(command: &mut Process) -> std::io::Result<Child> {
         // joEdit is being stopped (see stop_now): it starts nothing new, or that would run on without it.
         drop(one_at_a_time);
         sleep_ms(1000);
+    }
+}
+
+/// Start ffmpeg with a pipe for raw frames, into it or out of it (see `spawn_safely`). The command is used up, so this
+/// program keeps no copy of ffmpeg's end open. On Windows the pipe holds 1 MB, not the usual 64 KB: 240 frames of 4K
+/// came through in 2.5 s instead of 5.1.
+pub fn spawn_with_frames(mut command: Process, into: bool) -> std::io::Result<(Child, fs::File)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        let (mut reader, mut writer) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if unsafe { windows_sys::Win32::System::Pipes::CreatePipe(&mut reader, &mut writer, std::ptr::null(), 1 << 20) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let (reader, writer) = unsafe { (OwnedHandle::from_raw_handle(reader), OwnedHandle::from_raw_handle(writer)) };
+        let ours = if into {
+            command.stdin(reader);
+            writer
+        } else {
+            command.stdout(writer);
+            reader
+        };
+        Ok((spawn_safely(&mut command)?, fs::File::from(ours)))
+    }
+    #[cfg(unix)]
+    {
+        if into { command.stdin(Stdio::piped()) } else { command.stdout(Stdio::piped()) };
+        let mut child = spawn_safely(&mut command)?;
+        let ours: Option<std::os::fd::OwnedFd> = if into { child.stdin.take().map(Into::into) } else { child.stdout.take().map(Into::into) };
+        Ok((child, fs::File::from(ours.ok_or_else(|| std::io::Error::other("no pipe"))?)))
     }
 }
 
@@ -1187,7 +1217,7 @@ pub struct FrameOptions {
 /// Stopping early (dropping the reader) stops ffmpeg too.
 pub struct FrameReader {
     child: Child,
-    stdout: ChildStdout,
+    stdout: fs::File,
     messages: Messages,
     pub width: u32,
     pub height: u32,
@@ -1283,9 +1313,8 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     args.extend(strings!["-f", "rawvideo", "-"]);
     let (messages, stderr) = Messages::new()?;
     let mut command = Process::new(FFMPEG.as_str());
-    command.args(reading_alpha(&args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
-    let mut child = spawn_safely(&mut command).map_err(|error| not_installed("ffmpeg", error))?;
-    let stdout = child.stdout.take().context("ffmpeg gave no output")?;
+    command.args(reading_alpha(&args)).stdin(Stdio::null()).stderr(stderr);
+    let (child, stdout) = spawn_with_frames(command, false).map_err(|error| not_installed("ffmpeg", error))?;
     let limit = options.count.filter(|c| *c != 0).map(u64::from);
     let area = width as usize * height as usize;
     let size = if options.yuv { area * 3 / 2 } else { area * 4 };
@@ -1431,7 +1460,7 @@ pub struct VideoOptions {
 /// Writes RGBA frames into a video: `write(pixels)` for every frame, then `finish()`.
 pub struct VideoWriter {
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin: Option<fs::File>,
     messages: Messages,
 }
 
@@ -1459,10 +1488,9 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
     args.extend(bt709(&rest));
     let (messages, stderr) = Messages::new()?;
     let mut command = Process::new(FFMPEG.as_str());
-    command.args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(stderr);
-    let mut child = spawn_safely(&mut command).map_err(|error| not_installed("ffmpeg", error))?;
-    let stdin = child.stdin.take();
-    Ok(VideoWriter { child, stdin, messages })
+    command.args(&args).stdout(Stdio::null()).stderr(stderr);
+    let (child, stdin) = spawn_with_frames(command, true).map_err(|error| not_installed("ffmpeg", error))?;
+    Ok(VideoWriter { child, stdin: Some(stdin), messages })
 }
 
 impl VideoWriter {

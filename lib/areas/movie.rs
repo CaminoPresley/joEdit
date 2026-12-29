@@ -1542,21 +1542,16 @@ struct Running {
 
 impl Running {
     // Start ffmpeg; feed: frames go into it (else they come out of it).
-    fn start(args: &[String], cwd: Option<&str>, feed: bool) -> Result<Running> {
+    fn start(args: &[String], cwd: Option<&str>, feed: bool) -> Result<(Running, std::fs::File)> {
         let (messages, stderr) = Messages::new()?;
         let mut command = std::process::Command::new(FFMPEG.as_str());
         command.args(reading_alpha(args)).stderr(stderr);
-        if feed {
-            command.stdin(Stdio::piped()).stdout(Stdio::null());
-        } else {
-            command.stdin(Stdio::null()).stdout(Stdio::piped());
-        }
+        if feed { command.stdout(Stdio::null()) } else { command.stdin(Stdio::null()) };
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        // Started with shared's spawn_safely (one at a time), so no other program inherits this pipe and keeps it open.
-        let child = spawn_safely(&mut command).with_context(|| format!("Could not start ffmpeg. Run: {CLI} doctor"))?;
-        Ok(Running { child, messages })
+        let (child, pipe) = spawn_with_frames(command, feed).with_context(|| format!("Could not start ffmpeg. Run: {CLI} doctor"))?;
+        Ok((Running { child, messages }, pipe))
     }
 
     // Wait for ffmpeg to end; its messages say what went wrong.
@@ -1578,8 +1573,7 @@ impl Running {
 // are filled again (no new memory per frame). A failure is sent as the last item.
 fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, frames: mpsc::SyncSender<Result<Vec<u8>>>, spare: mpsc::Receiver<Vec<u8>>) {
     let result = (|| -> Result<()> {
-        let mut running = Running::start(args, cwd, false)?;
-        let mut stdout = running.child.stdout.take().context("ffmpeg gave no frames")?;
+        let (running, mut stdout) = Running::start(args, cwd, false)?;
         for _ in 0..count {
             let mut buffer = spare.try_recv().unwrap_or_else(|_| vec![0u8; bytes]);
             match stdout.read_exact(&mut buffer) {
@@ -1606,8 +1600,7 @@ fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, fra
 // Encode `count` frames as they arrive; each buffer goes back through `spare` once written.
 // failed: the frames stopped coming because drawing them failed (the half-made file is not wanted).
 fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>, failed: &AtomicBool) -> Result<()> {
-    let mut running = Running::start(args, None, true)?;
-    let mut stdin = running.child.stdin.take().context("ffmpeg takes no frames")?;
+    let (running, mut stdin) = Running::start(args, None, true)?;
     let mut written = 0;
     let mut stopped = false;
     for buffer in frames.iter() {
