@@ -2372,6 +2372,7 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
             make_sound(&sound, sound_words, seconds, options.seed)?;
         }
         let result = run_pack("videogen", &args)?;
+        result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).for_each(warn);
         let number = |name: &str| result[name].as_f64().unwrap_or(0.0);
         let (rendered_width, rendered_height, fps) = (number("width"), number("height"), number("fps"));
         let mut clip = file_in(folder, "raw.mp4");

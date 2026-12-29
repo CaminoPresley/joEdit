@@ -11,7 +11,7 @@
 #
 # This file knows how a clip is made; the engine runs the models: wan_mlx.py on Apple Silicon, wan_torch.py on NVIDIA.
 # An engine has words(prompt), encode(model, pictures), network(model, part) and decode(model, latents), all with numpy
-# arrays, channels last. The same seed gives the same noise on both.
+# arrays, channels last, and rest(), which leaves the card. The same seed gives the same noise on both.
 # Longer clips are made in pieces of up to 5 seconds: each piece starts from the last frame of the one before.
 import argparse
 import hashlib
@@ -210,6 +210,16 @@ def picture(path, width, height):
 
 
 def make(models, args, progress):
+    try:
+        result = make_clip(models, args, progress)
+    finally:  # however it ended: finished, stopped or failed
+        models["engine"].rest()
+    if result["model"] == "wan-5b" and not os.path.exists(TINY_FILE):
+        result["warnings"] = ["The small video decoder is missing (this pack was installed before joEdit 4.1), so the clip took longer. Get it with: joedit install videogen"]
+    return result
+
+
+def make_clip(models, args, progress):
     import numpy
     from PIL import Image
 
