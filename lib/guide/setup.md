@@ -42,7 +42,7 @@ Everything works the same on all three; `doctor` gives each fix for this system.
 - **Linux:** the picture of a film, looks, effects and `parallax` need a Vulkan driver and no display, so they run on a server too. Without a graphics card, Mesa's software driver draws the same pictures, slowly (`apt install mesa-vulkan-drivers`).
 - **Which chip does what:** films, looks and effects are drawn on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can (on Windows: an NVIDIA card, which also finds pictures and sounds by meaning and splits stems), and the processor when they can't;
   `JOEDIT_AI_CPU=1` keeps the first five, searches and stems on the processor. The other models run on the processor.
-- **Encoding video:** on an NVIDIA card its own encoder makes the finished H.264 and HEVC (`movie render --codec hevc`), as sharp as the processor's, faster and with the processor free; if it can't, the processor does it. `JOEDIT_CPU_VIDEO=1` always uses the processor.
+- **Encoding video:** on an NVIDIA card its own encoder makes the finished H.264 and HEVC (`movie render --codec hevc`), as sharp as the processor's, faster and with the processor free, and its decoder reads HEVC, AV1 and 4K footage; if it can't, the processor does it. `JOEDIT_CPU_VIDEO=1` always uses the processor.
 
 ## Long work
 - **Background:** `--background` on any command answers `{"job": id}` at once. `jobs wait <id>` returns the command's normal result when it is done; `jobs list` shows every job, a running one with its `progress`

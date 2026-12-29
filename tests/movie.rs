@@ -855,6 +855,29 @@ fn every_frame_keeps_its_time_where_parts_join() {
 }
 
 #[test]
+fn footage_looks_the_same_whichever_chip_decodes_it() {
+    // Full HD HEVC, which an NVIDIA card decodes where there is one: 8 bits, and 10 bits as phones record HDR.
+    let dir = folder("movie-decoders", &[]);
+    for (name, pixels, tags) in [("sdr", "yuv420p", ["bt709", "bt709", "bt709"]), ("hdr", "yuv420p10le", ["bt2020nc", "bt2020", "arib-std-b67"])] {
+        run_ffmpeg(&[
+            "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=24:d=1", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error", "-pix_fmt", pixels,
+            "-colorspace", tags[0], "-color_primaries", tags[1], "-color_trc", tags[2], "-tag:v", "hvc1", &at(&dir, &format!("{name}.mp4")),
+        ]);
+        let movie = write(&dir, &format!("{name}.json"), &json!({ "size": "640x360", "fps": 24, "scenes": [{ "video": format!("{name}.mp4") }] }));
+        let made = ["", "1"].map(|on_processor| {
+            let output = at(&dir, &format!("{name}-made{on_processor}.mp4"));
+            let run = cli_with(&["movie", "render", &movie, &output], &[("JOEDIT_CPU_VIDEO", on_processor)]);
+            assert_eq!(run.code, 0, "{}", run.stderr);
+            output
+        });
+        let compared = std::process::Command::new(joedit::core::shared::FFMPEG.as_str()).args(["-hide_banner", "-i", &made[0], "-i", &made[1], "-lavfi", "psnr", "-f", "null", "-"]).output().unwrap();
+        let text = String::from_utf8_lossy(&compared.stderr).into_owned();
+        let worst = text.split("min:").nth(1).and_then(|rest| rest.split_whitespace().next()).map(|number| number.parse::<f64>().unwrap()).unwrap_or(0.0);
+        assert!(worst > 36.0, "{name}: {worst} dB\n{text}");
+    }
+}
+
+#[test]
 fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
     let dir = folder("movie-cache-keys", &[]);
     let film = json!({

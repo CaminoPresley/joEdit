@@ -1747,7 +1747,11 @@ impl Footage {
     fn open<'scope>(threads: Threads<'scope, '_>, play: Playing, skip: i64, count: i64, ctx: &Ctx) -> Result<Footage> {
         let probed = probe(play.file)?;
         let stream = probed.video().with_context(|| format!("{} has no picture.", play.file))?;
-        let format = footage_format(stream);
+        let mut format = footage_format(stream);
+        let decoder = nvidia_decoder(stream);
+        if !decoder.is_empty() {
+            format.packing = if format.packing == Packing::Yuv420p { Packing::Nv12 } else { Packing::P010 }; // as the card gives them
+        }
         let mut size = (stream.width, stream.height);
         // Reading starts at the key frame before `from` (at times below 0): the frame on screen at `from` may have
         // begun before it, and is all there is when `to` comes before the next one.
@@ -1771,6 +1775,7 @@ impl Footage {
         }
         filters.push(format!("format={}", format.packing.ffmpeg()));
         let mut args = strings!["-hide_banner", "-loglevel", "error"];
+        args.extend(decoder);
         args.extend(strings!["-noaccurate_seek", "-ss", num(play.from), "-i", play.file]);
         args.extend(strings!["-map", format!("0:{}", stream.index), "-vf", filters.join(","), "-frames:v", count - skip, "-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
         let bytes = format.packing.bytes(size.0, size.1);
