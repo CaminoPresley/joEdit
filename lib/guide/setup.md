@@ -20,6 +20,7 @@
 | searching footage, tracking, reframing, blurring faces, reading text in pictures | `vision`, `objects`, `faces`, `read` |
 | searching and naming sounds; who speaks when | `sounds`; `speakers` |
 | splitting music into vocals, drums, bass and other | `stems` |
+| a voice out of rain, traffic, a crowd or music | `denoise` (15 MB) |
 | bigger pictures and video; smoother or slower motion | `upscaler` (Real-ESRGAN); `interpolator` (RIFE) |
 | 3D | Blender (`doctor` says how to install it), and `3d`: a starter set of models, surfaces, skies and people (390 MB); one more by name, `3d:sofa_02,marble_01` (`joedit 3d assets <words>` finds them) |
 | HTML pages as video; 3D in those pages | Chrome, or `browser`; `three` |
@@ -43,7 +44,7 @@ Everything works the same on all three; `doctor` gives each fix for this system.
 - **Which chip does what:** films, looks and effects are drawn on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can (on Windows: an NVIDIA card, which also finds pictures and sounds by meaning and splits stems), and the processor when they can't;
   `JOEDIT_AI_CPU=1` keeps the first five, searches and stems on the processor. The other models run on the processor.
 - **Who writes the video:** the finished H.264 of `video` and `fx` commands, `picture animate` and `picture parallax` is written by the video hardware where there is some, as sharp as x264 or sharper, with the processor free: Apple's media engine on Macs with Apple Silicon (files mostly 20 to 95% bigger), NVIDIA's encoder on Windows and Linux (about a third bigger).
-  Films (`movie`, `film`) use NVIDIA's encoder too, for H.264 and HEVC (`--codec hevc`, two thirds bigger), and x264 and x265 on Macs. x264 also writes what it does better or quicker: drawings (`graphics`), moving grain, talking photos, small pictures (under 640 pixels wide on Macs, 240 with NVIDIA) and those over 4096, and with NVIDIA a few seconds of video.
+  Films (`movie`, `film`) use NVIDIA's encoder too, for H.264 and HEVC (`--codec hevc`, two thirds bigger), and x264 and x265 on Macs. x264 also writes what it does better or quicker: drawings (`graphics`), talking photos, small pictures (under 640 pixels wide on Macs, 240 with NVIDIA) and those over 4096, on Macs strong moving grain (the `grain` effect, `--grain` from 0.5) and a few seconds of lighter grain, and with NVIDIA a few seconds of video without grain.
   If the hardware fails, the processor does the same work again by itself. `JOEDIT_VIDEO_CPU=1` leaves all video to the processor, for the smallest files. Videos are always read by the processor.
 
 ## Long work

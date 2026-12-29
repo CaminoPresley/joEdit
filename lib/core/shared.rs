@@ -460,19 +460,34 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 
 /// `ffmpeg` run in a folder (see `run_with`).
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
-    // A video with a picture track and nothing in it.
-    if ffmpeg_counted(args, cwd)? == Some(0) && args.last().is_some_and(|output| has_extension(output.as_ref(), VIDEO_FILES)) {
+    has_frames(args, run_ffmpeg(args, cwd, None)?)
+}
+
+// Fails for a video with a picture track and nothing in it.
+fn has_frames<S: AsRef<str>>(args: &[S], frames: Option<u64>) -> Result<()> {
+    if frames == Some(0) && args.last().is_some_and(|output| has_extension(output.as_ref(), VIDEO_FILES)) {
         bail!("ffmpeg failed: no frame of the video came out.");
     }
     Ok(())
 }
 
+/// `ffmpeg_in` for a command that changes the time (it cuts, joins or plays faster): its picture lasts `seconds`, or the video
+/// hardware failed. (For the other commands `frames_due` finds that out itself.)
+pub fn ffmpeg_lasting<S: AsRef<str>>(args: &[S], cwd: Option<&str>, seconds: f64) -> Result<()> {
+    has_frames(args, run_ffmpeg(args, cwd, Some(seconds))?)
+}
+
 /// `ffmpeg_in`, answering how many frames it wrote (None: no picture track), which may be none.
 pub fn ffmpeg_counted<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<Option<u64>> {
+    run_ffmpeg(args, cwd, None)
+}
+
+// See ffmpeg_counted and ffmpeg_lasting.
+fn run_ffmpeg<S: AsRef<str>>(args: &[S], cwd: Option<&str>, lasts: Option<f64>) -> Result<Option<u64>> {
     let mut all = counted_ffmpeg();
     all.extend(reading_alpha(&bt709(args)));
-    let encoder = hardware_encoder(&all, &picture_of(&all));
-    let by_hardware = encoder.as_ref().and_then(|args| ffmpeg_on_hardware(args, cwd).ok());
+    let encoder = hardware_encoder(&all, &picture_of(&all)).filter(|_| lasts.map_or_else(|| says_its_end(&all), |seconds| seconds > 0.0));
+    let by_hardware = encoder.as_ref().and_then(|args| ffmpeg_on_hardware(args, cwd, lasts).ok());
     let failed = encoder.is_some() && by_hardware.is_none();
     let done = by_hardware.map_or_else(|| run_and_listen("ffmpeg", &all, &[], cwd), Ok);
     if let Some(output) = args.last() {
@@ -493,12 +508,18 @@ pub fn ffmpeg_counted<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<Op
 // The first damaged file this command read. Its result never takes the place of the file (see run_cli).
 static DAMAGED: Mutex<Option<String>> = Mutex::new(None);
 
-fn note_damaged(file: &str, why: &str) {
+/// Tell once that a file is damaged, and why.
+pub fn note_damaged(file: &str, why: &str) {
     let mut damaged = DAMAGED.lock().unwrap_or_else(|e| e.into_inner());
     if damaged.is_none() {
         warn(&format!("\"{file}\" is damaged, and the result has only what could be read of it ({why})."));
         *damaged = Some(file.to_string());
     }
+}
+
+/// True when this command has read a damaged file: the result is shorter than that file says it is.
+pub fn read_damaged() -> bool {
+    DAMAGED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// Tell about an input that ffmpeg could not read all of, from its messages: it starts those with the input's number, as
@@ -508,6 +529,10 @@ pub fn note_damage<S: AsRef<str>>(args: &[S], messages: &str) {
         let Some(rest) = ["[in#", "[vist#", "[aist#"].iter().find_map(|start| line.strip_prefix(start)) else { continue };
         let number: usize = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|digits| digits.parse().ok()).unwrap_or(0);
         if let Some(input) = args.windows(2).filter(|pair| pair[0].as_ref() == "-i").map(|pair| pair[1].as_ref()).nth(number) {
+            // (A jump into an .mpg lands in the middle of a packet of its sound.)
+            if has_extension(input, &["mpg", "mpeg", "vob"]) && args.iter().any(|arg| arg.as_ref() == "-ss") && line.contains("Error submitting packet") {
+                continue;
+            }
             note_damaged(input, line.rsplit("] ").next().unwrap_or(line).trim());
         }
     }
@@ -708,19 +733,33 @@ struct ToEncode {
     height: u32,
     pixels: f64, // of all its frames together
     drawn: bool, // see VideoOptions
+    grain: f64,
 }
 
-// What an ffmpeg command makes: as big as its last scale or crop says, or else as its first video, which is as long.
+// What an ffmpeg command makes: as big as its last scale or crop says (a side it leaves open, as in scale=-2:720, keeps the
+// shape), or else as its first video; and as long as its videos together, or as its own -t says.
 fn picture_of(args: &[String]) -> ToEncode {
-    static SIZE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:scale|crop)=(\d+):(-?\d*)").expect("size pattern"));
+    static SIZE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:scale|crop)=(-?\d+):(-?\d*)").expect("size pattern"));
     let filters = args[after_inputs(args)..].windows(2).find(|pair| pair[0] == "-vf").map_or("", |pair| pair[1].as_str());
     let inputs: Vec<VideoFacts> = args.windows(2).filter(|pair| pair[0] == "-i").map(|pair| video_facts(&pair[1])).collect();
-    let made = SIZE.captures_iter(filters).last().map(|size| (size[1].parse().unwrap_or(0), size[2].parse().unwrap_or(0)));
-    let (width, height) = made.or_else(|| inputs.iter().map(|input| (input.width, input.height)).find(|size| size.0 > 0)).unwrap_or_default();
+    let (across, down) = inputs.iter().map(|input| (input.width, input.height)).find(|size| size.0 > 0).unwrap_or_default();
+    let fitting = |side: u32, of: u32, by: u32| (f64::from(side) * f64::from(of) / f64::from(by.max(1))).round() as u32;
+    let made = SIZE.captures_iter(filters).last().map(|size| (size[1].parse::<u32>().ok(), size[2].parse::<u32>().ok()));
+    let (width, height) = match made {
+        Some((Some(width), Some(height))) => (width, height),
+        Some((Some(width), None)) => (width, fitting(width, down, across)),
+        Some((None, Some(height))) => (fitting(height, across, down), height),
+        _ => (across, down),
+    };
     // A turned video gets its size before it is turned (see steady_size).
     let turned = SIZE.find_iter(filters).last().is_some_and(|size| filters[size.end()..].contains("transpose="));
     let (width, height) = if turned { (height, width) } else { (width, height) };
-    ToEncode { width, height, pixels: inputs.iter().map(|input| input.pixels).sum(), ..Default::default() }
+    let length = args[after_inputs(args)..].windows(2).find(|pair| pair[0] == "-t").and_then(|pair| pair[1].parse::<f64>().ok());
+    let frames = match length {
+        Some(seconds) => seconds * inputs.iter().map(|input| input.fps).find(|fps| *fps > 0.0).unwrap_or(0.0),
+        None => inputs.iter().map(|input| input.fps * input.seconds).sum(),
+    };
+    ToEncode { width, height, pixels: f64::from(width) * f64::from(height) * frames, ..Default::default() }
 }
 
 // Is a side of a picture (0: not known) one that the hardware takes, and is quicker with?
@@ -763,21 +802,119 @@ fn hardware_encoder(args: &[String], picture: &ToEncode) -> Option<Vec<String>> 
 }
 
 /// For a command that starts ffmpeg itself and checks it with check_encoded: its settings, with the video hardware in them
-/// where that is better.
-pub fn best_encoder(args: Vec<String>) -> Vec<String> {
-    hardware_encoder(&args, &picture_of(&args)).unwrap_or(args)
+/// where that is better. raw: the size and the number of the frames, where ffmpeg gets them bare and cannot tell.
+pub fn best_encoder(args: Vec<String>, raw: Option<([u32; 2], u64)>) -> Vec<String> {
+    let picture = match raw {
+        Some(([width, height], frames)) => ToEncode { width, height, pixels: f64::from(width) * f64::from(height) * frames as f64, ..Default::default() },
+        None => picture_of(&args),
+    };
+    hardware_encoder(&args, &picture).unwrap_or(args)
 }
 
 // Run an ffmpeg command that writes with the video hardware (see run_and_listen). It fails unless every frame the encoder
-// was given is in the file.
-fn ffmpeg_on_hardware(args: &[String], cwd: Option<&str>) -> Result<(Vec<u8>, String)> {
-    let given = Messages::new()?.0; // one line for every frame that goes into the encoder
+// should get is in the file. lasts: see ffmpeg_lasting.
+fn ffmpeg_on_hardware(args: &[String], cwd: Option<&str>, lasts: Option<f64>) -> Result<(Vec<u8>, String)> {
+    let (all, given) = count_given(args, "v", "{t}")?;
+    let (said, messages) = run_and_listen("ffmpeg", &all, &[], cwd)?;
+    all_encoded(args, true, &String::from_utf8_lossy(&said), &messages, frames_due(args, &given.read(), lasts))?;
+    Ok((said, messages))
+}
+
+/// The same ffmpeg command, and a file that gets a line in this format (see FFmpeg's -stats_enc_pre_fmt) for every frame
+/// that goes into its encoder of the picture ("v") or the sound ("a").
+pub fn count_given(args: &[String], stream: &str, format: &str) -> Result<(Vec<String>, Messages)> {
+    let given = Messages::new()?.0;
     let (output, settings) = args.split_last().context("no output")?;
     let mut all = settings.to_vec();
-    all.extend(strings!["-stats_enc_pre:v", path_string(&given.path), "-stats_enc_pre_fmt:v", "{n}", output]);
-    let (said, messages) = run_and_listen("ffmpeg", &all, &[], cwd)?;
-    all_encoded(args, true, &String::from_utf8_lossy(&said), &messages, given.read().lines().count() as u64)?;
-    Ok((said, messages))
+    all.extend(strings![format!("-stats_enc_pre:{stream}"), path_string(&given.path), format!("-stats_enc_pre_fmt:{stream}"), format, output]);
+    Ok((all, given))
+}
+
+/// How many frames an ffmpeg command must write (see check_encoded) when they come from a video. given: the time of every
+/// frame its encoder got, a line each (`count_given` with "{t}"). When the video hardware stops, ffmpeg may stop handing over
+/// too: then there are as many more as fit before the time where the picture should end. A wrong guess of that costs only
+/// time, as the processor then does the work again. lasts: see ffmpeg_lasting.
+pub fn frames_due(args: &[String], given: &str, lasts: Option<f64>) -> u64 {
+    let times: Vec<f64> = given.lines().map(js_number).collect();
+    let count = times.len() as u64;
+    if !is_hardware(encoder_name(args)) {
+        return count;
+    }
+    let (first, last) = (times.first().copied().unwrap_or(0.0), times.last().copied().unwrap_or(0.0));
+    let step = if count > 1 { (last - first) / (count - 1) as f64 } else { 1.0 / 30.0 };
+    let missing = |due: f64| if due - last > 2.0 * step { js_round((due - last) / step) as u64 } else { 0 };
+    count
+        + match lasts {
+            Some(seconds) => missing(seconds - step),
+            // (What the file says may be the length of its sound. Then its last frame tells.)
+            None if last_frame_due(args, step, false).map_or(0, missing) == 0 => 0,
+            None => last_frame_due(args, step, true).map_or(0, missing),
+        }
+}
+
+// When the last frame of an ffmpeg command's picture should come, in seconds: the last one of the video it is made from, or
+// of the part of it that is read. step: from frame to frame. sure: found by reading that video, not by what the file says.
+// None: not known (the filters change the time, or the picture is not that of one video).
+fn last_frame_due(args: &[String], step: f64, sure: bool) -> Option<f64> {
+    static OTHER_TIME: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(^|[,\]])(setpts|select|trim|concat)=").expect("filter pattern"));
+    let value = |args: &[String], flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone());
+    let (before, output) = args.split_at(after_inputs(args));
+    // Each input: its own options, and its file.
+    let mut inputs = Vec::new();
+    let mut from = 0;
+    for at in (0..before.len()).filter(|at| before[*at] == "-i") {
+        inputs.push((&before[from..at], before[at + 1].as_str()));
+        from = at + 2;
+    }
+    // The picture comes from "-map 1:v:0" through one row of filters, or from the first input through a graph of them (from
+    // "[0:v]", or "[hdr0_0]" where read_colors_right put its filter in front).
+    let (source, filters) = if let Some(graph) = value(output, "-filter_complex") {
+        let joined = graph.split(';').filter(|chain| chain.starts_with("[0:v") || chain.starts_with("[hdr0_") || chain.contains("]concat="));
+        ("0".to_string(), joined.collect::<Vec<_>>().join(";"))
+    } else {
+        (value(output, "-map").unwrap_or("0".into()), value(output, "-vf").unwrap_or_default())
+    };
+    if OTHER_TIME.is_match(&filters) {
+        return None;
+    }
+    let (options, file) = *inputs.get(source.split(':').next()?.parse::<usize>().ok()?)?;
+    if ["-f", "-loop", "-stream_loop", "-itsoffset", "-framerate"].iter().any(|flag| options.iter().any(|option| option == flag)) {
+        return None;
+    }
+    let mut last = if sure { held(file, &probe(file).ok()?).ok()?.picture } else { said_end(file)? } - step;
+    for start in [value(options, "-ss"), value(output, "-ss")].into_iter().flatten() {
+        last -= js_number(&start);
+    }
+    for length in [value(options, "-t"), value(output, "-t")].into_iter().flatten() {
+        last = last.min(js_number(&length) - step);
+    }
+    if output.iter().any(|arg| arg == "-shortest") {
+        for (_, file) in &inputs {
+            last = last.min(Some(probe(file).ok()?.duration()).filter(|duration| *duration > 0.0)? - step);
+        }
+    }
+    Some(last)
+}
+
+/// True when it is known how long the picture of an ffmpeg command must last. Only then can the video hardware have the work:
+/// it may stop early and say nothing (see `frames_due`).
+pub fn says_its_end(args: &[String]) -> bool {
+    last_frame_due(args, 0.0, false).is_some()
+}
+
+// When the picture of a video ends, in seconds from the file's start, as the file says. None: it does not (a live recording).
+fn said_end(file: &str) -> Option<f64> {
+    let probed = probe(file).ok()?;
+    let video = probed.video()?;
+    video.duration.or(Some(probed.duration())).filter(|duration| *duration > 0.0).map(|duration| video.start + duration)
+}
+
+/// How long the picture of a video lasts, in seconds from the file's start: as the file says, or as its packets do (0: it has
+/// no picture).
+pub fn picture_end(file: &str) -> f64 {
+    let Ok(probed) = probe(file) else { return 0.0 };
+    let Some(video) = probed.video() else { return 0.0 };
+    video.duration.map(|duration| video.start + duration).or_else(|| Some(held(file, &probed).ok()?.picture)).unwrap_or(0.0)
 }
 
 // The color tags of every video joEdit writes (see bt709), put into the stream: the hardware takes them from the frames,
@@ -817,8 +954,16 @@ fn media_engine() -> Vec<String> {
 // against 1.4, 640 wide 1.9 against 1.8, 1280 wide 7.7 against 5.2).
 const MEDIA_ENGINE_FROM: u32 = 640;
 
+// With moving grain x264's files are half as big. Strong grain it also writes faster, as good as the films here (13 s of
+// 1080p full of grain: 3.1 against 4.2 s, SSIM 0.970 against 0.985). With less, the media engine wins from about 3 seconds
+// of 1080p on (13 s of a film look: 1.7 against 2.5 s, SSIM 0.985 against 0.976); before that it takes longer to start than
+// x264 does for the whole video (2 s of 640x360: 0.49 against 0.93 MB, and x264 is done first).
+const MEDIA_ENGINE_GRAIN: f64 = 0.5;
+const MEDIA_ENGINE_GRAIN_FROM: f64 = 150e6; // pixels of all frames together
+
 fn media_engine_takes(picture: &ToEncode) -> bool {
-    !picture.drawn && within(picture.width, MEDIA_ENGINE_FROM, 4096) && within(picture.height, 2, 4096)
+    let grain = picture.grain == 0.0 || picture.grain < MEDIA_ENGINE_GRAIN && picture.pixels >= MEDIA_ENGINE_GRAIN_FROM;
+    grain && !picture.drawn && within(picture.width, MEDIA_ENGINE_FROM, 4096) && within(picture.height, 2, 4096)
 }
 
 // ----- NVIDIA's encoder (NVENC)
@@ -896,11 +1041,15 @@ pub fn nvenc_takes(codec: &str, width: u32, height: u32) -> bool {
 }
 
 // It takes 0.2 s longer to start than x264: too long for a few seconds of video, or of drawings, which compress easily
-// (about 5 seconds of 1080p). Moving grain (drawn, of unknown length) stays with x264.
+// (about 5 seconds of 1080p). Moving grain is always better here (54 frames of 1080p: 1.96 against 2.71 s, SSIM 0.971
+// against 0.963). Where the length is not known (0: a list of files), 0.2 s is the most there is to lose.
 fn nvenc_is_quicker(picture: &ToEncode) -> bool {
-    let long = if picture.drawn { picture.pixels >= 300e6 } else { picture.pixels == 0.0 || picture.pixels >= 100e6 };
+    let long = picture.grain > 0.0 || picture.pixels == 0.0 || picture.pixels >= if picture.drawn { 300e6 } else { 100e6 };
     long && nvenc_takes("h264", picture.width, picture.height)
 }
+
+/// swscale's flags (after its kernel) for colours that are rounded right between a video and RGB.
+pub const EXACT_COLOURS: &str = "+accurate_rnd+full_chroma_int";
 
 /// Every video joEdit writes is BT.709 SDR, the colors players assume for video, and says so in the file.
 /// Given these tags, ffmpeg converts whatever comes in (BT.601, full-range phone video, RGB pictures and frames)
@@ -920,8 +1069,14 @@ pub fn bt709<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     if copy || options.iter().any(|a| a == "-vn") || args.len() < 2 {
         return args;
     }
-    if has_extension(&output, VIDEO_FILES) || has_extension(&output, &["gif", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "avif"]) {
+    let picture = has_extension(&output, &["gif", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "avif"]);
+    let exact = options.iter().any(|a| a == "-sws_flags");
+    if picture || has_extension(&output, VIDEO_FILES) {
         read_colors_right(&mut args);
+    }
+    if picture && !exact {
+        // swscale's quick way from a video's colours to a picture's RGB is up to 3 levels too dark on Intel and AMD.
+        args.splice(args.len() - 1..args.len() - 1, strings!["-sws_flags", format!("bicubic{EXACT_COLOURS}")]);
     }
     if !has_extension(&output, VIDEO_FILES) {
         return args;
@@ -984,7 +1139,8 @@ struct VideoFacts {
     hdr: bool,
     alpha_decoder: Option<&'static str>,
     front: Option<String>, // see front_filter
-    pixels: f64, // of all its frames together
+    fps: f64,
+    seconds: f64,
 }
 
 /// True if a file's (first) video is HDR (see `Stream::is_hdr`). Pictures, sounds and unreadable files are not.
@@ -1004,7 +1160,8 @@ fn video_facts(path: &str) -> VideoFacts {
             hdr: v.is_hdr(),
             alpha_decoder: v.alpha_decoder(),
             front: front_filter(v),
-            pixels: f64::from(v.width) * f64::from(v.height) * v.avg_fps() * p.duration(),
+            fps: v.avg_fps(),
+            seconds: p.duration(),
         })
     };
     probe(path).ok().and_then(facts).unwrap_or_default()
@@ -1181,17 +1338,62 @@ fn put_in_place(temporary: &Path, path: &Path) -> std::io::Result<()> {
     })
 }
 
+// A file could not be moved or replaced: another program has it open (or it is locked).
+fn in_use(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied || cfg!(windows) && error.raw_os_error() == Some(32)
+}
+
 fn rename_when_free(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         let Err(error) = fs::rename(from, to) else { return Ok(()) };
-        let in_use = error.kind() == std::io::ErrorKind::PermissionDenied || cfg!(windows) && error.raw_os_error() == Some(32);
-        if !in_use || tries == 50 {
+        if !in_use(&error) || tries == 50 {
             return Err(error);
         }
         tries += 1;
         sleep_ms(20);
     }
+}
+
+/// Give a finished file its name: a rename, or onto another drive a copy that gets its name when it is whole. On Windows
+/// nobody can replace a file while a program has it open. When that is another joEdit that made the same thing, its file is
+/// as good: `same` says whether the one that is there is. Otherwise this waits, for a few seconds. Answers whether the
+/// file was put there; when not, the one that was there is used, and `from` is gone.
+pub fn move_into_place(from: &str, to: &str, same: impl Fn() -> bool) -> Result<bool> {
+    let mut part = from.to_string();
+    let mut tries = 0;
+    let put = loop {
+        let Err(error) = rename_when_free(Path::new(&part), Path::new(to)) else { break Ok(true) };
+        if error.kind() == std::io::ErrorKind::CrossesDevices && part == from {
+            part = temporary_sibling(to);
+            let copied = fs::File::create_new(&part).and_then(|mut copy| std::io::copy(&mut fs::File::open(from)?, &mut copy));
+            if let Err(error) = copied {
+                break Err(error);
+            }
+            continue;
+        }
+        if Path::new(to).is_file() && same() {
+            break Ok(false);
+        }
+        tries += 1;
+        if tries == 5 || !in_use(&error) {
+            break Err(error);
+        }
+    };
+    if part != from {
+        let _ = fs::remove_file(&part); // (gone already when it got its name)
+    }
+    let put = put.map_err(|error| if in_use(&error) { anyhow!("Could not write {to}: {error}. Is it locked, or open in another program?") } else { anyhow!("Could not write {to}: {error}") })?;
+    if part != from || !put {
+        let _ = fs::remove_file(from);
+    }
+    Ok(put)
+}
+
+/// Whether two files hold the same bytes.
+pub fn same_bytes(a: &str, b: &str) -> bool {
+    let size = |file: &str| fs::metadata(file).map(|meta| meta.len()).ok();
+    size(a).is_some() && size(a) == size(b) && matches!((sha256_of(Path::new(a)), sha256_of(Path::new(b))), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Write a command's output with `write`, then give it and `others` (new file, its real name) their names together: all
@@ -1464,6 +1666,15 @@ pub struct Stream {
     pub sample_rate: Option<String>, // audio only, e.g. "48000"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<u32>, // audio only
+    /// Audio only: bits in a sample (16, 24, 32), for formats that keep whole samples (None: MP3, AAC ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bits: Option<u32>,
+    /// Audio only: its speakers, as FFmpeg names them ("stereo", "quad", "5.1(side)"), when the file says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    /// When it starts, in seconds after the first of the file's streams (a phone's sound can start after its picture).
+    #[serde(default)]
+    pub start: f64,
     pub disposition: Disposition,
     /// The average frame rate, a fraction like "30000/1001" (phone video with a changing rate: lower than r_frame_rate).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1580,11 +1791,22 @@ impl Stream {
         }
     }
 
-    /// True when the file holds yuv420p, as joEdit makes it and most cameras do: the graphics chip can take its frames as
-    /// they are (gpu's Format::video with Colour::VIDEO), without a way through RGB, which blurs fine colours.
-    pub fn is_plain_yuv(&self) -> bool {
-        let is = |value: &Option<String>, name: &str| value.as_deref() == Some(name);
-        is(&self.pix_fmt, "yuv420p") && ["bt709", "smpte170m", "bt470bg"].contains(&self.matrix()) && !is(&self.color_range, "pc") && !self.is_hdr()
+    /// True when black is 0 and white the highest value, as in pictures.
+    pub fn is_full_range(&self) -> bool {
+        self.color_range.as_deref() == Some("pc") || self.pix_fmt.as_deref().is_some_and(|format| format.starts_with("yuvj"))
+    }
+
+    /// The layout of the frames that read_frames gives of this video with `yuv`: its own 4:2:0 colour, with 8 bits or more.
+    /// (HDR is that after its tone-map.) None: it holds other colour, or see-through parts.
+    pub fn yuv_frames(&self) -> Option<&'static str> {
+        let kind = self.pix_fmt.as_deref()?;
+        let deep = ["yuv420p9", "yuv420p1", "p010", "p012", "p016"].iter().any(|start| kind.starts_with(start));
+        match kind {
+            _ if self.has_alpha() => None,
+            _ if self.is_hdr() => Some("yuv420p"),
+            "yuv420p" | "yuvj420p" | "nv12" => Some("yuv420p"),
+            _ => deep.then_some("yuv420p10le"),
+        }
     }
 
     /// True for HDR video (PQ or HLG light): it needs `HDR_TO_SDR` before anything shows it as SDR.
@@ -1604,22 +1826,33 @@ fn fraction(text: &str) -> f64 {
 static PROBED: LazyLock<Mutex<HashMap<PathBuf, (FileState, Probe)>>> = LazyLock::new(Default::default);
 
 // Tells a file from another one at the same path, also when both have the same length and time: which file it is on the
-// disk, and (macOS, Linux) when it last changed in any way, which no program can set.
+// disk, and when it last changed in any way, which programs do not set back along with the time it was written.
 #[derive(PartialEq)]
 struct FileState {
     length: u64,
     written: Option<SystemTime>,
     identity: Option<(u64, u64)>,
-    changed: Option<(i64, i64)>,
+    changed: (i64, i64),
 }
 
 fn file_state(path: &Path) -> Option<FileState> {
     let meta = fs::metadata(path).ok()?;
     #[cfg(unix)]
-    let changed = Some((std::os::unix::fs::MetadataExt::ctime(&meta), std::os::unix::fs::MetadataExt::ctime_nsec(&meta)));
-    #[cfg(not(unix))]
-    let changed = None;
+    let changed = (std::os::unix::fs::MetadataExt::ctime(&meta), std::os::unix::fs::MetadataExt::ctime_nsec(&meta));
+    #[cfg(windows)]
+    let changed = (change_time(path)?, 0); // (not known: the file is probed every time)
     Some(FileState { length: meta.len(), written: meta.modified().ok(), identity: file_identity(path), changed })
+}
+
+#[cfg(windows)]
+fn change_time(path: &Path) -> Option<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx};
+    let file = fs::File::open(path).ok()?;
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the whole call, and `info` is a valid place to write as many bytes as are asked for.
+    let worked = unsafe { GetFileInformationByHandleEx(file.as_raw_handle() as _, FileBasicInfo, (&raw mut info).cast(), size_of::<FILE_BASIC_INFO>() as u32) };
+    (worked != 0 && info.ChangeTime != 0).then_some(info.ChangeTime)
 }
 
 /// Read a media file's streams and format. Every file is read once per run, and again when it changed or was replaced:
@@ -1684,6 +1917,9 @@ fn probe_now(input: &str) -> Result<Probe> {
             r_frame_rate: text(&s["r_frame_rate"]).unwrap_or_else(|| "0/1".to_string()),
             sample_rate: text(&s["sample_rate"]),
             channels: s["channels"].as_u64().map(|c| c as u32),
+            bits: text(&s["bits_per_raw_sample"]).map(|b| js_number(&b) as u32).or(s["bits_per_sample"].as_u64().map(|b| b as u32)).filter(|b| *b > 0 && codec_type == "audio"),
+            layout: text(&s["channel_layout"]).filter(|name| name != "unknown"),
+            start: s["start_time"].as_str().zip(data["format"]["start_time"].as_str()).map_or(0.0, |(stream, file)| (js_number(stream) - js_number(file)).max(0.0)),
             disposition: Disposition { attached_pic: s["disposition"]["attached_pic"].as_u64().unwrap_or(0) as u8 },
             avg_frame_rate: text(&s["avg_frame_rate"]).filter(|rate| rate != "0/0").unwrap_or_default(),
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
@@ -1724,8 +1960,8 @@ pub struct Frame {
 /// on_screen (with start and fps): frame n is the one on screen at start + n / fps, also when it began before `start`
 /// (normally the first frame is the first one that begins there). So a clip read in two goes gives the frames it gives
 /// in one, and a clip shorter than a frame still gives its one picture.
-/// yuv: the frames as yuv420p in BT.709, not RGBA (width * height * 3 / 2 bytes, both even), for the graphics chip to read. Only for
-/// video that is_plain_yuv.
+/// yuv: the frames in 4:2:0 as the video holds them, not RGBA, for the graphics chip to read: `Stream::yuv_frames`, which only
+/// some videos have. Width and height are even (an odd row or column of the video is left out).
 /// whole: every frame to the end is needed (with fps): fails when ffmpeg stops early, or the file is cut off.
 #[derive(Debug, Clone, Default)]
 pub struct FrameOptions {
@@ -1835,12 +2071,11 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
         let fps = video.fps();
         if fps > 0.0 { fps } else { 30.0 }
     });
-    // swscale's exact settings: colors are spread smoothly over the pixels (by default each 2x2 block keeps one color,
-    // which leaves steps along red and blue edges) and rounded right. A frame that keeps its size only needs its colors
-    // spread, which bicublin does in half the time; a resized one is sharper with bicubic.
-    let kernel = if (width, height) == (video.width, video.height) { "bicublin" } else { "bicubic" };
-    // (4:2:2 has a color for every two pixels: spread like that, lines two pixels wide lose them, 26 dB against 52.)
-    let exact = if video.pix_fmt.as_deref().is_some_and(|format| format.contains("422")) { ":flags=bicubic+accurate_rnd".to_string() } else { format!(":flags={kernel}+accurate_rnd+full_chroma_int") };
+    // swscale's exact settings: rounded right. In a frame that keeps its size every 2x2 block gets the color the video keeps
+    // for it, which write_video gathers again just as it was: frames that go out and back in lose no color. (Spread smoothly
+    // the edges of small colored things went grey.) A resized one has its colors spread too, and is sharper with bicubic.
+    let kernel = if (width, height) == (video.width, video.height) { "neighbor" } else { "bicubic" };
+    let exact = format!(":flags={kernel}{EXACT_COLOURS}");
     let scale = if options.height.is_some() {
         format!("scale={width}:{height}:force_original_aspect_ratio=increase{exact},crop={width}:{height}")
     } else {
@@ -1858,8 +2093,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     // HDR video is tone-mapped to SDR, like every joEdit output (see bt709), and colors a video does not explain are read
     // like players do: before the frames are shrunk, since small lights and leaves get darker when HDR light is averaged.
     // Only 4K read at half its size or smaller is halved first, with all its colour: a third of the time, looks the same.
-    // (BT.601 yuv becomes BT.709 yuv directly: 43 dB like the original, and 34 through RGB.)
-    let front = if options.yuv && video.matrix() != "bt709" { Some("colormatrix=bt601:bt709,setparams=colorspace=bt709".to_string()) } else { front_filter(video) };
+    let front = front_filter(video);
     let far_smaller = video.width * video.height > 1920 * 1200 && width * 2 <= video.width && height * 2 <= video.height;
     if options.graph.is_none() {
         if video.is_hdr() && far_smaller {
@@ -1868,8 +2102,13 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
             filters.extend(front.clone());
         }
     }
-    filters.push(scale);
-    filters.push(if options.yuv { "format=yuv420p" } else { "format=rgba" }.to_string());
+    let yuv = if options.yuv { Some(video.yuv_frames().with_context(|| format!("\"{input}\" does not hold 4:2:0 colour."))?) } else { None };
+    let own_size = (width, height) == (video.width & !1, video.height & !1);
+    filters.push(if yuv.is_some() && own_size { format!("crop={width}:{height}:0:0") } else { scale }); // (crop touches no colour)
+    if yuv.is_some() && video.is_full_range() {
+        filters.push("scale=in_range=pc:out_range=pc".to_string());
+    }
+    filters.push(format!("format={}", yuv.unwrap_or("rgba")));
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
     if on_screen.is_some() {
         args.push("-noaccurate_seek".to_string());
@@ -1912,7 +2151,11 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     // (A file that does not say how long its picture is says how long it is in all.)
     let wanted = options.whole.then(|| video.duration.unwrap_or(probed.duration()) - options.start.unwrap_or(0.0));
     let area = width as usize * height as usize;
-    let size = if options.yuv { area * 3 / 2 } else { area * 4 };
+    let size = match yuv {
+        Some("yuv420p") => area * 3 / 2,
+        Some(_) => area * 3, // 2 bytes for every value
+        None => area * 4,
+    };
     Ok(FrameReader { child, stdout, messages, width, height, fps, size, start: options.start.unwrap_or(0.0), index: 0, limit, input: input.to_string(), wanted, finished: false })
 }
 
@@ -2056,9 +2299,10 @@ pub fn grab_frame(input: &str, time: f64, width: Option<u32>) -> Result<Option<F
 }
 
 /// How `write_video` writes. audio: a sound file to mux in. Every frame is kept, however short the sound is.
-/// audio_end: where the sound stops, in seconds (None: it plays to its end). drawn: the frames are drawings (titles,
-/// charts) or full of moving grain, which x264 writes smaller and at least as fast as the video hardware. The encoder
-/// settings come from the output's extension (see `video_encoder`).
+/// audio_end: where the sound stops, in seconds (None: it plays to its end). seconds: how long the picture will be, always
+/// needed, because which encoder is best depends on it, and on what the frames are (see "Who encodes"): drawn (titles,
+/// charts), or with moving grain added to them (0..1, like `video effects --grain`). The encoder settings come from the
+/// output's extension (see `video_encoder`).
 #[derive(Debug, Clone, Default)]
 pub struct VideoOptions {
     pub width: u32,
@@ -2068,9 +2312,11 @@ pub struct VideoOptions {
     pub audio_end: Option<f64>,
     /// The sound is taken over as it is (only for a codec that the output can hold).
     pub audio_copy: bool,
+    pub seconds: f64,
     pub transparent: bool,
     pub draft: bool,
     pub drawn: bool,
+    pub grain: f64,
     /// The frames come as yuv420p in BT.709 (width * height * 3 / 2 bytes, both even), which the graphics chip makes
     /// (gpu's Format::video): ffmpeg then has no colours to convert, and gets less than half the bytes.
     pub yuv: bool,
@@ -2099,14 +2345,18 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
         }
         // Only the first sound track (iPhones add a second, spatial one that other tools can't play).
         args.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
-        args.extend(if options.audio_copy { strings!["-c:a", "copy"] } else { audio_encoder(output) });
+        args.extend(if options.audio_copy { strings!["-c:a", "copy"] } else { audio_encoder(output, channels_of(audio)) });
     }
     args.extend(video_encoder(output, options.transparent, options.draft));
+    if !options.yuv {
+        args.extend(strings!["-sws_flags", "area+accurate_rnd"]); // a 2x2 block's color is its average (see read_frames)
+    }
     args.push(output.to_string());
     // (With the inputs: the file that brings the sound may have a picture of its own, whose colors are not those of the frames.)
     let args = bt709(&args);
-    let pixels = f64::from(options.width) * f64::from(options.height) * options.fps * options.audio_end.unwrap_or(0.0);
-    let picture = ToEncode { width: options.width, height: options.height, pixels, drawn: options.drawn };
+    debug_assert!(options.seconds > 0.0, "write_video must know how long the video will be, to choose the best encoder");
+    let pixels = f64::from(options.width) * f64::from(options.height) * options.fps * options.seconds;
+    let picture = ToEncode { width: options.width, height: options.height, pixels, drawn: options.drawn, grain: options.grain };
     let args = hardware_encoder(&args, &picture).unwrap_or(args);
     let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
     let mut command = Process::new(FFMPEG.as_str());
@@ -2218,20 +2468,43 @@ impl Drop for VideoWriter {
     }
 }
 
+/// How many channels a file's (first) sound has (0: none, or not known).
+pub fn channels_of(file: &str) -> u32 {
+    probe(file).ok().and_then(|probed| probed.audio()?.channels).unwrap_or(0)
+}
+
 /// True if an output file can hold sound next to its picture: video files can; .gif and still pictures cannot (an
 /// ffmpeg command that maps sound into them fails), so leave the sound out for those (no -map of it, or -an).
 pub fn takes_audio(output: &str) -> bool {
     has_extension(output, VIDEO_FILES)
 }
 
-/// The sound encoder for a video file: Opus for .webm (the only kind WebM takes besides Vorbis), uncompressed for
-/// working copies (.mkv: the sound is compressed once, in the finished file), AAC for .mp4/.mov and the rest.
-pub fn audio_encoder(output: &str) -> Vec<String> {
+/// The sound encoder for a video file, for a sound with this many channels: Opus for .webm (the only kind WebM takes besides
+/// Vorbis), uncompressed for working copies (.mkv: the sound is compressed once, in the finished file), AAC for .mp4/.mov
+/// and the rest.
+pub fn audio_encoder(output: &str, channels: u32) -> Vec<String> {
     match extension(output).as_str() {
         "webm" => strings!["-c:a", "libopus", "-b:a", "160k"],
         "mkv" => strings!["-c:a", "pcm_s16le"],
-        _ => strings!["-c:a", "aac", "-b:a", "192k"],
+        _ => aac(aac_kbps(channels), channels),
     }
+}
+
+/// How many kbit/s joEdit gives an AAC sound: 192 for mono and stereo, and as much for every two channels more.
+pub fn aac_kbps(channels: u32) -> f64 {
+    f64::from(channels.max(2)) * 96.0
+}
+
+/// joEdit's AAC settings, at `kbps` kbit/s for all channels. The "fast" search measured closer to the original than FFmpeg's
+/// default ("twoloop") on music and speech, at 64 to 320 kbit/s, in half the time. At 96 to 128 kbit/s for each channel it
+/// takes nothing above 18 kHz, where there are bits enough for 20 (more has 20 and up by itself). (Apple's encoder, aac_at, is closer still, but
+/// it leaves a gap at the end of a loop, drops channels of some layouts and writes broken files at some bitrates.)
+pub fn aac(kbps: f64, channels: u32) -> Vec<String> {
+    let mut args = strings!["-c:a", "aac", "-aac_coder", "fast", "-b:a", format!("{kbps}k")];
+    if (96.0..128.0).contains(&(kbps / f64::from(channels.max(1)))) {
+        args.extend(strings!["-cutoff", 20000]);
+    }
+    args
 }
 
 /// Encoder settings for an output file. Transparent .mov is ProRes 4444, transparent .webm is VP9 with alpha;
@@ -3194,7 +3467,7 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
         }
         if let (Some(temporary), Some(output), Some(target)) = (&temporary, &output, &target) {
             if Path::new(temporary).exists() {
-                fs::rename(temporary, target).with_context(|| format!("Could not write {output}"))?;
+                move_into_place(temporary, target, || same_bytes(temporary, target))?;
                 forget_probe(Path::new(target));
             }
             // Files named after the output get the real name too: "voice.wav.consent.txt", "voice.words.json".
@@ -3204,7 +3477,8 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
             for entry in fs::read_dir(shown).into_iter().flatten().flatten() {
                 let other = entry.file_name().to_string_lossy().into_owned();
                 if let Some(rest) = other.strip_prefix(stem).filter(|rest| rest.starts_with(['.', '-'])) {
-                    fs::rename(entry.path(), format!("{}{rest}", without_extension(target)))?;
+                    let (from, to) = (path_string(entry.path()), format!("{}{rest}", without_extension(target)));
+                    move_into_place(&from, &to, || same_bytes(&from, &to))?;
                 }
             }
             *TEMPORARY_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -4521,6 +4795,13 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
         ),
         ("speakers", model("Xenova/wavlm-base-plus-sv", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "listen speakers: who speaks when, from voice fingerprints (WavLM). 400 MB", "MIT")),
         ("faces", model("opencv/face_detection_yunet", strings!["face_detection_yunet_2023mar.onnx"], "look faces, look track --what face, video blur-faces: find faces (YuNet). 0.2 MB", "MIT")),
+        (
+            "denoise",
+            AiModel {
+                revision: "dd6818d00f50c836fed43a6243ebe49116de5964",
+                ..model("Ceva-IP/DPDFNet", strings!["onnx/dpdfnet8_48khz_hr.onnx"], "sound denoise --voice: keep only the voice, whatever else is heard (DPDFNet). 15 MB", "Apache-2.0")
+            },
+        ),
         (
             "stems",
             // Demucs v4 (htdemucs) as one ONNX file, the spectrogram steps inside it; its weights stored as 16-bit.
