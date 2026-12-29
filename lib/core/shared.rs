@@ -18,7 +18,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -313,6 +313,24 @@ fn run_and_listen<S: AsRef<str>>(program: &str, args: &[S], env: &[(&str, &str)]
         bail!("{program} failed: {}", if details.is_empty() { output.status.to_string() } else { details });
     }
     Ok((output.stdout, details))
+}
+
+/// Run a program and hand on its stdout line by line, so that a long answer is never held whole.
+pub fn run_lines<S: AsRef<str>>(program: &str, args: &[S], mut each: impl FnMut(&str)) -> Result<()> {
+    let (messages, stderr) = Messages::new()?;
+    let mut command = Process::new(program_path(program));
+    command.args(args.iter().map(|a| a.as_ref())).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
+    let mut child = spawn_safely(&mut command).map_err(|error| not_installed(program, error))?;
+    let mut lines = std::io::BufReader::new(child.stdout.take().context("no pipe")?);
+    let mut line = String::new();
+    while lines.read_line(&mut line)? > 0 {
+        each(line.trim_end());
+        line.clear();
+    }
+    if !child.wait()?.success() {
+        bail!("{program} failed: {}", messages.read().trim());
+    }
+    Ok(())
 }
 
 // ---------- Starting programs safely ----------
@@ -1122,6 +1140,9 @@ pub struct Stream {
     /// When it starts in its file, in seconds (sound and picture can start apart).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_time: Option<f64>,
+    /// The steps its times are counted in, in seconds (0.01 in a GIF).
+    #[serde(skip)]
+    pub time_step: f64,
     /// How many frames it has, when the file says (.mp4 and .mov do).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<u64>,
@@ -1275,6 +1296,7 @@ pub fn probe(input: &str) -> Result<Probe> {
             avg_frame_rate: text(&s["avg_frame_rate"]).filter(|rate| rate != "0/0").unwrap_or_default(),
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
             start_time: s["start_time"].as_str().map(js_number).filter(|start| start.is_finite()),
+            time_step: s["time_base"].as_str().and_then(|step| step.split_once('/')).map_or(0.0, |(a, b)| js_number(a) / js_number(b)),
             frames: s["nb_frames"].as_str().and_then(|frames| frames.parse().ok()),
             turned: s["side_data_list"].as_array().into_iter().flatten().any(|side| !side["displaymatrix"].is_null()),
             upright: s["side_data_list"].as_array().into_iter().flatten().find_map(|side| side["displaymatrix"].as_str()).and_then(upright_filter),
@@ -2860,9 +2882,15 @@ fn check_output_format(output: &str, usage: &str) -> Result<()> {
     Ok(())
 }
 
-// A single output file is written under a temporary name first (folders, and sequences like frame-%04d.png, are not).
+// A single output file is written under a temporary name first (folders, and pictures in a row like frame-%04d.png, are not).
 fn writes_one_file(output: &str) -> bool {
-    !extension(output).is_empty() && !output.contains('%') && !Path::new(output).is_dir()
+    !extension(output).is_empty() && !is_picture_row(output) && !Path::new(output).is_dir()
+}
+
+// Does ffmpeg number the pictures it writes here (%d, %04d)? In any other name a % is a % ("100%good.mp4").
+fn is_picture_row(output: &str) -> bool {
+    has_extension(output, &["png", "jpg", "jpeg", "webp", "avif", "tif", "tiff", "bmp", "gif"])
+        && output.split('%').skip(1).any(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('d'))
 }
 
 // The file a path names: a symbolic link is followed to the file it points at (even one not made yet).

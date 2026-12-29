@@ -553,65 +553,77 @@ fn clip_info(path: &str) -> Result<video::VideoInfo> {
     once(&KNOWN, path, || {
         let mut info = video::info(path)?;
         if info.duration == 0.0 && info.width > 0 {
-            // A stream without a length (raw H.264, a browser's recording): its pictures tell. One alone is a still.
-            let pictures = pictures_in(path, "v:0", None)?;
+            // A stream without a length (raw H.264, a browser's recording): its pictures tell. (A picture file has none.)
+            let pictures = pictures_in(path, "v:0", None, false)?;
             let end = pictures.iter().map(|picture| picture.time + picture.long).fold(0.0, f64::max);
             let start = pictures.iter().map(|picture| picture.time).fold(end, f64::min);
-            info.duration = if pictures.len() > 1 { end - start } else { 0.0 };
+            let kind = clip_streams(path)?.format.format_name;
+            info.duration = if kind.contains("image2") || kind.ends_with("_pipe") { 0.0 } else { end - start };
         }
         Ok(info)
     })
 }
 
-// A picture in a video file, without decoding it: when it shows and for how long (in the file's own seconds), and a
-// checksum of its data.
-#[derive(Debug, PartialEq)]
+// A picture in a video file, without decoding it: when it shows and for how long (in the file's own seconds).
 struct Pictured {
-    time: f64,
+    time: f64, // NaN while it is not known
     long: f64,
-    data: String,
+    whole: bool, // it needs no other picture (a key frame)
+    sum: u32,    // a checksum of its data, when that is asked for
 }
 
 // The pictures of a file's video stream. between: only those around these times (from the key frame before the first).
-fn pictures_in(file: &str, stream: &str, between: Option<[f64; 2]>) -> Result<Vec<Pictured>> {
+// sums: with their checksums, for which ffprobe reads all of the file's data.
+fn pictures_in(file: &str, stream: &str, between: Option<[f64; 2]>, sums: bool) -> Result<Vec<Pictured>> {
     let mut args = strings!["-v", "error", "-select_streams", stream];
     if let Some([from, to]) = between {
         args.extend(strings!["-read_intervals", format!("{}%{}", num(from), num(to))]);
     }
-    args.extend(strings!["-show_data_hash", "CRC32", "-show_entries", "packet=pts_time,duration_time,flags,data_hash", "-of", "json", file]);
-    let listed: Value = match run("ffprobe", &args) {
-        Ok(text) => serde_json::from_str(&text)?,
-        Err(_) if between.is_some() => return pictures_in(file, stream, None), // a raw stream cannot be searched
-        Err(error) => return Err(error),
-    };
-    let number = |packet: &Value, key: &str| packet[key].as_str().map(js_number).filter(|n| n.is_finite());
-    // The file can ask for some of them not to be shown (D: discard), as in a clip cut without encoding it again.
-    let packets: Vec<&Value> = listed["packets"].as_array().into_iter().flatten().filter(|p| !p["flags"].as_str().unwrap_or("").contains('D')).collect();
-    if packets.is_empty() && between.is_some() {
-        return pictures_in(file, stream, None);
+    if sums {
+        args.extend(strings!["-show_data_hash", "CRC32"]);
     }
-    let timed = packets.iter().all(|packet| number(packet, "pts_time").is_some());
+    args.extend(strings!["-show_entries", "packet=pts_time,duration_time,flags,data_hash", "-of", "compact=p=0", file]);
     let mut pictures: Vec<Pictured> = Vec::new();
-    let (mut latest, mut end, mut moved) = (f64::MIN, f64::MIN, 0.0);
-    for (n, packet) in packets.iter().enumerate() {
-        let long = number(packet, "duration_time").unwrap_or(0.0);
-        let mut time = number(packet, "pts_time").filter(|_| timed).unwrap_or(n as f64 * long) + moved;
-        if time < latest && packet["flags"].as_str().unwrap_or("").contains('K') {
-            // Recordings put one after another: the times begin again, and ffmpeg goes on from where it was.
-            moved += end - time;
-            time = end;
+    let read = run_lines("ffprobe", &args, |line| {
+        let mut picture = Pictured { time: f64::NAN, long: 0.0, whole: false, sum: 0 };
+        let mut shown = false;
+        for (key, value) in line.split('|').filter_map(|field| field.split_once('=')) {
+            match key {
+                "pts_time" => picture.time = value.parse().unwrap_or(f64::NAN),
+                "duration_time" => picture.long = value.parse().unwrap_or(0.0),
+                // The file can ask for some not to be shown (D: discard), as in a clip cut without encoding it again.
+                "flags" => (picture.whole, shown) = (value.contains('K'), !value.contains('D')),
+                "data_hash" => picture.sum = u32::from_str_radix(value.trim_start_matches("CRC32:"), 16).unwrap_or(0),
+                _ => {}
+            }
         }
-        latest = latest.max(time);
-        end = end.max(time + long);
-        pictures.push(Pictured { time, long, data: packet["data_hash"].as_str().unwrap_or("").to_string() });
+        if shown {
+            pictures.push(picture);
+        }
+    });
+    if between.is_some() && (read.is_err() || pictures.is_empty()) {
+        return pictures_in(file, stream, None, sums); // a raw stream cannot be searched
+    }
+    read?;
+    let timed = pictures.iter().all(|picture| !picture.time.is_nan());
+    let (mut latest, mut end, mut moved) = (f64::MIN, f64::MIN, 0.0);
+    for (n, picture) in pictures.iter_mut().enumerate() {
+        picture.time = if timed { picture.time } else { n as f64 * picture.long } + moved;
+        if picture.time < latest && picture.whole {
+            // Recordings put one after another: the times begin again, and ffmpeg goes on from where it was.
+            moved += end - picture.time;
+            picture.time = end;
+        }
+        latest = latest.max(picture.time);
+        end = end.max(picture.time + picture.long);
     }
     Ok(pictures)
 }
 
 // The pictures of a video joEdit made, which must hold every frame at its time: an encoder can end well without having
 // written them all. by: who made it, for the error (run_command starts again in software when that is NVIDIA's encoder).
-fn made_whole(file: &str, count: i64, fps: f64, by: &str) -> Result<Vec<Pictured>> {
-    let pictures = pictures_in(file, "v:0", None)?;
+fn made_whole(file: &str, count: i64, fps: f64, by: &str, sums: bool) -> Result<Vec<Pictured>> {
+    let pictures = pictures_in(file, "v:0", None, sums)?;
     if pictures.len() as i64 != count {
         bail!("{by} wrote {} of {count} frames. Render again; if it happens again, run: {CLI} doctor", pictures.len());
     }
@@ -633,6 +645,21 @@ fn reading_from(from: f64, late: f64, file_start: f64) -> (Vec<String>, String) 
     }
     // (A raw stream cannot seek at all, not even to 0.)
     (if from > 0.0 { strings!["-ss", num(from)] } else { Vec::new() }, String::new())
+}
+
+// Where to begin reading the picture of a file that has no list of its key frames (.ts, .mts, .mpg). There ffmpeg lands
+// somewhere before `from`, and shows nothing until the next key frame comes, which can be after it. So reading begins a
+// little before the last key frame up to `from`; or at the start of the file, when there is none in the ten seconds before.
+// Answers like reading_from.
+fn reading_from_key(file: &str, stream: &str, from: f64, file_start: f64) -> Result<(Vec<String>, String)> {
+    let moment = file_start + from;
+    let near = pictures_in(file, stream, Some([round_to((moment - 10.0).max(0.0), 4), round_to(moment + 0.1, 4)]), false)?;
+    let key = near.iter().filter(|picture| picture.whole && picture.time <= moment + 1e-6).map(|picture| picture.time).reduce(f64::max);
+    let begin = round_to(key.unwrap_or(0.0) - file_start - 0.3, 6);
+    if begin <= 0.0 {
+        return Ok(reading_from(from, f64::INFINITY, file_start));
+    }
+    Ok((strings!["-ss", num(begin)], format!("PTS-{}/TB", num(round_to(from - begin, 6)))))
 }
 
 // How long after the file's start a stream starts. Less than 0.1 s is how files are written, not how they were meant.
@@ -658,7 +685,8 @@ fn move_file(from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-// What is written beside a cached part or picture: how to know the file again, and what the check saw in the picture.
+// What is written beside a cached part, picture or sound of the scenes: how to know the file again, and what the check saw
+// in the picture.
 #[derive(Debug, Serialize, Deserialize)]
 struct Kept {
     sha256: String,
@@ -669,15 +697,20 @@ fn card_of(file: &str) -> String {
     path_string(Path::new(file).with_extension("json"))
 }
 
-// Put a video into the cache, once it is known to be whole. Its card comes last: without one that fits, it is not cached.
-fn keep(made: &str, file: &str, count: i64, ctx: &Ctx) -> Result<()> {
-    made_whole(made, count, ctx.fps, &encoder(false, ctx)[1])?;
+// Put a video into the cache, once it is known to be whole.
+fn keep_video(made: &str, file: &str, count: i64, ctx: &Ctx) -> Result<()> {
+    made_whole(made, count, ctx.fps, &encoder(false, ctx)[1], false)?;
+    keep(made, file)
+}
+
+// Put a file into the cache. Its card comes last: without one that fits, it is not cached.
+fn keep(made: &str, file: &str) -> Result<()> {
     let sha256 = sha256_of(Path::new(made))?;
     move_file(made, file)?;
     write_json_file(card_of(file), &Kept { sha256, seen: None })
 }
 
-// The card of a cached video, when the file is there and still the one that was put there.
+// The card of a cached file, when the file is there and still the one that was put there.
 fn kept(file: &str) -> Option<Kept> {
     let card: Kept = read_json_as(&card_of(file)).ok()?;
     (sha256_of(Path::new(file)).ok()? == card.sha256).then_some(card)
@@ -1724,8 +1757,8 @@ impl Running {
 
 // Read `count` frames of `bytes` bytes from ffmpeg and send them on; answers how many came (a clip may be over before) and
 // ffmpeg's messages. Buffers that come back through `spare` are filled again (no new memory per frame). The last frame
-// goes on when ffmpeg has ended well.
-fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, frames: &mpsc::SyncSender<Result<Vec<u8>>>, spare: &mpsc::Receiver<Vec<u8>>) -> Result<(i64, String)> {
+// goes on when ffmpeg has ended well. early: so many at the start are not wanted (unless no other comes).
+fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, early: i64, count: i64, frames: &mpsc::SyncSender<Result<Vec<u8>>>, spare: &mpsc::Receiver<Vec<u8>>) -> Result<(i64, String)> {
     let (running, stdout) = Running::start(args, cwd, false)?;
     let mut last: Option<Vec<u8>> = None;
     let mut came = 0;
@@ -1741,6 +1774,7 @@ fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, fra
         }
         came += 1;
         if let Some(ready) = last.replace(buffer)
+            && came - 2 >= early
             && frames.send(Ok(ready)).is_err()
         {
             running.stop(); // nobody wants more frames
@@ -1913,7 +1947,11 @@ impl Footage {
         // begun before it, and is all there is when `to` comes before the next one.
         let file_start = probed.format.start_time.unwrap_or(0.0);
         let late = lateness(stream, &probed);
-        let (seek, times) = reading_from(play.from, late, file_start);
+        let unlisted = play.from > 0.0 && ["mpegts", "mpeg"].contains(&probed.format.format_name.as_str());
+        let (seek, times) = match unlisted && late <= play.from {
+            true => reading_from_key(play.file, &stream.index.to_string(), play.from, file_start)?,
+            false => reading_from(play.from, late, file_start),
+        };
         let mut args = strings!["-hide_banner", "-loglevel", "error"];
         let mut filters = Vec::new();
         if let Some((before, steady)) = steady_size(stream) {
@@ -1927,7 +1965,7 @@ impl Footage {
         let (crop, folder) = play.crop.unzip();
         filters.extend(crop);
         if play.speed != 1.0 {
-            filters.push(format!("setpts=PTS/{}", num(play.speed)));
+            filters.push(format!("settb=AVTB,setpts=PTS/{}", num(play.speed))); // (in fine steps: see `rounding`)
         }
         filters.push(fps_on_screen(ctx.fps));
         let mut shape = Vec::new();
@@ -1947,30 +1985,34 @@ impl Footage {
         };
         let bytes = format.packing.bytes(size.0, size.1);
         let stream_start = stream.start_time.unwrap_or(0.0);
+        // ffmpeg counts the time from `from` in the stream's own steps (a hundredth of a second in a GIF, a whole picture in
+        // an .avi). So a picture can come half a step earlier.
+        let step = stream.time_step;
+        let rounding = step * 0.5 / play.speed;
         // How long the file says it goes on after `from`.
         let stated = stream.duration.map(|long| long + late).or(probed.format.duration).unwrap_or(0.0) - play.from;
         let (frames_in, frames) = mpsc::sync_channel(3);
         let (spare, spare_out) = mpsc::channel();
         let (file, stream, from, reads, speed, fps) = (play.file.to_string(), stream.index.to_string(), play.from, play.reads, play.speed, ctx.fps);
         threads.spawn(move || {
-            // The scene's last frame before the clip is over: the last picture it has in the seconds it plays begins there or
-            // earlier. (Played faster, that picture can be over before a frame would show it.) without: so many pictures at
-            // the end do not count.
+            // The scene's last frame before the clip is over, at the least: the last picture it has in the seconds it plays
+            // begins there or earlier. (Played faster, that picture can be over before a frame would show it.) without: so
+            // many pictures at the end do not count.
             let last_frame = |without: usize| -> Result<i64> {
                 // (ffmpeg takes a picture that starts a little late in some files, MPEG-TS for one, as their start.)
                 let start = (file_start + from).max(if late > from { 0.0 } else { stream_start });
-                let mut pictures = pictures_in(&file, &stream, Some([round_to(start.max(0.0), 4), round_to(start + reads + 1.0, 4)]))?;
+                let mut pictures = pictures_in(&file, &stream, Some([round_to(start.max(0.0), 4), round_to(start + reads + 1.0, 4)]), false)?;
                 pictures.sort_by(|a, b| b.time.total_cmp(&a.time));
-                let shown = |time: f64| ((time / speed - 0.001) * fps - 0.01).ceil() as i64; // as fps_on_screen counts
-                let last = pictures.iter().filter(|picture| picture.time - start < reads - 0.0005).nth(without);
+                let shown = |time: f64| ((time / speed - rounding - 0.001) * fps - 0.01).ceil() as i64; // as fps_on_screen counts
+                let last = pictures.iter().filter(|picture| picture.time - start < reads - step.max(0.0005)).nth(without);
                 Ok(last.map_or(0, |last| match last.time - start {
                     begins if last.long > 0.0 => shown(begins).min(shown(begins + last.long) - 1),
                     begins => shown(begins),
                 }).max(0))
             };
             let read = || -> Result<()> {
-                // A clip that is over before `skip` still has a last frame to hold.
-                let first = if skip > 0 { skip.min(last_frame(0)?) } else { 0 };
+                // A clip that is over before `skip` still has a last frame to hold (the one before it, when it is damaged).
+                let first = if skip > 0 { skip.min(last_frame(1)?) } else { 0 };
                 if first > 0 {
                     filters.push(format!("trim=start_frame={first}"));
                 }
@@ -1980,7 +2022,7 @@ impl Footage {
                 args.extend(seek);
                 args.extend(strings!["-i", file]);
                 args.extend(strings!["-map", format!("0:{stream}"), "-vf", filters.join(","), "-frames:v", count - first, "-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
-                let (came, messages) = read_source(&args, folder.as_deref(), bytes, count - first, &frames_in, &spare_out)?;
+                let (came, messages) = read_source(&args, folder.as_deref(), bytes, skip - first, count - first, &frames_in, &spare_out)?;
                 if came == count - first {
                     return Ok(());
                 }
@@ -2953,7 +2995,7 @@ fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &Cap
                     let footage = has_footage(movie, &frames, plan);
                     let frames = frames.count() as i64;
                     let writer = writer_args(&partial, frames, footage, share, ctx);
-                    let made = render_part(movie, *n, plan, words, &writer, ahead, ctx).and_then(|()| keep(&partial, file, frames, ctx));
+                    let made = render_part(movie, *n, plan, words, &writer, ahead, ctx).and_then(|()| keep_video(&partial, file, frames, ctx));
                     if let Err(error) = made {
                         // The first scene that failed is the one to tell about.
                         let mut trouble = trouble.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3099,9 +3141,15 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
     }
     let key = fingerprint(json_text(&json!({ "scenes": recipe, "lengths": lengths, "cuts": cuts, "CACHE_VERSION": CACHE_VERSION })));
     let file = ctx.cache_file(&format!("sound-{key}.wav"));
-    if Path::new(&file).exists() {
+    if kept(&file).is_some() {
         touch(&file)?;
         return Ok(file);
+    }
+    // -copyts (see reading_from) counts for everything one ffmpeg reads. So a clip that needs it is read by one of its own.
+    for (n, stretch) in stretches.iter_mut().enumerate().filter(|(_, stretch)| stretch.input.iter().any(|arg| arg == "-copyts")) {
+        let alone = ctx.temp_file(&format!("late-{n}.w64"));
+        join_stretches(std::slice::from_ref(stretch), &strings!["-c:a", "pcm_f32le", alone])?;
+        (stretch.input, stretch.filters) = (strings!["-i", alone], "anull".into());
     }
     // A few at a time into longer stretches (in float samples, so nothing is lost), until few enough are left. Where the
     // crossfades into and out of a stretch overlap, the order matters: it goes on from what is joined so far.
@@ -3127,8 +3175,8 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
     }
     let partial = ctx.temp_file("joined.wav");
     join_stretches(&stretches, &strings!["-c:a", "pcm_s16le", "-t", num(round_to(length, 4)), partial])?;
-    move_file(&partial, &file)?;
-    prune_cache(&ctx.cache, "sound", "wav", 6, &[])?;
+    keep(&partial, &file)?;
+    prune_cache(&ctx.cache, "sound", "wav", 6, &["json"])?;
     Ok(file)
 }
 
@@ -3507,6 +3555,7 @@ fn encode_sound(mixed: &str, output: &str, length: f64, ceiling: Option<f64>, ct
     args.extend(match extension(output).as_str() {
         "wav" => strings!["-c:a", "pcm_s16le"],
         "mp3" => strings!["-c:a", "libmp3lame", "-b:a", bitrate],
+        "mka" => strings!["-c:a", "aac", "-b:a", bitrate],
         _ => strings!["-c:a", "aac", "-b:a", bitrate, "-movflags", "+faststart"],
     });
     args.extend(strings!["-t", num(round_to(length, 3)), output]);
@@ -3529,6 +3578,8 @@ fn mux(picture: &str, sound: &str, output: &str, length: f64, ctx: &Ctx) -> Resu
 // Put picture and sound together, and look at the picture for the check meanwhile. A cached picture is looked at once: what
 // it showed is on its card. That goes for the film as long as its pictures are the same ones, byte for byte.
 fn finish_film(picture: &str, sound: &str, output: &str, count: i64, ctx: &Ctx) -> Result<PictureMoments> {
+    // A film that is there already stays until this one is whole.
+    let made = if Path::new(output).exists() { temporary_sibling(output) } else { output.to_string() };
     std::thread::scope(|scope| {
         let looked = scope.spawn(|| -> Result<PictureMoments> {
             let mut card: Kept = read_json_as(&card_of(picture))?;
@@ -3538,11 +3589,12 @@ fn finish_film(picture: &str, sound: &str, output: &str, count: i64, ctx: &Ctx) 
             }
             Ok(card.seen.unwrap_or_default())
         });
-        let made = mux(picture, sound, output, count as f64 / ctx.fps, ctx).and_then(|()| made_whole(output, count, ctx.fps, "ffmpeg"));
-        if made.is_err() {
-            let _ = fs::remove_file(output); // half a film is none
+        let film = mux(picture, sound, &made, count as f64 / ctx.fps, ctx).and_then(|()| made_whole(&made, count, ctx.fps, "ffmpeg", true));
+        let film = film.and_then(|film| if made == output { Ok(film) } else { move_file(&made, output).map(|()| film) });
+        if film.is_err() {
+            let _ = fs::remove_file(&made); // half a film is none
         }
-        let same = made?.iter().map(|one| &one.data).eq(pictures_in(picture, "v:0", None)?.iter().map(|one| &one.data));
+        let same = film?.iter().map(|one| one.sum).eq(pictures_in(picture, "v:0", None, true)?.iter().map(|one| one.sum));
         let seen = looked.join().unwrap_or_else(|_| Err(anyhow!("Looking at the picture failed.")))?;
         if same { Ok(seen) } else { picture_moments(output) }
     })
@@ -3781,7 +3833,9 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
 
         // 3. The parts of the picture, a few at the same time; meanwhile the music, the voice-over, the mix and its AAC.
         let mixed = ctx.temp_file("mix-final.wav");
-        let finished = ctx.temp_file(&format!("sound.{}", if sound_only { extension(output) } else { "m4a".into() }));
+        // (AAC starts with 21 ms that are not to be heard. An .mkv film knows that only when it takes its sound from an .mka.)
+        let kind = if sound_only { extension(output) } else if has_extension(output, &["mkv"]) { "mka".into() } else { "m4a".into() };
+        let finished = ctx.temp_file(&format!("sound.{kind}"));
         let mut tracks = movie.audio.clone().unwrap_or_default();
         let cached = std::thread::scope(|scope| -> Result<usize> {
             let helper = std::thread::Builder::new().stack_size(16 << 20);
@@ -3825,7 +3879,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
                 job_progress("movie: finishing the picture");
                 let partial = ctx.temp_file(&format!("picture.{}", codec.extension()));
                 join_parts(&parts, &partial, plan.total, ctx)?;
-                keep(&partial, &picture_file, plan.total, ctx)?;
+                keep_video(&partial, &picture_file, plan.total, ctx)?;
                 Ok(cached)
             })();
             let sounds = sounds.join().unwrap_or_else(|_| Err(anyhow!("Making the sound failed.")));
