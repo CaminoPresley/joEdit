@@ -484,7 +484,7 @@ pub fn ffmpeg_counted<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<Op
     all.extend(bt709(args));
     // NVIDIA's encoder takes 0.2 s longer to start than x264: too long for a few seconds of video.
     let pixels: f64 = all.windows(2).filter(|pair| pair[0] == "-i").map(|pair| video_facts(&pair[1]).pixels).sum();
-    if pixels > 0.0 && pixels < 100e6 {
+    if pixels > 0.0 && pixels < 100e6 || small_picture(&all) {
         all = without_nvenc(&all).unwrap_or(all);
     }
     let result = run_and_listen("ffmpeg", &reading_alpha(&all), &[], cwd);
@@ -671,10 +671,22 @@ pub fn nvenc(codec: &str, quality: f64) -> Vec<String> {
     args
 }
 
-/// The picture sizes NVIDIA's encoder takes.
+// Below this width x264 is faster than NVIDIA's encoder (14,400 frames: 160 wide 2.7 against 3.8 s, 240 wide 4.0 against
+// 3.9, 320 wide 4.8 against 3.9). x265 never is.
+const NVENC_FROM: u32 = 240;
+
+/// The picture sizes NVIDIA's encoder is used for.
 pub fn nvenc_takes(codec: &str, width: u32, height: u32) -> bool {
-    let most = if codec == "h264" { 4096 } else { 8192 };
-    (146..=most).contains(&width) && (50..=most).contains(&height)
+    let (least, most) = if codec == "h264" { (NVENC_FROM, 4096) } else { (146, 8192) };
+    (least..=most).contains(&width) && (50..=most).contains(&height)
+}
+
+// Does this ffmpeg command make a picture under NVENC_FROM? As wide as its last scale or crop says, or else its first video.
+fn small_picture(args: &[String]) -> bool {
+    static SIZE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:scale|crop)=(\d+):").expect("size pattern"));
+    let value = |name: &str| args.windows(2).find(|pair| pair[0] == name).map_or("", |pair| pair[1].as_str());
+    let width = SIZE.captures_iter(value("-vf")).last().and_then(|size| size[1].parse().ok()).unwrap_or(video_facts(value("-i")).width);
+    width > 0 && width < NVENC_FROM
 }
 
 // The same ffmpeg command with x264 in place of NVIDIA's encoder (None: it does not use it).
@@ -763,6 +775,7 @@ pub fn reading_alpha<S: AsRef<str>>(args: &[S]) -> Vec<String> {
 // command that runs ffmpeg many times probes each input once.
 #[derive(Debug, Clone, Copy, Default)]
 struct VideoFacts {
+    width: u32,
     hdr: bool,
     alpha_decoder: Option<&'static str>,
     pixels: f64, // of all its frames together
@@ -784,7 +797,7 @@ fn video_facts(path: &str) -> VideoFacts {
     if let Some(found) = VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return *found;
     }
-    let facts = |p: Probe| p.video().map(|v| VideoFacts { hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder(), pixels: f64::from(v.width) * f64::from(v.height) * v.avg_fps() * p.duration() });
+    let facts = |p: Probe| p.video().map(|v| VideoFacts { width: v.width, hdr: v.is_hdr(), alpha_decoder: v.alpha_decoder(), pixels: f64::from(v.width) * f64::from(v.height) * v.avg_fps() * p.duration() });
     let found = probe(path).ok().and_then(facts).unwrap_or_default();
     VIDEO_FACTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found);
     found
