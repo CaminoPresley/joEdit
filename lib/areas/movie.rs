@@ -527,41 +527,31 @@ fn file_stamp(base: &str, path: &str) -> Result<String> {
     Ok(format!("{path}:{}:{modified}", stats.len()))
 }
 
-// What is known of the files read so far, by their stamps: a changed file is read again.
-type Known<T> = LazyLock<Mutex<HashMap<String, T>>>;
-
-// Read something of a file once: a movie asks about the same files many times, and each ffprobe run takes a moment.
-fn once<T: Clone>(known: &Known<T>, path: &str, read: impl FnOnce() -> Result<T>) -> Result<T> {
-    let key = file_stamp("", path)?;
-    if let Some(found) = known.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
-        return Ok(found.clone());
-    }
-    let found = read()?;
-    known.lock().unwrap_or_else(PoisonError::into_inner).insert(key, found.clone());
-    Ok(found)
-}
-
-// A clip's streams.
-fn clip_streams(path: &str) -> Result<Probe> {
-    static KNOWN: Known<Probe> = LazyLock::new(Default::default);
-    once(&KNOWN, path, || probe(path))
-}
-
 // What a clip holds, and how long it is.
 fn clip_info(path: &str) -> Result<video::VideoInfo> {
-    static KNOWN: Known<video::VideoInfo> = LazyLock::new(Default::default);
-    once(&KNOWN, path, || {
-        let mut info = video::info(path)?;
-        if info.duration == 0.0 && info.width > 0 {
-            // A stream without a length (raw H.264, a browser's recording): its pictures tell. (A picture file has none.)
-            let pictures = pictures_in(path, "v:0", None, false)?;
-            let end = pictures.iter().map(|picture| picture.time + picture.long).fold(0.0, f64::max);
-            let start = pictures.iter().map(|picture| picture.time).fold(end, f64::min);
-            let kind = clip_streams(path)?.format.format_name;
-            info.duration = if kind.contains("image2") || kind.ends_with("_pipe") { 0.0 } else { end - start };
-        }
-        Ok(info)
-    })
+    // The lengths that had to be looked up, by the files' stamps: a movie asks about the same files many times.
+    static LENGTHS: LazyLock<Mutex<HashMap<String, f64>>> = LazyLock::new(Default::default);
+    let mut info = video::info(path)?;
+    if info.duration == 0.0 && info.width > 0 {
+        let stamp = file_stamp("", path)?;
+        let known = LENGTHS.lock().unwrap_or_else(PoisonError::into_inner).get(&stamp).copied();
+        info.duration = known.map_or_else(|| length_of_pictures(path), Ok)?;
+        LENGTHS.lock().unwrap_or_else(PoisonError::into_inner).insert(stamp, info.duration);
+    }
+    Ok(info)
+}
+
+// The length of a stream that does not say it (raw H.264, a browser's recording): its pictures tell. (A picture file has
+// none.)
+fn length_of_pictures(path: &str) -> Result<f64> {
+    let kind = probe(path)?.format.format_name;
+    if kind.contains("image2") || kind.ends_with("_pipe") {
+        return Ok(0.0);
+    }
+    let pictures = pictures_in(path, "v:0", None, false)?;
+    let end = pictures.iter().map(|picture| picture.time + picture.long).fold(0.0, f64::max);
+    let start = pictures.iter().map(|picture| picture.time).fold(end, f64::min);
+    Ok(end - start)
 }
 
 // A picture in a video file, without decoding it: when it shows and for how long (in the file's own seconds).
@@ -621,7 +611,7 @@ fn pictures_in(file: &str, stream: &str, between: Option<[f64; 2]>, sums: bool) 
 }
 
 // The pictures of a video joEdit made, which must hold every frame at its time: an encoder can end well without having
-// written them all. by: who made it, for the error (run_command starts again in software when that is NVIDIA's encoder).
+// written them all. by: who made it, for the error.
 fn made_whole(file: &str, count: i64, fps: f64, by: &str, sums: bool) -> Result<Vec<Pictured>> {
     let pictures = pictures_in(file, "v:0", None, sums)?;
     if pictures.len() as i64 != count {
@@ -699,7 +689,8 @@ fn card_of(file: &str) -> String {
 
 // Put a video into the cache, once it is known to be whole.
 fn keep_video(made: &str, file: &str, count: i64, ctx: &Ctx) -> Result<()> {
-    made_whole(made, count, ctx.fps, &encoder(false, ctx)[1], false)?;
+    let by = encoder(false, ctx);
+    made_whole(made, count, ctx.fps, &by[1], false).inspect_err(|_| encoder_failed(&by))?;
     keep(made, file)
 }
 
@@ -1726,7 +1717,7 @@ impl Running {
         let mut said = None;
         if feed {
             let (file, stdout) = Messages::new()?;
-            command.args(COUNT_FRAMES).stdout(stdout);
+            command.stdout(stdout);
             said = Some(file);
         } else {
             command.stdin(Stdio::null());
@@ -1817,7 +1808,8 @@ fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, sp
 // processor cores it may count on, when other parts are made too. (Left alone, x264 starts 1.5 threads for each core of the
 // machine, and holds a frame or more for each.)
 fn writer_args(output: &str, count: i64, footage: bool, cores: Option<usize>, ctx: &Ctx) -> Vec<String> {
-    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", packing(ctx).ffmpeg()];
+    let mut args = counted_ffmpeg();
+    args.extend(strings!["-f", "rawvideo", "-pix_fmt", packing(ctx).ffmpeg()]);
     args.extend(strings!["-s", format!("{}x{}", ctx.width, ctx.height), "-r", num(ctx.fps), "-color_range", "tv"]);
     args.extend(strings!["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-i", "-"]);
     let mut rest = strings!["-an"];
@@ -1834,7 +1826,7 @@ fn writer_args(output: &str, count: i64, footage: bool, cores: Option<usize>, ct
 // ---------- Where pictures come from ----------
 
 // How a video's frames come out of ffmpeg, and what their numbers mean. Colours are worked out on the graphics chip,
-// from what the file says about itself (BT.709 when it says nothing), not by ffmpeg.
+// from what the file says about itself (or what players take when it says nothing: Stream::matrix), not by ffmpeg.
 fn footage_format(stream: &Stream) -> Format {
     let kind = stream.pix_fmt.as_deref().unwrap_or("yuv420p");
     if ["rgb", "bgr", "gbr", "argb", "abgr", "pal8", "gray", "0rgb", "0bgr"].iter().any(|start| kind.starts_with(start)) {
@@ -1853,12 +1845,10 @@ fn footage_format(stream: &Stream) -> Format {
         _ => Curve::Srgb,
     };
     let hdr = curve != Curve::Srgb;
-    let matrix = if is(&stream.color_space, &["bt2020nc", "bt2020c"]) || (hdr && stream.color_space.is_none()) {
-        Matrix::Bt2020
-    } else if is(&stream.color_space, &["smpte170m", "bt470bg", "fcc"]) {
-        Matrix::Bt601
-    } else {
-        Matrix::Bt709
+    let matrix = match stream.matrix() {
+        "bt2020nc" | "bt2020c" => Matrix::Bt2020,
+        "smpte170m" | "bt470bg" | "fcc" => Matrix::Bt601,
+        _ => Matrix::Bt709,
     };
     let gamut = if is(&stream.color_primaries, &["bt2020"]) || (hdr && stream.color_primaries.is_none()) {
         Gamut::Bt2020
@@ -1939,7 +1929,7 @@ struct Playing<'a> {
 impl Footage {
     // skip: how many of the scene's frames are not wanted; count: how many the scene has.
     fn open<'scope>(threads: Threads<'scope, '_>, play: Playing, skip: i64, count: i64, ctx: &Ctx) -> Result<Footage> {
-        let probed = clip_streams(play.file)?;
+        let probed = probe(play.file)?;
         let stream = probed.video().with_context(|| format!("{} has no picture.", play.file))?;
         let format = footage_format(stream);
         let mut size = (stream.width, stream.height);
@@ -3024,8 +3014,8 @@ fn join_parts(files: &[String], output: &str, frames: i64, ctx: &Ctx) -> Result<
     }
     let list = ctx.temp_file("parts.txt");
     fs::write(&list, files.iter().map(|file| concat_line(file)).collect::<Vec<_>>().join("\n"))?;
-    let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
-    args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output]);
+    let mut args = counted_ffmpeg();
+    args.extend(strings!["-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output]);
     let said = run("ffmpeg", &args)?;
     check_encoded(&args, true, &said, "", frames as u64)
 }
@@ -3108,7 +3098,7 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                 let (from, volume) = (scene.from.unwrap_or(0.0), scene.volume.unwrap_or(1.0));
                 let reads = footage_read(scene, *long);
                 recipe.push(json!([file_stamp("", &clip)?, from, reads, speed, volume]));
-                let probed = clip_streams(&clip)?;
+                let probed = probe(&clip)?;
                 let file_start = probed.format.start_time.unwrap_or(0.0);
                 let late = [probed.video(), probed.audio()].into_iter().flatten().map(|stream| lateness(stream, &probed)).fold(0.0, f64::max);
                 let (mut input, times) = reading_from(from, late, file_start);
@@ -3120,8 +3110,9 @@ fn join_sound(movie: &Movie, lengths: &[f64], length: f64, ctx: &Ctx) -> Result<
                     format!("asetpts={times},atrim=0:{reads},")
                 };
                 input.extend(strings!["-i", clip]);
-                // A sound that starts late is silent until then.
-                filters += &format!("aresample=async=1:first_pts=0,{}{AUDIO_FORMAT},volume={},apad,{}", tempo_filter(speed), num(volume), trimmed(*long));
+                // A sound that starts late is silent until then. (Its samples are counted anew before the silence at the end:
+                // where none are left at another speed, ffmpeg gives some without a time, and `trimmed` would never end.)
+                filters += &format!("aresample=async=1:first_pts=0,{}{AUDIO_FORMAT},volume={},asetpts=N/SR/TB,apad,{}", tempo_filter(speed), num(volume), trimmed(*long));
                 stretches.push(Stretch { input, filters, cut: *cut, length: *long });
                 silent = false;
             }

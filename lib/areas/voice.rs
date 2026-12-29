@@ -376,11 +376,10 @@ fn kokoro_voice(voice: &str) -> Result<std::sync::Arc<Vec<f32>>> {
 // The Kokoro model, on the processor (CPU, as Kokoro runs everywhere). ONNX Runtime would otherwise hand it to
 // CoreML on macOS, which takes minutes (or never finishes) to prepare this model.
 fn kokoro_model() -> Result<std::sync::Arc<std::sync::Mutex<ort::session::Session>>> {
-    use ort::session::{Session, builder::AutoDevicePolicy};
+    use ort::session::builder::AutoDevicePolicy;
     let file = require_model("kokoro")?.join("onnx").join("model.onnx");
     load_model("kokoro:model", || {
-        let session = Session::builder(&onnx_environment()?)
-            .map_err(|e| anyhow!("{e}"))?
+        let session = onnx_builder(&onnx_environment()?)?
             .with_auto_device(AutoDevicePolicy::PreferCPU)
             .map_err(|e| anyhow!("{e}"))?
             .commit_from_file(&file)
@@ -1158,7 +1157,7 @@ fn talk_frames(args: &[String], folder: &std::path::Path, output: &str, speech: 
     let mut engine = spawn_safely(command.args(args).arg("--out-dir").arg(&frames).stdout(std::process::Stdio::null()).stderr(stderr))?;
     let total = js_round(duration * TALK_FPS);
     let encoded = (|| -> Result<usize> {
-        let mut video = write_video(output, &VideoOptions { width, height, fps: TALK_FPS, audio: Some(speech.to_string()), audio_end: Some(duration), ..Default::default() })?;
+        let mut video = write_video(output, &VideoOptions { width, height, fps: TALK_FPS, audio: Some(speech.to_string()), audio_end: Some(duration), drawn: true, ..Default::default() })?;
         let file = |n: usize| frames.join(format!("talkinghead_video_{n:06}.rgb"));
         let mut n = 0;
         loop {
@@ -1265,11 +1264,10 @@ fn clone_models() -> Result<CloneModels> {
 // The decoder, run in ONNX Runtime's parallel mode: in the usual (sequential) mode, the ONNX Runtime joEdit has
 // (1.31) takes about 30 s to plan the memory of this 24,000-step model before it can run; this way, 3.
 fn clone_decoder() -> Result<Model> {
-    use ort::session::{Session, builder::AutoDevicePolicy};
+    use ort::session::builder::AutoDevicePolicy;
     let file = require_model("clone")?.join("onnx").join("conditional_decoder.onnx");
     load_model("clone:decoder", || {
-        let session = Session::builder(&onnx_environment()?)
-            .map_err(|e| anyhow!("{e}"))?
+        let session = onnx_builder(&onnx_environment()?)?
             .with_auto_device(AutoDevicePolicy::PreferCPU)
             .map_err(|e| anyhow!("{e}"))?
             .with_parallel_execution(true)

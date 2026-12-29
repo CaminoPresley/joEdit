@@ -2075,6 +2075,23 @@ fn a_late_sound_or_picture_moves_nothing_in_the_other_scenes() {
     }
 }
 
+// A scene that is over before its sound starts, or starts after it, is silent, and the next one is heard.
+#[test]
+fn a_scene_without_any_of_its_sound_ends_in_time() {
+    let dir = folder("movie-unheard", &[]);
+    let (picture, tone) = ("color=white:s=64x64:r=10:d=3", "sine=f=1000:r=48000:d=1");
+    for (name, late) in [("late.mp4", "2"), ("short.mp4", "0")] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", picture, "-itsoffset", late, "-f", "lavfi", "-i", tone, "-map", "0:v", "-map", "1:a", "-pix_fmt", "yuv420p", &at(&dir, name)]);
+    }
+    let heard = json!({ "video": "short.mp4", "duration": 1 });
+    for silent in [json!({ "video": "late.mp4", "speed": 0.5, "duration": 1 }), json!({ "video": "short.mp4", "from": 1.5, "speed": 0.5, "duration": 1 }), json!({ "video": "short.mp4", "from": 1.2, "speed": 1.5, "duration": 1 })] {
+        let movie = write(&dir, "movie.json", &json!({ "size": "64x64", "fps": 10, "master": "none", "scenes": [silent, heard] }));
+        ok(&["movie", "render", &movie, &at(&dir, "out.mp4")]);
+        let (first, second) = (level(&at(&dir, "out.mp4"), 0.0, 0.95), level(&at(&dir, "out.mp4"), 1.05, 1.95));
+        assert!(first < -60.0 && second > -30.0, "{silent}: {first} then {second}");
+    }
+}
+
 // The scenes' sound is known again in the cache like their picture: a file that was changed is made again.
 #[test]
 fn a_cached_sound_that_was_changed_is_made_again() {
