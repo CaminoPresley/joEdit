@@ -272,6 +272,21 @@ pub fn cli_in(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> R
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 
+/// A fake home that has the real ffmpeg and no AI models.
+pub fn fake_home_with_ffmpeg(name: &str) -> PathBuf {
+    let home = fake_home(name);
+    let (from, to) = (lib().join("libs").join("ffmpeg"), home.join("libs").join("ffmpeg"));
+    std::fs::create_dir_all(&to).expect("fake ffmpeg");
+    for entry in std::fs::read_dir(from).expect("ffmpeg").flatten() {
+        let copy = to.join(entry.file_name());
+        // A link when the disk has them, as the program is large.
+        if std::fs::hard_link(entry.path(), &copy).is_err() {
+            std::fs::copy(entry.path(), &copy).expect("copy ffmpeg");
+        }
+    }
+    home
+}
+
 /// A stand-in audio engine with a model in a fake home (macOS and Linux: it is a shell script): every sound it is asked
 /// for is a copy of `sound`, and a talking photo is one second of black frames of `width` x `height`.
 #[cfg(unix)]

@@ -122,52 +122,57 @@ fn picture_tile(file: &str, width: u32, label: String) -> Result<Tile> {
     Ok(tile_of(&open_picture(file)?, width, label))
 }
 
-// The frame on screen at each time, `width` wide (None after the picture's end), in the order asked for. Times close to
-// each other come from one ffmpeg that reads on; for a far one, another ffmpeg jumps there (4 open at once).
+// The frame on screen at each time, `width` wide (None after the picture's end), in the order asked for. Times are the
+// player's: 0 is the start of the file, and a picture that starts after its sound shows its first frame until then.
+// Every look at a video goes through here, so all of them agree. Times close to each other come from one ffmpeg that
+// reads on; for a far one, another ffmpeg jumps there (4 open at once).
 fn frames_at(input: &str, times: &[f64], width: u32) -> Result<impl Iterator<Item = Result<Option<Frame>>> + use<>> {
     const JUMP: f64 = 5.0; // seconds: reading on costs less than jumping, which starts at the key frame before
-    let probed = probe(input)?;
-    let video = probed.video().with_context(|| format!("\"{input}\" has no picture."))?;
-    let fps = if video.is_vfr() { video.avg_fps() } else { video.fps() };
-    let fps = if fps > 0.0 { fps } else { 30.0 };
-    let source = if video.is_hdr() { "0:v".to_string() } else { format!("0:{}", video.index) };
-    // Frame numbers. A time is often a frame's own, rounded to 10 ms, so it may be a little early.
-    let mut runs: Vec<Vec<usize>> = Vec::new();
+    const MOST: usize = 400; // times for one ffmpeg: Windows takes commands of up to 32,000 letters
+    const EARLY: f64 = 0.006; // a time is often a frame's own, rounded to 10 ms
+    let mut runs: Vec<Vec<f64>> = Vec::new();
     for time in times {
-        let frame = (time * fps + 0.3).floor().max(0.0) as usize;
         match runs.last_mut() {
-            Some(run) if run.last().is_some_and(|last| frame >= *last && (frame - last) as f64 <= JUMP * fps) => run.push(frame),
-            _ => runs.push(vec![frame]),
+            Some(run) if run.len() < MOST && run.last().is_some_and(|last| (0.0..=JUMP).contains(&(time - last))) => run.push(*time),
+            _ => runs.push(vec![*time]),
         }
     }
+    let end = match picture_length(input) {
+        0.0 => f64::INFINITY,
+        end => end + EARLY,
+    };
     let input = input.to_string();
-    let open = move |run: &[usize]| {
-        let mut wanted: Vec<String> = run.iter().map(|frame| format!("eq(n,{})", frame - run[0])).collect();
-        wanted.dedup();
-        // The chosen frames get times that follow each other, so ffmpeg fills no gaps.
-        let graph = format!("[{source}]fps={fps},select='{}',settb=1/25,setpts=N,fps=25[pre]", wanted.join("+"));
-        let start = (run[0] > 0).then(|| (run[0] as f64 - 0.5) / fps);
-        read_frames(&input, &FrameOptions { start, width: Some(width), count: Some(wanted.len() as u32), graph: Some(graph), ..Default::default() })
+    let open = move |run: &[f64]| {
+        let start = (run[0] - 0.2).max(0.0);
+        // Every frame gets the number of the first time it can be on screen at. The fps filter then keeps the last frame of
+        // each number, and repeats it for the numbers that have none: that is the frame on screen, however long it stays.
+        let limits: Vec<f64> = run.iter().map(|time| time - start + EARLY).collect();
+        let pick = format!("settb=AVTB,setpts='({})/TB',fps=1:start_time=0:round=near:eof_action=pass", times_passed(&limits, 0));
+        read_frames(&input, &FrameOptions { start: Some(start), width: Some(width), count: Some(run.len() as u32), pick: Some(pick), ..Default::default() })
     };
     let (send, receive) = std::sync::mpsc::sync_channel(2);
     std::thread::spawn(move || {
-        for some in runs.chunks(4) {
+        let mut left = runs.as_slice();
+        while !left.is_empty() {
+            // A long run keeps ffmpeg busy by itself.
+            let together = left.iter().take(4).take_while(|run| run.len() <= 10).count().max(1);
+            let (some, rest) = left.split_at(together);
+            left = rest;
             let readers: Vec<_> = some.iter().map(|run| open(run)).collect();
             for (run, reader) in some.iter().zip(readers) {
                 let mut reader = match reader {
                     Ok(reader) => reader,
                     Err(error) => return drop(send.send(Err(error))),
                 };
-                let mut last: Option<(usize, Option<Frame>)> = None;
-                for frame in run {
-                    if last.as_ref().is_none_or(|(n, _)| n != frame) {
-                        match reader.next().transpose() {
-                            Ok(read) => last = Some((*frame, read)),
-                            Err(error) => return drop(send.send(Err(error))),
-                        }
+                let mut last: Option<Frame> = None;
+                for time in run {
+                    match reader.next().transpose() {
+                        Ok(Some(frame)) => last = Some(frame),
+                        Ok(None) => {} // the video's last frame stays on screen until its end
+                        Err(error) => return drop(send.send(Err(error))),
                     }
-                    let read = last.as_ref().and_then(|(_, read)| read.clone()).map(|read| Frame { time: *frame as f64 / fps, ..read });
-                    if send.send(Ok(read)).is_err() {
+                    let shown = last.as_ref().filter(|_| *time <= end).map(|frame| Frame { time: *time, ..frame.clone() });
+                    if send.send(Ok(shown)).is_err() {
                         return; // nobody reads any more
                     }
                 }
@@ -175,6 +180,16 @@ fn frames_at(input: &str, times: &[f64], width: u32) -> Result<impl Iterator<Ite
         }
     });
     Ok(receive.into_iter())
+}
+
+// An ffmpeg expression for how many of these times (rising) a frame's own time T has passed, plus `before`. It asks for
+// the middle one first, so it stays shallow: ffmpeg refuses deep ones.
+fn times_passed(times: &[f64], before: usize) -> String {
+    if times.is_empty() {
+        return before.to_string();
+    }
+    let middle = times.len() / 2;
+    format!("if(gt(T,{:.4}),{},{})", times[middle], times_passed(&times[middle + 1..], before + middle + 1), times_passed(&times[..middle], before))
 }
 
 // One frame at each time, as tiles labelled with their timestamps.
@@ -207,24 +222,32 @@ fn picture_of(frame: Frame) -> Result<RgbaImage> {
     RgbaImage::from_raw(frame.width, frame.height, frame.pixels).context("Wrong frame size.")
 }
 
-/// How long a video's picture lasts, in seconds. This can be shorter than the file (its sound may go on after
-/// the picture ends), so frames are taken from here. 0 when unknown.
+/// When a video's picture ends, in seconds from the start of the file, as a player counts (the picture may start after
+/// the sound). The file may go on after it with sound, so frames are taken from here. A file that does not say how long
+/// it is (a live recording) is read to its end. 0 when there is no picture.
 pub fn picture_length(input: &str) -> f64 {
-    let mut command = std::process::Command::new(FFPROBE.as_str());
-    command
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration:stream_tags=DURATION:format=duration", "-of", "json", input])
-        .stdin(std::process::Stdio::null());
-    let output = output_safely(&mut command);
-    let Ok(output) = output else { return 0.0 };
-    let data: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
-    let stream = &data["streams"][0];
-    // Seconds ("2.000000"), or a clock time in the tags ("00:00:02.000000000", Matroska and WebM).
-    let seconds = |value: &Value| -> Option<f64> {
-        let text = value.as_str()?;
-        let total = text.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n))?;
-        (total > 0.0).then_some(total)
+    let Some(stream) = probe(input).ok().and_then(|probed| probed.video().map(|video| video.index.to_string())) else { return 0.0 };
+    let ask = |entries: &str| {
+        let mut command = std::process::Command::new(FFPROBE.as_str());
+        command.args(["-v", "error", "-select_streams", &stream, "-show_entries", entries, "-of", "json", input]).stdin(std::process::Stdio::null());
+        output_safely(&mut command).ok().and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok()).unwrap_or(Value::Null)
     };
-    seconds(&stream["duration"]).or_else(|| seconds(&stream["tags"]["DURATION"])).or_else(|| seconds(&data["format"]["duration"])).unwrap_or(0.0)
+    let data = ask("stream=start_time,duration:stream_tags=DURATION:format=start_time,duration");
+    // Seconds ("2.000000"), or a clock time in the tags ("00:00:02.000000000", Matroska and WebM).
+    let seconds = |value: &Value| value.as_str()?.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n));
+    let long = |value: &Value| seconds(value).filter(|length| *length > 0.0);
+    let video = &data["streams"][0];
+    let zero = seconds(&data["format"]["start_time"]).unwrap_or(0.0);
+    let start = (seconds(&video["start_time"]).unwrap_or(zero) - zero).max(0.0);
+    if let Some(length) = long(&video["duration"]) {
+        return start + length;
+    }
+    // The tag is the length in some files and the end in others, which is the same when the picture starts at 0.
+    if start < 0.05 && let Some(length) = long(&video["tags"]["DURATION"]).or_else(|| long(&data["format"]["duration"])) {
+        return length;
+    }
+    let frame = |packet: &Value| Some(seconds(&packet["pts_time"])? + seconds(&packet["duration_time"]).unwrap_or(0.0) - zero);
+    ask("packet=pts_time,duration_time")["packets"].as_array().into_iter().flatten().filter_map(frame).fold(0.0, f64::max)
 }
 
 // The last moment a frame can be read from (a frame before the picture's end).
@@ -245,9 +268,18 @@ fn frame_width(details: &video::VideoInfo, width: u32) -> u32 {
 
 // A helpful error if the file has no picture (for example an mp3).
 fn require_video(input: &str) -> Result<video::VideoInfo> {
-    let details = video::info(input)?;
+    let details = file_info(input)?;
     if details.width == 0 {
         bail!("This file has no picture. For sound, use: listen wave");
+    }
+    Ok(details)
+}
+
+// What `video info` says, with the length measured when the file does not say it.
+fn file_info(input: &str) -> Result<video::VideoInfo> {
+    let mut details = video::info(input)?;
+    if details.duration <= 0.0 {
+        details.duration = picture_length(input);
     }
     Ok(details)
 }
@@ -388,9 +420,9 @@ impl Scan {
 }
 
 // The frame rate to read a video at: its own (None), or its average when the rate changes (phones), so a frame's
-// number gives its time.
+// number gives its time. At least 25: in a video with few frames, a short one would be left out.
 fn steady_fps(input: &str) -> Result<Option<f64>> {
-    Ok(probe(input)?.video().filter(|video| video.is_vfr()).map(|video| round_to(video.avg_fps(), 3)))
+    Ok(probe(input)?.video().filter(|video| video.is_vfr()).map(|video| round_to(video.avg_fps().max(25.0), 3)))
 }
 
 // The brightness (0..255) of a frame as a small picture, SMALL wide.
@@ -1100,7 +1132,7 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
     if query.trim().is_empty() {
         bail!("Describe what to find with --query, e.g. --query \"a red car\".");
     }
-    let (top, every) = (options.top.unwrap_or(5), options.every.unwrap_or(1.0));
+    let (top, every) = (options.top.unwrap_or(5), seconds_between(options.every.unwrap_or(1.0))?);
     let is_folder = Path::new(input).is_dir();
     let files: Vec<String> = if is_folder {
         let mut names: Vec<String> = fs::read_dir(input)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| is_picture(n) || is_video(n)).collect();
@@ -1218,11 +1250,11 @@ pub fn find(input: &str, query: &str, options: &FindOptions) -> Result<Answer> {
 // The frames of a video to search: one small frame from the middle of every `every` seconds, cached in
 // .joedit-cache/find (made again when the video changes).
 fn video_candidates(file: &str, every: f64, cache_root: &Path) -> Result<Vec<Candidate>> {
-    let length = video::info(file)?.duration;
-    let folder = cache_root.join(short_hash(&format!("{}|{}|{every}", resolve(file), modified_ms(file))));
+    let length = picture_length(file);
+    let folder = cache_root.join(short_hash(&format!("2|{}|{}|{every}", resolve(file), modified_ms(file))));
     if !folder.join("done").exists() {
         fs::create_dir_all(&folder)?;
-        ffmpeg(&strings!["-i", file, "-vf", format!("fps=1/{every},scale=384:-2"), "-q:v", "3", file_in(&folder, "%05d.jpg")])?;
+        ffmpeg(&strings!["-i", file, "-vf", format!("setpts=PTS-{}/TB,{},scale=384:-2", every / 2.0, fps_on_screen(1.0 / every)), "-q:v", "3", file_in(&folder, "%05d.jpg")])?;
         fs::write(folder.join("done"), "")?;
     }
     let mut frames: Vec<String> = fs::read_dir(&folder)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".jpg")).collect();
@@ -1514,21 +1546,22 @@ fn model_width(details: &video::VideoInfo) -> u32 {
 }
 
 // The moments a video is checked at: every `every` seconds, from its first frame to its last.
-fn check_times(input: &str, details: &video::VideoInfo, every: f64) -> Vec<f64> {
+fn check_times(input: &str, details: &video::VideoInfo, every: f64) -> Result<Vec<f64>> {
     let last = last_frame_time(input, details);
-    (0..=(last / every + 0.01) as usize).map(|n| round_to(n as f64 * every, 3)).collect()
+    Ok((0..=(last / seconds_between(every)? + 0.01) as usize).map(|n| round_to(n as f64 * every, 3)).collect())
+}
+
+/// The seconds between two checks, when they can be that.
+pub fn seconds_between(every: f64) -> Result<f64> {
+    if !every.is_finite() || every < 0.001 {
+        bail!("--every is seconds between checks: a number of 0.001 or more, not {every}.");
+    }
+    Ok(every)
 }
 
 // The frame on screen at each of those moments.
-fn check_frames(input: &str, details: &video::VideoInfo, every: f64, width: u32) -> Result<Box<dyn Iterator<Item = Result<Frame>>>> {
-    // Far apart, jumping to each is quicker than reading all that lies between.
-    if every > 5.0 {
-        let times = check_times(input, details, every);
-        let frames = frames_at(input, &times, width)?;
-        return Ok(Box::new(frames.zip(times).filter_map(|(frame, time)| frame.map(|f| f.map(|f| Frame { time, ..f })).transpose())));
-    }
-    let reader = read_frames(input, &FrameOptions { fps: Some(1.0 / every), width: Some(width), on_screen: true, ..Default::default() })?;
-    Ok(Box::new(reader.ahead(2).map(|frame| frame.map(|f| Frame { time: round_to(f.time, 3), ..f }))))
+fn check_frames(input: &str, details: &video::VideoInfo, every: f64, width: u32) -> Result<impl Iterator<Item = Result<Frame>> + use<>> {
+    Ok(frames_at(input, &check_times(input, details, every)?, width)?.filter_map(Result::transpose))
 }
 
 // The same box measured in the original video's pixels.
@@ -1878,6 +1911,31 @@ pub fn faces(input: &str, options: &ObjectsOptions) -> Result<Answer> {
 
 // ---------- Read text (OCR, PP-OCRv6) ----------
 
+/// Why text is not read here, and the command that changes it (None: it is read). Every answer that leaves reading out
+/// says this. An install from before 4.1 has another reading model, which is not used any more.
+pub fn reading_left_out() -> Option<String> {
+    if is_model_installed("read") {
+        return None;
+    }
+    let old = MODELS.join("onnx-community").join("Florence-2-base-ft");
+    let old = if old.exists() { format!(" The old reading model is not used any more: you can delete {}", path_string(&old)) } else { String::new() };
+    Some(format!("The words in the picture were not read. To read them: {CLI} install read{old}"))
+}
+
+fn can_read() -> Result<()> {
+    match reading_left_out() {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
+    }
+}
+
+// Which AI models were not there, how to add each, and what to know about the reading model.
+fn not_used(missing: &[&str]) -> String {
+    let installs: Vec<String> = missing.iter().map(|model| format!("{CLI} install {model}")).collect();
+    let old = reading_left_out().filter(|_| missing.contains(&"read")).map(|why| format!(". {why}")).unwrap_or_default();
+    format!("AI models not installed (their parts are left out): {}. Add with: {}{old}", missing.join(", "), installs.join(", "))
+}
+
 /// A line of text found in a picture, with its box in pixels.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextLine {
@@ -2108,7 +2166,7 @@ fn read_line(picture: &image::RgbImage, place: &Slanted, turned: bool) -> Result
 
 // The lines of text in RGB pixels in reading order, with PP-OCRv6: one small model finds the lines, another reads each.
 fn read_lines(rgb: &[u8], width: u32, height: u32) -> Result<Vec<TextLine>> {
-    require_model("read")?;
+    can_read()?;
     let picture = image::RgbImage::from_raw(width, height, rgb.to_vec()).context("Wrong pixel count for the read model.")?;
     let mut lines = Vec::new();
     for place in text_places(&picture)? {
@@ -2167,6 +2225,7 @@ struct ShownText {
 /// Video: each text and when it is on screen, checked every `every` seconds. Answers { every, checked, texts }.
 pub fn read(input: &str, every: f64, draw: Option<&str>) -> Result<Answer> {
     require_file(input)?;
+    can_read()?;
     if is_picture(input) {
         let picture = open_picture(input)?;
         let (width, height) = picture.dimensions();
@@ -2190,7 +2249,7 @@ pub fn read(input: &str, every: f64, draw: Option<&str>) -> Result<Answer> {
         let frame = frame?;
         checks.push((frame.time, reader.read(&frame, &details)?));
     }
-    answer(json!({ "every": every, "checked": checks.len(), "texts": shown_texts(&checks, every, details.duration) }))
+    answer(json!({ "every": every, "checked": checks.len(), "texts": shown_texts(&checks, every, picture_length(input)) }))
 }
 
 // How wide the read model wants a video's frames.
@@ -2279,6 +2338,9 @@ pub fn same_picture(a: &[u8], b: &[u8], width: u32, height: u32) -> bool {
 /// The parts of a footage index.
 pub const INDEX_PARTS: &[&str] = &["cuts", "colors", "things", "faces", "text", "speech", "sounds"];
 
+// How the index looks at files. Make it one higher whenever its answers for an unchanged file change.
+const ANALYSIS: &str = "look 2";
+
 // The AI model a part needs (None: it needs none).
 fn part_model(part: &str) -> Option<&'static str> {
     match part {
@@ -2310,7 +2372,7 @@ fn look_at_video(
     wide: u32,
     mut each: impl FnMut(usize, Option<Frame>) -> Result<()>,
 ) -> Result<Vec<(&'static str, Result<Value>)>> {
-    let checks = if wanted.is_empty() { Vec::new() } else { check_times(input, details, every) };
+    let checks = if wanted.is_empty() { Vec::new() } else { check_times(input, details, every)? };
     // Every moment, with what it is for: a check (None), or a number in `also`.
     let mut moments: Vec<(f64, Option<usize>)> = checks.into_iter().map(|time| (time, None)).chain(also.iter().enumerate().map(|(n, time)| (*time, Some(n)))).collect();
     moments.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2351,7 +2413,7 @@ fn look_at_video(
             return (part, Err(error));
         }
         if part == "text" {
-            let kept = shown_texts(&texts, every, details.duration).into_iter().filter(|t| looks_like_text(&t.text));
+            let kept = shown_texts(&texts, every, picture_length(input)).into_iter().filter(|t| looks_like_text(&t.text));
             return (part, Ok(json!(kept.map(|t| json!({ "text": t.text, "start": t.start, "end": t.end })).collect::<Vec<_>>())));
         }
         let kinds = seen_moments(seen.get(part).map_or(&[], Vec::as_slice), every);
@@ -2372,7 +2434,7 @@ fn index_file(file: &str, kind: &str, every: f64, cache: &Path, parts: &[String]
     let want = |part: &str| parts.iter().any(|p| p == part) && part_model(part).is_none_or(is_model_installed);
     let mut entry = Map::new();
     entry.insert("kind".into(), json!(kind));
-    let details = if kind == "picture" { None } else { Some(video::info(file)?) };
+    let details = if kind == "picture" { None } else { Some(file_info(file)?) };
     if let Some(details) = &details {
         entry.insert("duration".into(), json!(round(details.duration)));
         if kind == "video" {
@@ -2474,15 +2536,16 @@ pub struct IndexOptions {
 
 /// One JSON log of every picture, video and sound in a folder (output default: index.json in it): size, length, cuts,
 /// colors, things, faces, text on screen, loudness, what is said and what can be heard. Read it to know the footage
-/// without opening each file. Files that did not change since the last index are not looked at again. Each AI part
-/// runs only when its model is installed. only: some of INDEX_PARTS. Progress goes to stderr, one line per file.
+/// without opening each file. Files that did not change since the last index are not looked at again, unless that failed or
+/// was done with other AI models. Each AI part runs only when its model is installed. only: some of INDEX_PARTS.
+/// Progress goes to stderr, one line per file.
 /// Answers { output, files, looked, reused, notUsed? }.
 pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Result<Answer> {
     require_file(folder)?;
     if !Path::new(folder).is_dir() {
         bail!("index looks at a folder. For one file, use look objects, look read or listen transcribe.");
     }
-    let every = options.every.unwrap_or(2.0);
+    let every = seconds_between(options.every.unwrap_or(2.0))?;
     let parts: Vec<String> = options.only.clone().unwrap_or_else(|| INDEX_PARTS.iter().map(|p| p.to_string()).collect());
     if let Some(unknown) = parts.iter().find(|p| !INDEX_PARTS.contains(&p.as_str())) {
         bail!("Unknown part \"{unknown}\" for --only. Parts: {}.", INDEX_PARTS.join(", "));
@@ -2502,8 +2565,10 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         bail!("No pictures, videos or sounds in this folder.");
     }
     let resolved = resolve(folder);
-    let all_parts = INDEX_PARTS.join(",");
     let parts_key = parts.join(",");
+    // What the answers were made with: they are made again when joEdit looks in another way, or has other AI models.
+    let models = parts.iter().filter_map(|part| part_model(part)).filter(|model| is_model_installed(model)).map(|model| format!("{}@{}", AI_MODELS[model].repo, AI_MODELS[model].revision));
+    let made_with = std::iter::once(ANALYSIS.to_string()).chain(models).collect::<Vec<_>>().join(", ");
     let mut files = Map::new();
     let mut looked = 0;
     for (n, name) in names.iter().enumerate() {
@@ -2514,7 +2579,9 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
             && old["bytes"].as_f64() == Some(bytes as f64)
             && old["modified"].as_f64() == Some(modified)
             && old["every"].as_f64() == Some(every)
-            && old["parts"].as_str().unwrap_or(&all_parts) == parts_key
+            && old["parts"].as_str() == Some(&parts_key)
+            && old["madeWith"].as_str() == Some(&made_with)
+            && old.get("error").is_none()
         {
             files.insert(name.clone(), old.clone());
             continue;
@@ -2527,6 +2594,7 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
         record.insert("modified".into(), json!(modified));
         record.insert("every".into(), json!(every));
         record.insert("parts".into(), json!(parts_key));
+        record.insert("madeWith".into(), json!(made_with));
         let kind = if is_picture(&path) { "picture" } else if is_video(&path) { "video" } else { "sound" };
         match index_file(&path, kind, every, &cache, &parts) {
             Ok(entry) => record.extend(entry),
@@ -2542,7 +2610,7 @@ pub fn index(folder: &str, output: Option<&str>, options: &IndexOptions) -> Resu
     let missing: Vec<&str> = parts.iter().filter_map(|p| part_model(p)).filter(|m| !is_model_installed(m)).collect();
     let mut result = json!({ "output": target, "files": names.len(), "looked": looked, "reused": names.len() - looked });
     if !missing.is_empty() {
-        result["notUsed"] = json!(format!("Models not installed (their parts are left out): {}. Add with: {CLI} install <name>", missing.join(", ")));
+        result["notUsed"] = json!(not_used(&missing));
     }
     answer(result)
 }
@@ -2594,7 +2662,7 @@ pub fn run_folder(kind: &str, input: &str, output: Option<&str>) -> Result<Strin
 /// Answers { file, folder, duration, width, height, fps, hasAudio, sheet, sheetTimes, scenes, motion, busiest,
 /// text?, objects?, faces?, colors, notUsed?, checkedEvery, next }.
 pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>) -> Result<Answer> {
-    let details = video::info(&require_file(input)?)?;
+    let details = file_info(&require_file(input)?)?;
     // Cover art in a music file is no picture to watch.
     if !probe(input)?.streams.iter().any(|s| s.codec_type == "video" && s.disposition.attached_pic == 0) {
         bail!("This file has no picture. For its sound, use: {CLI} listen hear {}", json_text(&input));
@@ -2602,6 +2670,7 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
     if count < 1 {
         bail!("--count must be 1 or more.");
     }
+    every.map(seconds_between).transpose()?;
     let folder = run_folder("watch", input, output)?;
     let length = match picture_length(input) {
         0.0 => details.duration,
@@ -2714,7 +2783,7 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
         Err(error) => warn(&format!("colors were left out: {error}")),
     }
     if !missing.is_empty() {
-        out["notUsed"] = json!(format!("AI models not installed (their parts are left out): {}. Add with: {CLI} install <name>", missing.join(", ")));
+        out["notUsed"] = json!(not_used(&missing));
     }
     out["checkedEvery"] = json!(checks);
     let sound = if details.has_audio { format!(" For its sound: {CLI} listen hear {}", json_text(&input)) } else { String::new() };
@@ -3824,8 +3893,8 @@ pub fn review_cut(video: &str, shots: &[ReviewShot], folder: &str) -> Result<Val
     draw_timeline(&timeline, shots, heard.as_ref(), &faults, length)?;
     pictures.insert("timeline".into(), json!(timeline));
 
-    if has_text && !is_model_installed("read") {
-        unseen.push(format!("the words on screen: {CLI} install read checks that they are there, big enough, readable and long enough"));
+    if let Some(why) = reading_left_out() {
+        unseen.push(format!("whether the words on screen are there, big enough, readable and long enough. {why}"));
     } else if shots.iter().filter_map(|s| s.text.as_ref()).flat_map(|t| t.lines()).any(|t| !t.trim().is_empty() && !looks_like_text(t)) {
         unseen.push("words on screen in this alphabet: read them in phone.png".into());
     } else if !planned {
@@ -3904,6 +3973,7 @@ fn review_take(clip: &str, still: Option<&str>, folder: Option<&str>) -> Result<
         }
     }
     let mut unseen = vec!["whether the action happens, hands and faces, and things that melt or appear: look at the strip".to_string()];
+    unseen.extend(reading_left_out().map(|why| format!("whether letters appear that nobody asked for. {why}")));
     let mut tiles = Vec::new();
     if let Some(still) = still {
         let picture = open_picture(still)?;
@@ -3979,7 +4049,7 @@ pub fn commands() -> Commands {
                 let options = ObjectsOptions {
                     what: a.flag("what").map(|w| w.split(',').map(|w| w.trim().to_string()).collect()),
                     min: a.number("min")?,
-                    every: Some(optional_number_flag(a, "every", 1.0)?),
+                    every: Some(seconds_between(optional_number_flag(a, "every", 1.0)?)?),
                     draw: a.flag_string("draw"),
                 };
                 objects(&require_file(a.arg(0))?, &options)
@@ -3988,7 +4058,7 @@ pub fn commands() -> Commands {
         (
             "faces",
             Command::new("faces <picture|video> [--min 0.7] [--every 1] [--draw boxes.png]  (needs: install faces)", |a| {
-                let options = ObjectsOptions { what: None, min: a.number("min")?, every: Some(optional_number_flag(a, "every", 1.0)?), draw: a.flag_string("draw") };
+                let options = ObjectsOptions { what: None, min: a.number("min")?, every: Some(seconds_between(optional_number_flag(a, "every", 1.0)?)?), draw: a.flag_string("draw") };
                 faces(&require_file(a.arg(0))?, &options)
             }),
         ),
@@ -3997,11 +4067,7 @@ pub fn commands() -> Commands {
             Command::new(
                 "watch <video> [--output folder] [--count 12] [--every N]  (everything about one video: shots, motion each second, text, objects and faces with times, a contact sheet and close-up strips of the busiest moments)",
                 |a| {
-                    let every = a.number("every")?;
-                    if every.is_some_and(|e| e <= 0.0) {
-                        bail!("--every is seconds, more than 0.");
-                    }
-                    watch(a.arg(0), a.flag("output"), optional_number_flag(a, "count", 12.0)?.max(0.0) as usize, every)
+                    watch(a.arg(0), a.flag("output"), optional_number_flag(a, "count", 12.0)?.max(0.0) as usize, a.number("every")?)
                 },
             ),
         ),
@@ -4033,7 +4099,7 @@ pub fn commands() -> Commands {
                 "index <folder> [--output index.json] [--every 2] [--only cuts,colors,things,faces,text,speech,sounds]  (one JSON log of all the footage; uses the AI models that are installed)",
                 |a| {
                     let options = IndexOptions {
-                        every: Some(optional_number_flag(a, "every", 2.0)?),
+                        every: Some(seconds_between(optional_number_flag(a, "every", 2.0)?)?),
                         only: a.flag("only").map(|o| o.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string).collect()),
                     };
                     index(&require_file(a.arg(0))?, a.flag("output"), &options)
@@ -4043,21 +4109,21 @@ pub fn commands() -> Commands {
         (
             "read",
             Command::new("read <picture|video> [--every 1] [--draw boxes.png]  (the text in it, with boxes; video: when each text shows; needs: install read)", |a| {
-                read(&require_file(a.arg(0))?, optional_number_flag(a, "every", 1.0)?, a.flag("draw"))
+                read(&require_file(a.arg(0))?, seconds_between(optional_number_flag(a, "every", 1.0)?)?, a.flag("draw"))
             }),
         ),
         (
             "track",
             Command::new("track <video> <track.json> [--what person|face|car|dog|...] [--every 0.2] [--min 0.5] [--draw track.png]  (needs: install objects or faces)", |a| {
                 let (input, output) = in_out(a)?;
-                let options = TrackOptions { every: Some(optional_number_flag(a, "every", 0.2)?), min: a.number("min")?, draw: a.flag_string("draw") };
+                let options = TrackOptions { every: Some(seconds_between(optional_number_flag(a, "every", 0.2)?)?), min: a.number("min")?, draw: a.flag_string("draw") };
                 track(&input, &output, a.flag("what").unwrap_or("person"), &options)
             }),
         ),
         (
             "find",
             Command::new(r#"find <video|picture|folder> --query "what to find" [--top 5] [--every 1] [--sheet matches.png]  (needs: install vision)"#, |a| {
-                let options = FindOptions { top: Some(optional_number_flag(a, "top", 5.0)? as usize), every: Some(optional_number_flag(a, "every", 1.0)?), sheet: a.flag_string("sheet") };
+                let options = FindOptions { top: Some(optional_number_flag(a, "top", 5.0)? as usize), every: Some(seconds_between(optional_number_flag(a, "every", 1.0)?)?), sheet: a.flag_string("sheet") };
                 find(&require_file(a.arg(0))?, a.flag("query").unwrap_or(""), &options)
             }),
         ),

@@ -1052,6 +1052,8 @@ pub struct Frame {
 /// on_screen (with start and fps): frame n is the one on screen at start + n / fps, also when it began before `start`
 /// (normally the first frame is the first one that begins there). So a clip read in two goes gives the frames it gives
 /// in one, and a clip shorter than a frame still gives its one picture.
+/// pick (instead of fps): a filter that goes first and chooses the frames; those before `start` reach it too, at times
+/// below 0.
 #[derive(Debug, Clone, Default)]
 pub struct FrameOptions {
     pub fps: Option<f64>,
@@ -1063,6 +1065,7 @@ pub struct FrameOptions {
     pub graph: Option<String>,
     pub inputs: Vec<String>,
     pub on_screen: bool,
+    pub pick: Option<String>,
 }
 
 /// A video's frames as RGBA pixels, one at a time (memory stays small for long videos).
@@ -1121,6 +1124,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(f) = on_screen {
         filters.push(fps_on_screen(f));
     }
+    filters.extend(options.pick.clone());
     // HDR video is tone-mapped to SDR first, like every joEdit output (see bt709).
     let hdr = video.is_hdr() && options.graph.is_none();
     if hdr {
@@ -1132,7 +1136,7 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     filters.push(scale);
     filters.push("format=rgba".to_string());
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
-    if on_screen.is_some() {
+    if on_screen.is_some() || options.pick.is_some() {
         args.push("-noaccurate_seek".to_string());
     }
     if let Some(start) = options.start.filter(|s| *s != 0.0) {

@@ -1840,6 +1840,7 @@ pub fn check(folder: &str, engines: &Engines) -> Result<Answer> {
     let time = project.timeline();
     let shots: Vec<Value> = project.film.shots.iter().zip(&time.slots).map(|(shot, slot)| json!({ "shot": shot.id, "start": round(slot.start), "end": round(slot.end), "beat": shot.beat })).collect();
     let mut out = answer(json!({ "counts": counts(&faults), "faults": faults, "length": round(time.length), "shots": shots, "unseen": PLAN_UNSEEN }))?;
+    out.extend(not_read());
     if time.estimated {
         out.insert("estimated".into(), json!("some lines are not spoken yet, so their lengths are guesses"));
     }
@@ -2984,6 +2985,7 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
     }
     let board = project.board()?;
     let mut out = answer(json!({ "made": made, "board": board }))?;
+    out.extend(not_read());
     if !choose.is_empty() {
         let mut pairs = Vec::new();
         for id in &choose {
@@ -3009,6 +3011,11 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
     }
     out.insert("next".into(), json!(next_step(&project, engines)));
     Ok(out)
+}
+
+// The words in stills, takes and the film are only checked with the reading model: an answer without it says so.
+fn not_read() -> Option<(String, Value)> {
+    look::reading_left_out().map(|why| ("notRead".to_string(), json!(why)))
 }
 
 // What can be measured about a still.
@@ -3391,6 +3398,7 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
         }
     }
     let mut out = answer(json!({ "made": made, "lines": spoken }))?;
+    out.extend(not_read());
     if !faults.is_empty() {
         out.insert("faults".into(), json!(faults));
     }

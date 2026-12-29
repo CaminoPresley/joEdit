@@ -162,6 +162,20 @@ fn the_film_in_the_guide_passes_its_own_check() {
 }
 
 #[test]
+fn a_film_that_is_not_read_says_so() {
+    let folder = film_folder("unread", &bakery());
+    let run = |home: &Path| {
+        let run = cli_in(home, home, &["film", "check", &folder], &[]);
+        serde_json::from_str::<Value>(run.stdout.trim()).unwrap_or_else(|_| panic!("{}", run.stderr))
+    };
+    let answer = run(&fake_home_with_ffmpeg("film-no-reading"));
+    assert!(answer["notRead"].as_str().is_some_and(|why| why.contains("joedit install read")), "{answer}");
+    if has_model("read") {
+        assert!(run(&lib()).get("notRead").is_none());
+    }
+}
+
+#[test]
 fn check_names_each_fault_with_its_shot_and_a_fix() {
     let folder = film_folder("film-check", &bakery());
     let good = check(&folder);
