@@ -1035,6 +1035,34 @@ fn a_replaced_file_is_not_current_or_reviewed() {
 }
 
 #[test]
+fn a_planned_dissolve_and_a_number_that_changes_are_no_unplanned_cuts() {
+    let shots = json!([
+        { "id": "light", "see": "A light room", "canvas": "light.mjs", "duration": 2 },
+        { "id": "dark", "see": "A dark room", "canvas": "dark.mjs", "duration": 2, "cut": { "type": "dissolve", "duration": 0.6 } },
+        { "id": "clock", "see": "A clock", "canvas": "clock.mjs", "duration": 3, "hold": 3 }
+    ]);
+    let folder = film_folder("film-planned-cuts", &json!({ "idea": "x", "shape": "640x360", "shots": shots }));
+    let room = |name: &str, wall: &str, thing: &str| {
+        let draw = format!("export default (ctx, t, info) => {{ ctx.fillStyle = \"{wall}\"; ctx.fillRect(0, 0, 640, 360); ctx.fillStyle = \"{thing}\"; ctx.fillRect(64 + 64 * t, 108, 192, 144); }};");
+        fs::write(at(&folder, name), draw).unwrap();
+    };
+    room("light.mjs", "#E8E4DA", "#C9A36A");
+    room("dark.mjs", "#1A1C1E", "#30343A");
+    let clock = "export default (ctx, t, info) => { ctx.fillStyle = \"#101213\"; ctx.fillRect(0, 0, 640, 360); info.text(ctx, \"07:0\" + Math.floor(t), 320, 126, { size: 108, align: \"center\", color: \"#F2F4F3\" }); };";
+    fs::write(at(&folder, "clock.mjs"), clock).unwrap();
+    ok_json(&["film", "render", &folder]);
+    let review = ok_json(&["film", "review", &folder]);
+    assert!(!codes(&review).contains(&"unplanned-cut".into()), "{review}");
+    // A shot whose own picture becomes another one is still told.
+    let jump = "export default (ctx, t, info) => { ctx.fillStyle = t < 1 ? \"#1A1C1E\" : \"#E8E4DA\"; ctx.fillRect(0, 0, 640, 360); ctx.fillStyle = \"#C9A36A\"; ctx.fillRect(t < 1 ? 64 : 300, 108, 192, 144); };";
+    fs::write(at(&folder, "clock.mjs"), jump).unwrap();
+    ok_json(&["film", "render", &folder]);
+    let review = ok_json(&["film", "review", &folder]);
+    let cuts: Vec<&Value> = review["faults"].as_array().unwrap().iter().filter(|f| f["code"] == "unplanned-cut").collect();
+    assert!(cuts.len() == 1 && cuts[0]["at"][0] == 5, "{review}");
+}
+
+#[test]
 fn a_render_that_ends_during_a_review_is_not_reviewed() {
     let folder = film_folder("film-race-pick", &two_colors());
     ok_json(&["film", "render", &folder]);

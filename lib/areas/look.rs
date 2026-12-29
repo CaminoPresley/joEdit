@@ -570,6 +570,7 @@ struct Blend {
     last: usize,
     middle: usize,
     change: f64, // how different the two pictures are
+    moved: bool, // it is one picture that the camera moves over
 }
 
 // How the camera moved from one frame to the next.
@@ -728,6 +729,17 @@ impl Camera {
         (shown(found.across) * shown(found.down / self.tall) > 0.35 && found.scale.ln().abs() * self.fps < 7.0).then_some(found)
     }
 
+    // Did the picture jump at this frame? A camera moves smoothly: a shift or a zoom that is like none of the ones just
+    // before and just after it is a cut in a moving shot. (Those of a few frames: a video can show each picture twice.)
+    fn jumps(&self, frame: usize) -> bool {
+        let still = Move { across: 0.0, down: 0.0, scale: 1.0, explained: 0.0 };
+        let away = |a: Move, b: Move| ((a.across - b.across).powi(2) + (a.down - b.down).powi(2) + (0.5 * (a.scale / b.scale).ln()).powi(2)).sqrt();
+        let Some(this) = self.real_move(frame) else { return false };
+        let near = (frame.saturating_sub(2 * self.step + 1).max(1)..=frame + 2 * self.step + 1).filter(|other| *other != frame && *other <= self.moves.len());
+        let nearest = near.filter_map(|other| self.real_move(other)).filter(|found| found.explained > 0.5).map(|found| away(this, found)).fold(away(this, still), f64::min);
+        nearest > 0.05 && nearest > 0.75 * away(this, still)
+    }
+
     // Is all that happens in these frames one picture that the camera moves over? Then its move explains nearly every change.
     // A picture that pushes another one out moves too, but by exactly its own size.
     fn moves_through(&self, first: usize, last: usize, middle: usize) -> bool {
@@ -743,19 +755,68 @@ impl Camera {
         {
             return false;
         }
-        // The whole movement, before and after these frames too (a video can show each picture for a few frames).
-        let Some(start) = Some(middle).filter(|frame| moving(*frame)).or_else(|| own.iter().copied().max_by(|a, b| change(*a).total_cmp(&change(*b)))) else { return false };
-        let (mut from, mut to) = (start, start);
+        let (from, to) = self.movement(first, last, middle);
+        (from..=to).filter(|frame| moving(*frame)).count() >= 3 && !self.pushes(first, last, middle)
+    }
+
+    // The whole movement around some frames, before and after them too (a video can show each picture for a few frames).
+    fn movement(&self, first: usize, last: usize, middle: usize) -> (usize, usize) {
+        let first = first.max(1);
+        let change = |frame: usize| self.change[frame - 1];
+        let biggest = (first..=last).max_by(|a, b| change(*a).total_cmp(&change(*b))).unwrap_or(first);
+        let moving = |frame: usize| (1..=self.change.len()).contains(&frame) && change(frame) >= 0.1 * change(biggest);
+        let (mut from, mut to) = if moving(middle) { (middle, middle) } else { (biggest, biggest) };
         while (1..=self.step + 1).any(|n| from > n && moving(from - n)) {
             from -= 1;
         }
         while (1..=self.step + 1).any(|n| moving(to + n)) {
             to += 1;
         }
+        (from, to)
+    }
+
+    // Does one picture push another one out around these frames? Then all moves by exactly one picture.
+    fn pushes(&self, first: usize, last: usize, middle: usize) -> bool {
+        let (from, to) = self.movement(first, last, middle);
         let sum = |part: fn(&Move) -> f64| (from..=to).filter_map(|frame| self.real_move(frame)).map(|found| part(&found)).sum::<f64>().abs();
         let (across, down) = (sum(|found| found.across), sum(|found| found.down) / self.tall);
-        let pushed = |one: f64, other: f64| (one - 1.0).abs() < 0.04 && other < 0.15;
-        (from..=to).filter(|frame| moving(*frame)).count() >= 3 && !pushed(across, down) && !pushed(down, across)
+        let one = |one: f64, other: f64| (one - 1.0).abs() < 0.04 && other < 0.15;
+        one(across, down) || one(down, across)
+    }
+
+    // Are the last frames, `long` of them, one picture that the camera moves over or zooms into? Then each of a few
+    // pictures spread over the movement is the one before it, moved. (From one frame to the next too little may change to
+    // tell.)
+    fn one_picture(&self, recent: &std::collections::VecDeque<Arc<Look>>, long: usize) -> bool {
+        const PARTS: usize = 8;
+        let changes = &self.change[self.change.len() - long..];
+        // Where it moves: the still frames at its ends hold next to nothing of the change.
+        let all: f64 = changes.iter().sum();
+        let still = |changes: &mut dyn Iterator<Item = &f64>| {
+            let mut sum = 0.0;
+            changes.take_while(|change| { sum += **change; sum < 0.01 * all }).count()
+        };
+        let (from, to) = (still(&mut changes.iter()), long - still(&mut changes.iter().rev()));
+        if from >= to {
+            return false;
+        }
+        let (first, long) = (recent.len() - 1 - long + from, to - from);
+        let pictures: Vec<&SmallLight> = (0..=PARTS.min(long)).map(|n| &recent[first + n * long / PARTS.min(long)].small).collect();
+        if pictures[0].rows < 12 {
+            return false;
+        }
+        let (mut all, mut told, mut before) = (0.0, 0.0, None);
+        let mut parts = Vec::new();
+        for pair in pictures.windows(2) {
+            let change: f64 = pair[0].light.iter().zip(&pair[1].light).map(|(a, b)| f64::from((a - b).powi(2))).sum();
+            let found = best_move(&pair[0].light, &pair[1].light, before);
+            before = Some(found);
+            all += change;
+            told += change * found.explained;
+            parts.push((change, found));
+        }
+        let most = parts.iter().map(|(change, _)| *change).fold(0.0, f64::max);
+        told > 0.85 * all && parts.iter().all(|(change, found)| *change < 0.3 * most || found.explained > 0.8)
     }
 
     // Is what looks like a blend around this frame one picture that a camera or a screen zooms into or out of? Then most of
@@ -815,6 +876,7 @@ struct CutMeter {
     flashes: Vec<(usize, usize)>,                  // the first frame of a flash, and the first after it
     blends: Vec<Blend>,
     camera: Camera,
+    sudden: Option<usize>, // the last frame that changed a lot
     step: usize,  // frames in about 1/25 s
     short: usize, // frames in about 0.45 s, the longest fast transition
     shot: usize,  // frames in the shortest shot: about 0.05 s, and at least 3
@@ -839,6 +901,7 @@ impl CutMeter {
             flashes: Vec::new(),
             blends: Vec::new(),
             camera: Camera { fps, step, tall: 1.0, change: Vec::new(), moves: Vec::new() },
+            sudden: None,
             step,
             short: (fps * 0.45).round() as usize,
             shot: ((fps * 0.05).round() as usize).max(3),
@@ -852,7 +915,17 @@ impl CutMeter {
             let change = Change::between(last, &now);
             let frame = self.changes.len() + 1;
             self.changes.push(change);
-            self.camera.add(&last.small, &now.small, change.size() > 0.05);
+            if change.size() > Self::MAYBE_CUT {
+                self.sudden = Some(frame);
+            }
+            let near = 2 * self.step + 1;
+            self.camera.add(&last.small, &now.small, change.size() > 0.05 || self.sudden.is_some_and(|sudden| frame <= sudden + near));
+            if self.sudden == Some(frame) {
+                let count = self.recent.len();
+                for back in 1..=near.min(count - 1) {
+                    self.camera.look(frame - back, &self.recent[count - 1 - back].small, &self.recent[count - back].small);
+                }
+            }
             // Two sudden frames close together: a shot between them ends as it starts, a transition does not.
             if change.size() > Self::MAYBE_CUT {
                 let count = self.recent.len();
@@ -901,7 +974,11 @@ impl CutMeter {
             }
             let (before, now) = (&self.recent[count - 2 - long], &self.recent[count - 1]);
             let light = |look: &Look| look.light() > before.light() && (look.flat() || correlation(&before.small.light, &look.small.light).0 > 0.9);
-            if alike(&before.small.light, &now.small.light) > 0.95 && (count - 1 - long..count - 1).all(|n| light(&self.recent[n])) {
+            // Light that comes on at once and stays is another picture. In a flash it goes back, in a fade it rises bit by bit.
+            let more = |n: usize| self.recent[n].light() - before.light();
+            let peak = (count - 1 - long..count - 1).map(more).fold(0.0, f32::max);
+            let passes = more(count - 1) < 0.5 * peak || more(count - 1 - long) < 0.7 * more(count - 1);
+            if passes && alike(&before.small.light, &now.small.light) > 0.95 && (count - 1 - long..count - 1).all(|n| light(&self.recent[n])) {
                 self.flashes.push((first, frame));
                 return;
             }
@@ -962,18 +1039,22 @@ impl CutMeter {
                 let half = left.iter().position(|v| *v < 0.5).unwrap_or(1).max(1);
                 let part = (half - 1) as f32 + (left[half - 1] - 0.5) / (left[half - 1] - left[half]).max(1e-6);
                 let first = frame - long;
-                best = Some(Blend { first, last: frame, middle: first + (part * long as f32 / (points + 1) as f32).round() as usize, change });
+                best = Some(Blend { moved: false, first, last: frame, middle: first + (part * long as f32 / (points + 1) as f32).round() as usize, change });
             }
         }
-        let Some(found) = best else { return };
+        let Some(mut found) = best else { return };
         // The same blend, seen again a frame later: keep where the two pictures differ most.
         match self.blends.last_mut() {
             Some(last) if found.middle.abs_diff(last.middle) <= 8 * self.step || found.first < last.middle => {
                 if found.change > last.change {
+                    found.moved = self.camera.one_picture(&self.recent, found.last - found.first);
                     *last = found;
                 }
             }
-            _ => self.blends.push(found),
+            _ => {
+                found.moved = self.camera.one_picture(&self.recent, found.last - found.first);
+                self.blends.push(found);
+            }
         }
     }
 
@@ -999,7 +1080,7 @@ impl CutMeter {
         let middle = |(first, last): &(usize, usize)| (first + last) / 2;
         // The picture comes back after a flash.
         cuts.retain(|cut| !self.flashes.iter().any(|(first, after)| (*first..=*after).contains(&middle(cut))));
-        cuts.retain(|cut| !self.camera.moves_through(cut.0, cut.1, middle(cut)));
+        cuts.retain(|cut| !self.camera.moves_through(cut.0, cut.1, middle(cut)) || (cut.0 == cut.1 && self.camera.jumps(cut.0)));
         let mut merged: Vec<(usize, usize)> = Vec::new();
         for cut in cuts {
             match merged.last_mut() {
@@ -1007,9 +1088,15 @@ impl CutMeter {
                 _ => merged.push(cut),
             }
         }
-        // A blend that touches one of these is the same change, seen again.
-        for blend in self.blends.iter().filter(|blend| blend.change * 1.35 >= threshold && !self.camera.moves_through(blend.first, blend.last, blend.middle) && !self.camera.zooms(blend.middle)) {
-            if !merged.iter().any(|(first, last)| blend.first <= *last && *first <= blend.last + 1) {
+        // A blend that touches one of these, or in the middle of the fast movement one of them is part of, is the same
+        // change, seen again.
+        let fast: Vec<(usize, usize)> = self.transitions.iter().map(|(first, last, _)| (*first, *last)).filter(|(first, last)| merged.iter().any(|cut| (*first..=*last + 1).contains(&middle(cut)))).collect();
+        let one_shot = |blend: &Blend| {
+            let (first, last, middle) = (blend.first, blend.last, blend.middle);
+            (blend.moved && !self.camera.pushes(first, last, middle)) || self.camera.moves_through(first, last, middle) || self.camera.zooms(middle)
+        };
+        for blend in self.blends.iter().filter(|blend| blend.change * 1.35 >= threshold && !one_shot(blend)) {
+            if !merged.iter().any(|(first, last)| blend.first <= *last && *first <= blend.last + 1) && !fast.iter().any(|(first, last)| (*first..=*last).contains(&blend.middle)) {
                 merged.push((blend.middle, blend.middle));
             }
         }
@@ -1205,10 +1292,51 @@ fn rgb_from(rgba: &[u8]) -> Vec<u8> {
     rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
 }
 
-// RGB pixels at another size, every new pixel the average of the ones it covers (what the models were taught on).
+// RGB pixels at another size, every new pixel the average of the ones it covers (what the models were taught on). It is
+// the image crate's triangle filter, in under half of its time: a film's faces need this for every frame.
 fn resized(rgb: &[u8], width: u32, height: u32, to_width: u32, to_height: u32) -> Result<Vec<u8>> {
-    let picture = image::ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(width, height, rgb).context("Wrong pixel count for an AI model.")?;
-    Ok(image::imageops::resize(&picture, to_width, to_height, FilterType::Triangle).into_raw())
+    let (from, to) = ((width as usize, height as usize), (to_width as usize, to_height as usize));
+    if rgb.len() != from.0 * from.1 * 3 {
+        bail!("Wrong pixel count for an AI model.");
+    }
+    if from == to {
+        return Ok(rgb.to_vec());
+    }
+    // For every new place on one side: the first old one it is made of, and how much each counts.
+    let shares = |from: usize, to: usize| -> Vec<(usize, Vec<f32>)> {
+        let step = from as f32 / to as f32;
+        let reach = step.max(1.0);
+        (0..to)
+            .map(|n| {
+                let middle = (n as f32 + 0.5) * step;
+                let first = (middle - reach).floor().max(0.0) as usize;
+                let last = ((middle + reach).ceil() as usize).clamp(first + 1, from);
+                let weights: Vec<f32> = (first..last).map(|k| (1.0 - ((k as f32 + 0.5 - middle) / reach).abs()).max(0.0)).collect();
+                let sum: f32 = weights.iter().sum();
+                (first, weights.iter().map(|weight| weight / sum).collect())
+            })
+            .collect()
+    };
+    let columns = shares(from.0, to.0);
+    let mut out = Vec::with_capacity(to.0 * to.1 * 3);
+    for (first, weights) in shares(from.1, to.1) {
+        let mut line = vec![0f32; from.0 * 3];
+        for (row, weight) in rgb.chunks_exact(from.0 * 3).skip(first).zip(&weights) {
+            for (sum, value) in line.iter_mut().zip(row) {
+                *sum += f32::from(*value) * weight;
+            }
+        }
+        for (first, weights) in &columns {
+            let mut pixel = [0f32; 3];
+            for (old, weight) in line[first * 3..].chunks_exact(3).zip(weights) {
+                for c in 0..3 {
+                    pixel[c] += old[c] * weight;
+                }
+            }
+            out.extend(pixel.map(|value| (value + 0.5) as u8));
+        }
+    }
+    Ok(out)
 }
 
 // RGB pixels as a model reads them: value / 255, then (value - mean) / std, as a red, a green and a blue plane.
@@ -1524,7 +1652,7 @@ fn video_candidates(file: &str, every: f64, cache_root: &Path) -> Result<Vec<Can
     let length = shown_length(file, &details);
     let spans: Vec<(f64, f64)> = (0..((length / every - 0.01).ceil() as usize).max(1)).map(|n| (n as f64 * every, length.min((n + 1) as f64 * every))).collect();
     let times: Vec<f64> = spans.iter().map(|(start, end)| round_to((start + end) / 2.0, 3)).collect();
-    let folder = cache_root.join(short_hash(&format!("3|{}|{}|{every}", resolve(file), modified_ms(file))));
+    let folder = cache_root.join(short_hash(&format!("4|{}|{}|{}|{every}", resolve(file), fs::metadata(file)?.len(), modified_ms(file))));
     let picture = |n: usize| file_in(&folder, &format!("{n:05}.jpg"));
     if !folder.join("done").exists() {
         fs::create_dir_all(&folder)?;
@@ -1594,6 +1722,7 @@ fn squared(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
 }
 
 const THING: f64 = 0.505; // how sure the objects model must be
+const SAME: f64 = 0.65; // two boxes that overlap more are one thing
 
 // Things in a picture (RGB pixels), at least `min` sure, with D-FINE. what: only these kinds.
 fn detect_objects(rgb: &[u8], width: u32, height: u32, min: f64, what: Option<&[String]>) -> Result<Vec<Thing>> {
@@ -1636,7 +1765,10 @@ fn detect_objects(rgb: &[u8], width: u32, height: u32, min: f64, what: Option<&[
         let (x1, y1) = (whole((cx + bw / 2.0) * w), whole((cy + bh / 2.0) * h));
         things.push(Thing { label, score: round_to(score, 3), x: round_to(x0, 1), y: round_to(y0, 1), width: round_to(x1 - x0, 1), height: round_to(y1 - y0, 1) });
     }
-    Ok(things)
+    // Several queries can guess the same thing, with nearly the same box: keep the surest.
+    let doubled = |n: usize| (0..things.len()).any(|k| k != n && things[k].label == things[n].label && (things[k].score, n) > (things[n].score, k) && overlap(&things[k], &things[n]) > SAME);
+    let single: Vec<Thing> = (0..things.len()).filter(|n| !doubled(*n)).map(|n| things[n].clone()).collect();
+    Ok(single)
 }
 
 // How much two boxes overlap: 0 = not at all, 1 = the same box.
@@ -1648,25 +1780,50 @@ fn overlap(a: &Thing, b: &Thing) -> f64 {
     shared / if union == 0.0 { 1.0 } else { union }
 }
 
+// Where a video's faces were looked for up close. The next check looks up close again only at those that need it to be
+// seen, and at what may be a face; everywhere only when the picture is another one (a new shot, or the camera moved on).
+#[derive(Default)]
+struct Closer {
+    light: Vec<f32>, // the picture that was looked at up close everywhere, 48 x 27
+    faces: Vec<Thing>,
+}
+
+impl Closer {
+    // Is this picture (RGB pixels) another one than the one that was looked at everywhere? Then it is now.
+    fn is_new(&mut self, rgb: &[u8], width: u32, height: u32) -> bool {
+        let (w, h) = (width as usize, height as usize);
+        let light: Vec<f32> = (0..48 * 27).map(|n| (((n / 48 * 2 + 1) * h / 54) * w + (n % 48 * 2 + 1) * w / 96) * 3).map(|at| luma(&rgb[at..at + 3]) as f32).collect();
+        let new = self.light.is_empty() || alike(&self.light, &light) < 0.5;
+        if new {
+            self.light = light;
+        }
+        new
+    }
+}
+
 // Faces in a picture (RGB pixels), with YuNet (OpenCV's face finder). min: how sure, 0..1.
 // The model looks at 640x640 pixels: the whole picture made small first, then closer and closer, piece by piece, so small
 // faces in a big picture are found too. Up close a blurred shop window can look like a face, so a face that is large enough
 // to show in the smaller picture before must be seen there as well: how sure the model is of both sights counts.
-fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64) -> Result<Vec<Thing>> {
+// closer: for the frames of a video, one after the other.
+fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64, closer: Option<&mut Closer>) -> Result<Vec<Thing>> {
     const SIZE: u32 = 640;
-    const SHARED: u32 = 160; // how much of a piece its neighbour shows too: a face on the seam is whole in one of them
-    let picture = image::ImageBuffer::<image::Rgb<u8>, &[u8]>::from_raw(width, height, rgb).context("Wrong pixel count for the faces model.")?;
+    const SHARED: u32 = 140; // how much of a piece its neighbour shows too: a face on the seam is whole in one of them
     let mut scale = f64::from(SIZE) / f64::from(width.max(height));
     let smallest = 8.0; // the model's finest grid: smaller than this it sees no face
     let both = min + 0.05; // how sure two sights of one face must be on average
     let faint = (2.0 * both - 1.0).max(0.1).min(min); // fainter than this, no other sight makes up for it
-    let mut faces = Vec::new();
+    let mut faces: Vec<Thing> = Vec::new();
+    let mut first: Option<Vec<Thing>> = None; // the faces that the whole picture made small shows
     let mut before: Option<(f64, Vec<Thing>)> = None; // the smaller picture's scale, and all it shows
+    let mut closer = closer;
+    // The only places to look at up close (None: everywhere).
+    let mut places = closer.as_mut().and_then(|closer| (!closer.is_new(rgb, width, height)).then(|| closer.faces.clone()));
     loop {
         let mut seen = Vec::new();
         let side = |v: u32| (f64::from(v) * scale).round().max(1.0) as u32;
         let (w, h) = (side(width), side(height));
-        let small = image::imageops::resize(&picture, w, h, if scale > 0.5 { FilterType::Lanczos3 } else { FilterType::Triangle });
+        let small = resized(rgb, width, height, w, h)?;
         // Where the pieces start: spread evenly, the last one at the edge.
         let starts = |side: u32| -> Vec<u32> {
             let count = if side <= SIZE { 1 } else { (side - SHARED).div_ceil(SIZE - SHARED) };
@@ -1674,7 +1831,14 @@ fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64) -> Result<Vec<Thi
         };
         for top in starts(h) {
             for left in starts(w) {
-                for face in faces_in(&small, left, top, faint)? {
+                let shows = |place: &Thing| {
+                    let (x, y) = ((place.x + place.width / 2.0) * scale - f64::from(left), (place.y + place.height / 2.0) * scale - f64::from(top));
+                    (0.0..f64::from(SIZE)).contains(&x) && (0.0..f64::from(SIZE)).contains(&y)
+                };
+                if before.is_some() && places.as_ref().is_some_and(|places| !places.iter().any(shows)) {
+                    continue;
+                }
+                for face in faces_in(&small, (w, h), left, top, faint)? {
                     // A face that a seam cuts through is found whole in the next piece (or in the smaller picture).
                     let edge = 4.0;
                     let cut = (left > 0 && face.x < edge)
@@ -1698,6 +1862,10 @@ fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64) -> Result<Vec<Thi
         if scale > 0.6 {
             break;
         }
+        if before.is_none() && let Some(places) = &mut places {
+            places.extend(seen.iter().filter(|face| face.score < min).cloned());
+        }
+        first.get_or_insert_with(|| faces.clone());
         before = Some((scale, seen));
         scale = (scale * 2.0).min(1.0);
     }
@@ -1709,6 +1877,10 @@ fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64) -> Result<Vec<Thi
             kept.push(face);
         }
     }
+    if let Some(closer) = closer {
+        let first = first.unwrap_or_default();
+        closer.faces = kept.iter().filter(|face| first.iter().all(|other| overlap(other, face) < 0.3)).cloned().collect();
+    }
     Ok(kept)
 }
 
@@ -1719,18 +1891,18 @@ fn covered(a: &Thing, b: &Thing) -> f64 {
     w * h / (a.width * a.height).min(b.width * b.height).max(1e-9)
 }
 
-// The faces in one 640x640 piece of a picture, with boxes in the piece's pixels.
-fn faces_in(picture: &image::RgbImage, left: u32, top: u32, min: f64) -> Result<Vec<Thing>> {
+// The faces in one 640x640 piece of a picture (RGB pixels), with boxes in the piece's pixels.
+fn faces_in(rgb: &[u8], (width, height): (u32, u32), left: u32, top: u32, min: f64) -> Result<Vec<Thing>> {
     const SIZE: usize = 640;
     let model = onnx_model("faces", "face_detection_yunet_2023mar.onnx")?;
     // It wants B, G, R planes, 0..255, and black where the picture ends.
     let mut data = vec![0f32; 3 * SIZE * SIZE];
-    let (left, top, w, h) = (left as usize, top as usize, picture.width() as usize, picture.height() as usize);
+    let (left, top, w, h) = (left as usize, top as usize, width as usize, height as usize);
     for y in 0..SIZE.min(h - top) {
         for x in 0..SIZE.min(w - left) {
             let from = ((top + y) * w + left + x) * 3;
             for c in 0..3 {
-                data[((2 - c) * SIZE + y) * SIZE + x] = f32::from(picture.as_raw()[from + c]);
+                data[((2 - c) * SIZE + y) * SIZE + x] = f32::from(rgb[from + c]);
             }
         }
     }
@@ -1759,9 +1931,10 @@ fn faces_in(picture: &image::RgbImage, left: u32, top: u32, min: f64) -> Result<
 }
 
 // Things or faces in RGB pixels. what: "face", or kinds of things (empty = all).
-fn detect(rgb: &[u8], width: u32, height: u32, what: &[String], min: Option<f64>) -> Result<Vec<Thing>> {
+// closer: for the frames of a video, one after the other.
+fn detect(rgb: &[u8], width: u32, height: u32, what: &[String], min: Option<f64>, closer: Option<&mut Closer>) -> Result<Vec<Thing>> {
     if what.iter().any(|w| w == "face") {
-        return detect_faces(rgb, width, height, min.unwrap_or(0.6));
+        return detect_faces(rgb, width, height, min.unwrap_or(0.6), closer);
     }
     detect_objects(rgb, width, height, min.unwrap_or(THING), (!what.is_empty()).then_some(what))
 }
@@ -1916,7 +2089,7 @@ pub fn objects(input: &str, options: &ObjectsOptions) -> Result<Answer> {
     if is_picture(input) {
         let picture = open_picture(input)?;
         let (width, height) = picture.dimensions();
-        let things = detect(&rgb_from(picture.as_raw()), width, height, &what, options.min)?;
+        let things = detect(&rgb_from(picture.as_raw()), width, height, &what, options.min, None)?;
         let mut result = json!({ "count": things.len(), "things": things });
         if let Some(draw) = &options.draw {
             save_picture(&drawn_picture(picture.as_raw(), width, height, &things, 1.0, true)?, draw, 0)?;
@@ -1926,10 +2099,11 @@ pub fn objects(input: &str, options: &ObjectsOptions) -> Result<Answer> {
     }
     let every = options.every.unwrap_or(1.0);
     let mut frames: Vec<Seen> = Vec::new();
+    let mut closer = Closer::default();
     let mut drawn: Vec<Tile> = Vec::new(); // frames with their boxes drawn on (only with draw)
     for frame in sample_frames(input, every)? {
         let (frame, scale) = frame?;
-        let found = detect(&rgb_from(&frame.pixels), frame.width, frame.height, &what, options.min)?;
+        let found = detect(&rgb_from(&frame.pixels), frame.width, frame.height, &what, options.min, Some(&mut closer))?;
         if options.draw.is_some() && !found.is_empty() {
             let picture = drawn_picture(&frame.pixels, frame.width, frame.height, &found, 1.0, true)?;
             drawn.push(tile_of(&picture, 320, format!("{}  {} found", format_time(frame.time), found.len())));
@@ -2102,10 +2276,11 @@ pub fn track(input: &str, output: &str, what: &str, options: &TrackOptions) -> R
     //    model is less sure of (half hidden, blurred by its own speed) can go on with a path, but not start one.
     let sure = options.min.unwrap_or(if what == "face" { 0.6 } else { THING });
     let mut paths: Vec<Trail> = Vec::new();
+    let mut closer = Closer::default();
     for frame in sample_frames(input, every)? {
         let (frame, scale) = frame?;
         let found: Vec<(Thing, Vec<f32>)> =
-            detect(&rgb_from(&frame.pixels), frame.width, frame.height, &kinds, Some(sure * 0.5))?.iter().map(|t| (scale_thing(t, scale), colors_in(&frame, t))).collect();
+            detect(&rgb_from(&frame.pixels), frame.width, frame.height, &kinds, Some(sure * 0.5), Some(&mut closer))?.iter().map(|t| (scale_thing(t, scale), colors_in(&frame, t))).collect();
         let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
         for (p, path) in paths.iter().enumerate().filter(|(_, path)| frame.time - path.points[path.points.len() - 1].time <= 1.5) {
             pairs.extend(found.iter().enumerate().filter_map(|(t, (thing, colors))| {
@@ -2221,9 +2396,10 @@ pub struct Seen {
 pub fn things_over_time(input: &str, what: &[String], every: f64, min: Option<f64>) -> Result<Vec<Seen>> {
     check_what(what)?;
     let mut checks = Vec::new();
+    let mut closer = Closer::default();
     for frame in sample_frames(input, every)? {
         let (frame, scale) = frame?;
-        let found = detect(&rgb_from(&frame.pixels), frame.width, frame.height, what, min)?;
+        let found = detect(&rgb_from(&frame.pixels), frame.width, frame.height, what, min, Some(&mut closer))?;
         checks.push(Seen { time: frame.time, things: found.iter().map(|t| scale_thing(t, scale)).collect() });
     }
     Ok(checks)
@@ -2716,6 +2892,7 @@ fn look_at_video(
     let mut seen: HashMap<&str, Vec<Seen>> = HashMap::new();
     let mut failed: HashMap<&str, Error> = HashMap::new();
     let mut reader = TextReader::default();
+    let mut closer = Closer::default();
     for (frame, (time, number)) in frames_at(input, &times, width)?.zip(moments) {
         let frame = frame?;
         if let Some(n) = number {
@@ -2728,7 +2905,7 @@ fn look_at_video(
             if failed.contains_key(part) {
                 continue;
             }
-            let look = || detect(&rgb_from(&frame.pixels), frame.width, frame.height, &if *part == "faces" { vec!["face".to_string()] } else { Vec::new() }, (*part == "faces").then_some(FACE));
+            let mut look = || detect(&rgb_from(&frame.pixels), frame.width, frame.height, &if *part == "faces" { vec!["face".to_string()] } else { Vec::new() }, (*part == "faces").then_some(FACE), Some(&mut closer));
             let done = if *part == "text" { reader.read(&frame, details).map(|lines| texts.push((time, lines))) } else { look().map(|things| seen.entry(*part).or_default().push(Seen { time, things: things.iter().map(|t| scale_thing(t, scale)).collect() })) };
             if let Err(error) = done {
                 failed.insert(*part, error);
@@ -3324,6 +3501,18 @@ impl Reel {
             }
         }
         runs
+    }
+
+    // Does only a small part of the picture change in the quarter seconds before and after this time? Then it is a number
+    // or a word on a picture that stays, not another picture.
+    fn small_part(&self, time: f64) -> bool {
+        let around = &self.frames[self.frame(time - 0.25)..=self.frame(time + 0.25).min(self.frames.len() - 1)];
+        let changes = |cell: &usize| {
+            let (low, high) = around.iter().map(|f| f.cells[*cell]).fold((255, 0), |(low, high), c| (c.min(low), c.max(high)));
+            high - low > 2
+        };
+        let cells = around[0].cells.len();
+        (0..cells).filter(changes).count() * 10 < cells * 3
     }
 
     // Where footage stops dead: the whole picture moves for 0.8 s or more, and from one frame to the next nothing does. An animation that
@@ -4063,7 +4252,7 @@ fn picture_faults(reel: &Reel, shots: &[ReviewShot], clear: &[[f64; 2]], plan_en
             let near = shots.windows(2).any(|s| cut >= s[0].end.min(s[1].start) - 2.5 * frame && cut <= s[0].end.max(s[1].start) + 2.5 * frame);
             // The edges of a stray frame or a black stretch are that fault, not another one.
             let known = faults.iter().any(|f| ["flash-frame", "black", "empty-opening"].contains(&f.code) && f.at.iter().any(|at| (at - cut).abs() < 0.2));
-            if !near && !known && cut > 0.1 && cut < reel.length() - 0.05 {
+            if !near && !known && !reel.small_part(cut) && cut > 0.1 && cut < reel.length() - 0.05 {
                 faults.push(fault("unplanned-cut", "P1", shot_at(cut), [cut, cut], format!("the picture changes at {} s, inside the shot", round(cut)), "look at the shot: the take has a cut in it (trim to one side of it), or the plan's times are off"));
             }
         }

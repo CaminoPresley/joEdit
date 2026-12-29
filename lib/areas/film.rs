@@ -459,6 +459,7 @@ pub struct Placed {
     pub id: String,
     pub start: f64,
     pub end: f64,
+    pub under: f64, // seconds it goes on under the next shot's transition
     pub picture: String, // clip, still, footage, image, canvas, html, 3d, color, continued or card
 }
 
@@ -2717,7 +2718,7 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
     };
     fs::rename(&aside, &output).with_context(|| format!("Could not write {output}"))?;
 
-    let placed: Vec<Placed> = project.film.shots.iter().zip(&time.slots).zip(&compiled.pictures).map(|((shot, slot), picture)| Placed { id: shot.id.clone(), start: round_to(slot.start, 4), end: round_to(slot.end, 4), picture: picture.clone() }).collect();
+    let placed: Vec<Placed> = project.film.shots.iter().zip(&time.slots).zip(&compiled.pictures).map(|((shot, slot), picture)| Placed { id: shot.id.clone(), start: round_to(slot.start, 4), end: round_to(slot.end, 4), under: round_to(slot.under, 4), picture: picture.clone() }).collect();
     let (faults, _) = without_allowed(&project.film, faults);
     let record = Rendered { id, stamp: stamp_of(&output), file: output.clone(), draft, plan: key, length: round(time.length), shots: placed, faults: faults.clone(), at: iso_now(), review: None };
     write_json_file(project.rendered_plan(&record.id), &project.raw)?;
@@ -3546,7 +3547,7 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
             let words: Vec<String> = shot.texts().into_iter().map(|t| t.words).collect();
             // A plain card holds its words: that is dead time only after DEAD_TIME, as in check.
             let hold = if placed.picture == "color" { Some(shot.hold.unwrap_or(0.0).max(DEAD_TIME)) } else { shot.hold };
-            ReviewShot { id: placed.id.clone(), start: placed.start, end: placed.end, see: shot.see, hold, text: Some(words.join("\n")).filter(|t| !t.is_empty()) }
+            ReviewShot { id: placed.id.clone(), start: placed.start, end: placed.end + placed.under, see: shot.see, hold, text: Some(words.join("\n")).filter(|t| !t.is_empty()) }
         })
         .collect();
     job_progress("film: measuring the cut");
