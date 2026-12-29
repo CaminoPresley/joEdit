@@ -51,7 +51,7 @@ fn start() -> Result<Gpu> {
     // WGPU_BACKEND=vulkan|metal|dx12 chooses one by hand.
     let find = |backends: wgpu::Backends| {
         let mut options = wgpu::InstanceDescriptor::new_without_display_handle();
-        // DirectX's own compiler takes over a minute to polish a long shader. With this flag it leaves that to the driver.
+        // DirectX's own compiler can take a minute to polish a long shader. With this flag it leaves that to the driver.
         options.flags = if backends.contains(wgpu::Backends::DX12) && cfg!(windows) { wgpu::InstanceFlags::DEBUG } else { wgpu::InstanceFlags::empty() };
         options = options.with_env();
         options.backends &= backends;
@@ -910,6 +910,8 @@ fn spread(p: vec2u) -> vec2f {
 ";
 
 // Light to a frame's bytes, 4 at a time.
+// What is called is copied into the shader at every call (DirectX), so `sample` and `colour` are called in loops, not once for
+// each byte and pixel: 49 copies of `colour` made Windows' software chip (WARP) crash, and took DirectX seconds.
 const PACK: &str = "
 @group(0) @binding(1) var picture: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> words: array<u32>;
@@ -965,10 +967,15 @@ fn chroma(at: vec2i) -> vec2f {
   let p = at * vec2i(f.chroma);
   var c = vec3f(0.0);
   let rows = i32(f.chroma.y);
+  let wide = f.chroma.x > 1.0;
+  let first = select(0, -1, wide && f.even == 0.0);
+  let last = select(0, 1, wide);
+  let middle = select(1.0, 0.5, wide);
+  let side = select(0.25, 0.5, f.even > 0.0);
   for (var y = 0; y < rows; y++) {
-    if (f.chroma.x > 1.0 && f.even > 0.0) { c += (colour(p + vec2i(0, y)).rgb + colour(p + vec2i(1, y)).rgb) * 0.5; }
-    else if (f.chroma.x > 1.0) { c += colour(p + vec2i(-1, y)).rgb * 0.25 + colour(p + vec2i(0, y)).rgb * 0.5 + colour(p + vec2i(1, y)).rgb * 0.25; }
-    else { c += colour(p + vec2i(0, y)).rgb; }
+    var row = vec3f(0.0);
+    for (var x = first; x <= last; x++) { row += colour(p + vec2i(x, y)).rgb * select(side, middle, x == 0); }
+    c += row;
   }
   c /= f32(rows);
   let y = luminance(c);
@@ -1042,8 +1049,10 @@ fn store(at: u32, v: array<u32, 8>, count: u32) {
   let n = id.y * 65536u + id.x;
   if (n >= arrayLength(&words)) { return; }
   if (f.kind == 3.0) {
-    if (f.bits > 8.0) { words[n] = (sample(n * 2u) * u32(f.shift)) | ((sample(n * 2u + 1u) * u32(f.shift)) << 16u); }
-    else { words[n] = sample(n * 4u) | (sample(n * 4u + 1u) << 8u) | (sample(n * 4u + 2u) << 16u) | (sample(n * 4u + 3u) << 24u); }
+    let each = select(4u, 2u, f.bits > 8.0);
+    var word = 0u;
+    for (var k = 0u; k < each; k++) { word |= (sample(n * each + k) * u32(f.shift)) << (k * 32u / each); }
+    words[n] = word;
     return;
   }
   let width = u32(f.size.x);

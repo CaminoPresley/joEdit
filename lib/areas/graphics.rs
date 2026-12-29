@@ -404,11 +404,14 @@ const CLOCK_JS: &str = r##"((info, fonts) => {
     try { await window.joedit.render(t); } finally { done = true; }
   };
 
-  // Show a moment of a video.
+  // Show a moment of a video, and wait until Chrome has it on the page: on a busy computer that is well after "seeked".
+  const unseen = new WeakSet(); // the videos Chrome does not show (they are hidden): waited for once
   const seek = async (v, time) => {
     const found = new Promise((r) => v.addEventListener("seeked", r, { once: true }));
+    const shown = new Promise((r) => v.requestVideoFrameCallback(() => r(true)));
     v.currentTime = time;
     await Promise.race([found, pause(2000)]);
+    if (!unseen.has(v) && !(await Promise.race([shown, pause(1000)]))) unseen.add(v);
   };
   // Put a video at the clock's time. drawn: joedit.render has run since: what it moved itself stays there, and what it
   // added is shown too.
