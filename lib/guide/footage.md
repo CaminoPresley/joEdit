@@ -70,8 +70,7 @@ then a shot or movie scene with `{"video": "interview.mp4", "layers": [{"text": 
 
 **Speech recorded in a noisy place**
 ```
-joedit voice stems street-interview.mp4 parts --only vocals
-joedit sound denoise parts/vocals.wav clean.wav
+joedit sound denoise street-interview.mp4 clean.wav --voice
 joedit sound fx clean.wav voice.wav --voice podcast
 joedit video add-audio street-interview.mp4 fixed.mp4 --audio voice.wav
 ```

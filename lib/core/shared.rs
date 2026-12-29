@@ -460,19 +460,34 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 
 /// `ffmpeg` run in a folder (see `run_with`).
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
-    // A video with a picture track and nothing in it.
-    if ffmpeg_counted(args, cwd)? == Some(0) && args.last().is_some_and(|output| has_extension(output.as_ref(), VIDEO_FILES)) {
+    has_frames(args, run_ffmpeg(args, cwd, None)?)
+}
+
+// Fails for a video with a picture track and nothing in it.
+fn has_frames<S: AsRef<str>>(args: &[S], frames: Option<u64>) -> Result<()> {
+    if frames == Some(0) && args.last().is_some_and(|output| has_extension(output.as_ref(), VIDEO_FILES)) {
         bail!("ffmpeg failed: no frame of the video came out.");
     }
     Ok(())
 }
 
+/// `ffmpeg_in` for a command that changes the time (it cuts, joins or plays faster): its picture lasts `seconds`, or the video
+/// hardware failed. (For the other commands `frames_due` finds that out itself.)
+pub fn ffmpeg_lasting<S: AsRef<str>>(args: &[S], cwd: Option<&str>, seconds: f64) -> Result<()> {
+    has_frames(args, run_ffmpeg(args, cwd, Some(seconds))?)
+}
+
 /// `ffmpeg_in`, answering how many frames it wrote (None: no picture track), which may be none.
 pub fn ffmpeg_counted<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<Option<u64>> {
+    run_ffmpeg(args, cwd, None)
+}
+
+// See ffmpeg_counted and ffmpeg_lasting.
+fn run_ffmpeg<S: AsRef<str>>(args: &[S], cwd: Option<&str>, lasts: Option<f64>) -> Result<Option<u64>> {
     let mut all = counted_ffmpeg();
     all.extend(reading_alpha(&bt709(args)));
-    let encoder = hardware_encoder(&all, &picture_of(&all));
-    let by_hardware = encoder.as_ref().and_then(|args| ffmpeg_on_hardware(args, cwd).ok());
+    let encoder = hardware_encoder(&all, &picture_of(&all)).filter(|_| lasts.map_or_else(|| says_its_end(&all), |seconds| seconds > 0.0));
+    let by_hardware = encoder.as_ref().and_then(|args| ffmpeg_on_hardware(args, cwd, lasts).ok());
     let failed = encoder.is_some() && by_hardware.is_none();
     let done = by_hardware.map_or_else(|| run_and_listen("ffmpeg", &all, &[], cwd), Ok);
     if let Some(output) = args.last() {
@@ -493,12 +508,18 @@ pub fn ffmpeg_counted<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<Op
 // The first damaged file this command read. Its result never takes the place of the file (see run_cli).
 static DAMAGED: Mutex<Option<String>> = Mutex::new(None);
 
-fn note_damaged(file: &str, why: &str) {
+/// Tell once that a file is damaged, and why.
+pub fn note_damaged(file: &str, why: &str) {
     let mut damaged = DAMAGED.lock().unwrap_or_else(|e| e.into_inner());
     if damaged.is_none() {
         warn(&format!("\"{file}\" is damaged, and the result has only what could be read of it ({why})."));
         *damaged = Some(file.to_string());
     }
+}
+
+/// True when this command has read a damaged file: the result is shorter than that file says it is.
+pub fn read_damaged() -> bool {
+    DAMAGED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// Tell about an input that ffmpeg could not read all of, from its messages: it starts those with the input's number, as
@@ -508,6 +529,10 @@ pub fn note_damage<S: AsRef<str>>(args: &[S], messages: &str) {
         let Some(rest) = ["[in#", "[vist#", "[aist#"].iter().find_map(|start| line.strip_prefix(start)) else { continue };
         let number: usize = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|digits| digits.parse().ok()).unwrap_or(0);
         if let Some(input) = args.windows(2).filter(|pair| pair[0].as_ref() == "-i").map(|pair| pair[1].as_ref()).nth(number) {
+            // (A jump into an .mpg lands in the middle of a packet of its sound.)
+            if has_extension(input, &["mpg", "mpeg", "vob"]) && args.iter().any(|arg| arg.as_ref() == "-ss") && line.contains("Error submitting packet") {
+                continue;
+            }
             note_damaged(input, line.rsplit("] ").next().unwrap_or(line).trim());
         }
     }
@@ -787,15 +812,109 @@ pub fn best_encoder(args: Vec<String>, raw: Option<([u32; 2], u64)>) -> Vec<Stri
 }
 
 // Run an ffmpeg command that writes with the video hardware (see run_and_listen). It fails unless every frame the encoder
-// was given is in the file.
-fn ffmpeg_on_hardware(args: &[String], cwd: Option<&str>) -> Result<(Vec<u8>, String)> {
-    let given = Messages::new()?.0; // one line for every frame that goes into the encoder
+// should get is in the file. lasts: see ffmpeg_lasting.
+fn ffmpeg_on_hardware(args: &[String], cwd: Option<&str>, lasts: Option<f64>) -> Result<(Vec<u8>, String)> {
+    let (all, given) = count_given(args, "v", "{t}")?;
+    let (said, messages) = run_and_listen("ffmpeg", &all, &[], cwd)?;
+    all_encoded(args, true, &String::from_utf8_lossy(&said), &messages, frames_due(args, &given.read(), lasts))?;
+    Ok((said, messages))
+}
+
+/// The same ffmpeg command, and a file that gets a line in this format (see FFmpeg's -stats_enc_pre_fmt) for every frame
+/// that goes into its encoder of the picture ("v") or the sound ("a").
+pub fn count_given(args: &[String], stream: &str, format: &str) -> Result<(Vec<String>, Messages)> {
+    let given = Messages::new()?.0;
     let (output, settings) = args.split_last().context("no output")?;
     let mut all = settings.to_vec();
-    all.extend(strings!["-stats_enc_pre:v", path_string(&given.path), "-stats_enc_pre_fmt:v", "{n}", output]);
-    let (said, messages) = run_and_listen("ffmpeg", &all, &[], cwd)?;
-    all_encoded(args, true, &String::from_utf8_lossy(&said), &messages, given.read().lines().count() as u64)?;
-    Ok((said, messages))
+    all.extend(strings![format!("-stats_enc_pre:{stream}"), path_string(&given.path), format!("-stats_enc_pre_fmt:{stream}"), format, output]);
+    Ok((all, given))
+}
+
+/// How many frames an ffmpeg command must write (see check_encoded) when they come from a video. given: the time of every
+/// frame its encoder got, a line each (`count_given` with "{t}"). When the video hardware stops, ffmpeg may stop handing over
+/// too: then there are as many more as fit before the time where the picture should end. A wrong guess of that costs only
+/// time, as the processor then does the work again. lasts: see ffmpeg_lasting.
+pub fn frames_due(args: &[String], given: &str, lasts: Option<f64>) -> u64 {
+    let times: Vec<f64> = given.lines().map(js_number).collect();
+    let count = times.len() as u64;
+    if !is_hardware(encoder_name(args)) {
+        return count;
+    }
+    let (first, last) = (times.first().copied().unwrap_or(0.0), times.last().copied().unwrap_or(0.0));
+    let step = if count > 1 { (last - first) / (count - 1) as f64 } else { 1.0 / 30.0 };
+    let missing = |due: f64| if due - last > 2.0 * step { js_round((due - last) / step) as u64 } else { 0 };
+    count
+        + match lasts {
+            Some(seconds) => missing(seconds - step),
+            // (What the file says may be the length of its sound. Then its last frame tells.)
+            None if last_frame_due(args, step, false).map_or(0, missing) == 0 => 0,
+            None => last_frame_due(args, step, true).map_or(0, missing),
+        }
+}
+
+// When the last frame of an ffmpeg command's picture should come, in seconds: the last one of the video it is made from, or
+// of the part of it that is read. step: from frame to frame. sure: found by reading that video, not by what the file says.
+// None: not known (the filters change the time, or the picture is not that of one video).
+fn last_frame_due(args: &[String], step: f64, sure: bool) -> Option<f64> {
+    static OTHER_TIME: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(^|[,\]])(setpts|select|trim|concat)=").expect("filter pattern"));
+    let value = |args: &[String], flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone());
+    let (before, output) = args.split_at(after_inputs(args));
+    // Each input: its own options, and its file.
+    let mut inputs = Vec::new();
+    let mut from = 0;
+    for at in (0..before.len()).filter(|at| before[*at] == "-i") {
+        inputs.push((&before[from..at], before[at + 1].as_str()));
+        from = at + 2;
+    }
+    // The picture comes from "-map 1:v:0" through one row of filters, or from the first input through a graph of them (from
+    // "[0:v]", or "[hdr0_0]" where read_colors_right put its filter in front).
+    let (source, filters) = if let Some(graph) = value(output, "-filter_complex") {
+        let joined = graph.split(';').filter(|chain| chain.starts_with("[0:v") || chain.starts_with("[hdr0_") || chain.contains("]concat="));
+        ("0".to_string(), joined.collect::<Vec<_>>().join(";"))
+    } else {
+        (value(output, "-map").unwrap_or("0".into()), value(output, "-vf").unwrap_or_default())
+    };
+    if OTHER_TIME.is_match(&filters) {
+        return None;
+    }
+    let (options, file) = *inputs.get(source.split(':').next()?.parse::<usize>().ok()?)?;
+    if ["-f", "-loop", "-stream_loop", "-itsoffset", "-framerate"].iter().any(|flag| options.iter().any(|option| option == flag)) {
+        return None;
+    }
+    let mut last = if sure { held(file, &probe(file).ok()?).ok()?.picture } else { said_end(file)? } - step;
+    for start in [value(options, "-ss"), value(output, "-ss")].into_iter().flatten() {
+        last -= js_number(&start);
+    }
+    for length in [value(options, "-t"), value(output, "-t")].into_iter().flatten() {
+        last = last.min(js_number(&length) - step);
+    }
+    if output.iter().any(|arg| arg == "-shortest") {
+        for (_, file) in &inputs {
+            last = last.min(Some(probe(file).ok()?.duration()).filter(|duration| *duration > 0.0)? - step);
+        }
+    }
+    Some(last)
+}
+
+/// True when it is known how long the picture of an ffmpeg command must last. Only then can the video hardware have the work:
+/// it may stop early and say nothing (see `frames_due`).
+pub fn says_its_end(args: &[String]) -> bool {
+    last_frame_due(args, 0.0, false).is_some()
+}
+
+// When the picture of a video ends, in seconds from the file's start, as the file says. None: it does not (a live recording).
+fn said_end(file: &str) -> Option<f64> {
+    let probed = probe(file).ok()?;
+    let video = probed.video()?;
+    video.duration.or(Some(probed.duration())).filter(|duration| *duration > 0.0).map(|duration| video.start + duration)
+}
+
+/// How long the picture of a video lasts, in seconds from the file's start: as the file says, or as its packets do (0: it has
+/// no picture).
+pub fn picture_end(file: &str) -> f64 {
+    let Ok(probed) = probe(file) else { return 0.0 };
+    let Some(video) = probed.video() else { return 0.0 };
+    video.duration.map(|duration| video.start + duration).or_else(|| Some(held(file, &probed).ok()?.picture)).unwrap_or(0.0)
 }
 
 // The color tags of every video joEdit writes (see bt709), put into the stream: the hardware takes them from the frames,
@@ -1547,6 +1666,15 @@ pub struct Stream {
     pub sample_rate: Option<String>, // audio only, e.g. "48000"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<u32>, // audio only
+    /// Audio only: bits in a sample (16, 24, 32), for formats that keep whole samples (None: MP3, AAC ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bits: Option<u32>,
+    /// Audio only: its speakers, as FFmpeg names them ("stereo", "quad", "5.1(side)"), when the file says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    /// When it starts, in seconds after the first of the file's streams (a phone's sound can start after its picture).
+    #[serde(default)]
+    pub start: f64,
     pub disposition: Disposition,
     /// The average frame rate, a fraction like "30000/1001" (phone video with a changing rate: lower than r_frame_rate).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1789,6 +1917,9 @@ fn probe_now(input: &str) -> Result<Probe> {
             r_frame_rate: text(&s["r_frame_rate"]).unwrap_or_else(|| "0/1".to_string()),
             sample_rate: text(&s["sample_rate"]),
             channels: s["channels"].as_u64().map(|c| c as u32),
+            bits: text(&s["bits_per_raw_sample"]).map(|b| js_number(&b) as u32).or(s["bits_per_sample"].as_u64().map(|b| b as u32)).filter(|b| *b > 0 && codec_type == "audio"),
+            layout: text(&s["channel_layout"]).filter(|name| name != "unknown"),
+            start: s["start_time"].as_str().zip(data["format"]["start_time"].as_str()).map_or(0.0, |(stream, file)| (js_number(stream) - js_number(file)).max(0.0)),
             disposition: Disposition { attached_pic: s["disposition"]["attached_pic"].as_u64().unwrap_or(0) as u8 },
             avg_frame_rate: text(&s["avg_frame_rate"]).filter(|rate| rate != "0/0").unwrap_or_default(),
             duration: s["duration"].as_str().map(js_number).filter(|d| d.is_finite() && *d > 0.0),
@@ -2214,7 +2345,7 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
         }
         // Only the first sound track (iPhones add a second, spatial one that other tools can't play).
         args.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
-        args.extend(if options.audio_copy { strings!["-c:a", "copy"] } else { audio_encoder(output) });
+        args.extend(if options.audio_copy { strings!["-c:a", "copy"] } else { audio_encoder(output, channels_of(audio)) });
     }
     args.extend(video_encoder(output, options.transparent, options.draft));
     if !options.yuv {
@@ -2337,20 +2468,43 @@ impl Drop for VideoWriter {
     }
 }
 
+/// How many channels a file's (first) sound has (0: none, or not known).
+pub fn channels_of(file: &str) -> u32 {
+    probe(file).ok().and_then(|probed| probed.audio()?.channels).unwrap_or(0)
+}
+
 /// True if an output file can hold sound next to its picture: video files can; .gif and still pictures cannot (an
 /// ffmpeg command that maps sound into them fails), so leave the sound out for those (no -map of it, or -an).
 pub fn takes_audio(output: &str) -> bool {
     has_extension(output, VIDEO_FILES)
 }
 
-/// The sound encoder for a video file: Opus for .webm (the only kind WebM takes besides Vorbis), uncompressed for
-/// working copies (.mkv: the sound is compressed once, in the finished file), AAC for .mp4/.mov and the rest.
-pub fn audio_encoder(output: &str) -> Vec<String> {
+/// The sound encoder for a video file, for a sound with this many channels: Opus for .webm (the only kind WebM takes besides
+/// Vorbis), uncompressed for working copies (.mkv: the sound is compressed once, in the finished file), AAC for .mp4/.mov
+/// and the rest.
+pub fn audio_encoder(output: &str, channels: u32) -> Vec<String> {
     match extension(output).as_str() {
         "webm" => strings!["-c:a", "libopus", "-b:a", "160k"],
         "mkv" => strings!["-c:a", "pcm_s16le"],
-        _ => strings!["-c:a", "aac", "-b:a", "192k"],
+        _ => aac(aac_kbps(channels), channels),
     }
+}
+
+/// How many kbit/s joEdit gives an AAC sound: 192 for mono and stereo, and as much for every two channels more.
+pub fn aac_kbps(channels: u32) -> f64 {
+    f64::from(channels.max(2)) * 96.0
+}
+
+/// joEdit's AAC settings, at `kbps` kbit/s for all channels. The "fast" search measured closer to the original than FFmpeg's
+/// default ("twoloop") on music and speech, at 64 to 320 kbit/s, in half the time. At 96 to 128 kbit/s for each channel it
+/// takes nothing above 18 kHz, where there are bits enough for 20 (more has 20 and up by itself). (Apple's encoder, aac_at, is closer still, but
+/// it leaves a gap at the end of a loop, drops channels of some layouts and writes broken files at some bitrates.)
+pub fn aac(kbps: f64, channels: u32) -> Vec<String> {
+    let mut args = strings!["-c:a", "aac", "-aac_coder", "fast", "-b:a", format!("{kbps}k")];
+    if (96.0..128.0).contains(&(kbps / f64::from(channels.max(1)))) {
+        args.extend(strings!["-cutoff", 20000]);
+    }
+    args
 }
 
 /// Encoder settings for an output file. Transparent .mov is ProRes 4444, transparent .webm is VP9 with alpha;
@@ -4641,6 +4795,13 @@ pub static AI_MODELS: LazyLock<IndexMap<&'static str, AiModel>> = LazyLock::new(
         ),
         ("speakers", model("Xenova/wavlm-base-plus-sv", strings!["config.json", "preprocessor_config.json", "onnx/model.onnx"], "listen speakers: who speaks when, from voice fingerprints (WavLM). 400 MB", "MIT")),
         ("faces", model("opencv/face_detection_yunet", strings!["face_detection_yunet_2023mar.onnx"], "look faces, look track --what face, video blur-faces: find faces (YuNet). 0.2 MB", "MIT")),
+        (
+            "denoise",
+            AiModel {
+                revision: "dd6818d00f50c836fed43a6243ebe49116de5964",
+                ..model("Ceva-IP/DPDFNet", strings!["onnx/dpdfnet8_48khz_hr.onnx"], "sound denoise --voice: keep only the voice, whatever else is heard (DPDFNet). 15 MB", "Apache-2.0")
+            },
+        ),
         (
             "stems",
             // Demucs v4 (htdemucs) as one ONNX file, the spectrogram steps inside it; its weights stored as 16-bit.

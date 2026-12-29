@@ -384,6 +384,8 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=1,format=yuva420p,colorchannelmixer=aa=0.5", "-c:v", "libvpx-vp9", "-cpu-used", "8",
         "-pix_fmt", "yuva420p", &clear,
     ]);
+    let old = file("old-codec.mp4"); // (its picture is not one that sound edits copy)
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &input, "-c:v", "mpeg4", "-q:v", "3", "-c:a", "copy", &old]);
     let bad = BadFfmpeg::new("bad-hardware", &["onnx-community/dfine_s_coco-ONNX", "opencv"]);
     let shaky = file("shaky.mp4");
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "mandelbrot=s=720x440:r=30:end_scale=2.9,crop=640:360:x='40+20*sin(n)':y='40+20*cos(1.7*n)'", "-t", "1", "-pix_fmt", "yuv420p", &shaky]);
@@ -417,6 +419,11 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         check("flip of see-through VP9", &strings!["video", "flip", clear, from_clear, "--direction", "horizontal"], &from_clear, 25, false);
         fs::copy(&input, &under).unwrap();
         check("overlay of see-through VP9 in place", &strings!["video", "overlay", under, clear, under, "--width", "0.3"], &under, 90, false);
+        // A sound edit that has to write the picture too: with FFmpeg alone, and with its sound made by joEdit.
+        for (n, factor) in ["0.5", "2"].iter().enumerate() {
+            let louder = file(&format!("volume{n}{name}.mp4"));
+            check("sound volume", &strings!["sound", "volume", old, louder, "--factor", factor], &louder, 90, false);
+        }
         check("animate", &animate(&animated), &animated, 120, true);
         if has_gpu() {
             let blurred = file(&format!("blurred{name}.mp4"));
@@ -447,6 +454,61 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
     assert_eq!(run.code, 0, "{}", run.stderr);
     let commands = fs::read_to_string(&asked).unwrap();
     assert!(written_by_x264(&output) && !commands.contains("videotoolbox") && !commands.contains("nvenc"), "{commands}");
+}
+
+#[test]
+fn hardware_that_stops_asking_for_frames_loses_none() {
+    // Video without a sound, with one that ends before the picture, and with one that ends after it.
+    let bad = BadFfmpeg::new("quiet-hardware", &[]);
+    let output = file("asked-for.mp4");
+    // A live recording does not say how long it is, so nobody could know. The processor does it, unless the packets were counted.
+    let live = file("live.mkv");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=720x400:r=25:d=2.4", "-f", "lavfi", "-i", "sine=d=2.4", "-c:v", "mpeg4", "-c:a", "aac", "-f", "matroska", "-live", "1", &live]);
+    for args in [["sound", "volume", &live, &output, "--factor", "0.5"], ["sound", "volume", &live, &output, "--factor", "1.2"], ["video", "flip", &live, &output, "--direction", "horizontal"], ["video", "speed", &live, &output, "--factor", "1"]] {
+        let run = bad.cli("quiet hardware", &args);
+        assert!(run.code == 0 && frame_count(&output) == 60, "{args:?}: {} frames, {}", frame_count(&output), run.stderr);
+    }
+    ok(&["sound", "volume", &live, &output, "--factor", "0.5"]);
+    assert!(written_by_x264(&output));
+    for (sound, seconds) in [("none", 0.0), ("short", 0.16), ("long", 4.0)] {
+        // (Its codec is not one that sound edits copy, and .mkv does not say how long the picture is.)
+        let (clip, wide) = (file(&format!("sound-{sound}.mov")), file(&format!("sound-{sound}.mkv")));
+        let tone = format!("sine=d={seconds}");
+        for (file, codec) in [(&clip, "mpeg4"), (&wide, "libx264")] {
+            let mut args = vec!["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=720x400:r=25:d=2.4"];
+            if seconds > 0.0 {
+                args.extend(["-f", "lavfi", "-i", &tone]);
+            }
+            args.extend(["-c:v", codec, "-pix_fmt", "yuv420p", "-c:a", "aac", file]);
+            run_ffmpeg(&args);
+        }
+        let mut commands: Vec<(Vec<&str>, usize)> = vec![
+            (vec!["video", "flip", &wide, &output, "--direction", "horizontal"], 60),
+            (vec!["video", "flip", &clip, &output, "--direction", "horizontal"], 60),
+            (vec!["video", "trim", &clip, &output, "--start", "0.4", "--end", "2"], 40),
+            (vec!["video", "speed", &wide, &output, "--factor", "0.5"], 120),
+            // (Where the sound goes on after the picture, its last frame stays for as long.)
+            (vec!["video", "reverse", &clip, &output], if sound == "long" { 100 } else { 60 }),
+            (vec!["video", "overlay", &clip, &wide, &output, "--width", "0.3"], 60),
+        ];
+        if seconds > 0.0 {
+            commands.push((vec!["sound", "volume", &clip, &output, "--factor", "1.2"], 60));
+            commands.push((vec!["sound", "volume", &clip, &output, "--factor", "0.5"], 60));
+            commands.push((vec!["sound", "eq", &clip, &output, "--bass", "2"], 60));
+        }
+        if sound != "long" {
+            commands.push((vec!["video", "concat", &clip, &wide, &output], 120));
+        }
+        for (args, frames) in commands {
+            let _ = fs::remove_file(&output);
+            let run = bad.cli("quiet hardware", &args);
+            assert_eq!(run.code, 0, "{args:?}: {}", run.stderr);
+            assert_eq!(frame_count(&output), frames, "{args:?}");
+            // And hardware that works is believed, whatever the sound is.
+            ok(&args);
+            assert_eq!(written_by_x264(&output), !has_media_engine(), "{args:?}");
+        }
+    }
 }
 
 #[test]

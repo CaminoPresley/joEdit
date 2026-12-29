@@ -40,6 +40,8 @@ pub struct VideoInfo {
     pub pix_fmt: String,
     pub audio_codec: String, // e.g. "aac" ("" when there is no sound)
     #[serde(skip)]
+    pub channels: u32, // of its sound (0: there is none)
+    #[serde(skip)]
     pub alpha: bool, // see-through
     #[serde(skip)]
     pub picture_duration: f64, // how long the picture lasts (the sound can be longer); 0 when unknown
@@ -136,6 +138,7 @@ pub fn info(input: &str) -> Result<VideoInfo> {
         codec: video.map(|v| v.codec_name.clone()).unwrap_or_default(),
         pix_fmt: video.and_then(|v| v.pix_fmt.clone()).unwrap_or_default(),
         audio_codec: data.audio().map(|a| a.codec_name.clone()).unwrap_or_default(),
+        channels: data.audio().and_then(|a| a.channels).unwrap_or(0),
         picture_duration: video.and_then(|v| v.duration).unwrap_or(0.0),
         steady: video.and_then(steady_size),
         rate,
@@ -276,7 +279,7 @@ fn sound_args(source: &VideoInfo, output: &str, filtered: bool) -> Vec<String> {
     } else {
         has_extension(output, &["mp4", "m4v", "mov"]) && ["aac", "mp3", "ac3", "eac3", "alac"].contains(&codec)
     };
-    if !filtered && copies { strings!["-c:a", "copy"] } else { audio_encoder(output) }
+    if !filtered && copies { strings!["-c:a", "copy"] } else { audio_encoder(output, source.channels) }
 }
 
 // The first sound track of input 0 for an output that can carry sound (shared's takes_audio); none (-an) for a
@@ -349,7 +352,7 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
     args.extend(picture_encoder(&source, output));
     args.extend(sound_args(&source, output, true)); // encoded: the sound is cut to the sample, like the picture
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, length.min(picture_end(input) - start))
 }
 
 // Run a simple picture edit: one -vf filter chain, the first sound track kept (copied when it can be).
@@ -571,16 +574,17 @@ fn speed_at([picture, sound]: [&str; 2], output: &str, factor: f64, rate: &str) 
     encode.extend(sound_args(&heard, output, true));
     // Only change the sound's speed when there is sound (a silent video has none); it ends with the picture. From the start
     // of the video on, so that a sound which begins later begins at the right moment.
+    let lasts = picture_end(picture) / factor;
     if !heard.has_audio || !takes_audio(output) {
         encode.push(output.to_string());
-        return ffmpeg(&[args, encode].concat());
+        return ffmpeg_lasting(&[args, encode].concat(), None, lasts);
     }
     let from_start = "aresample=async=1:first_pts=0";
     if factor >= 0.5 {
         let filters = format!("{from_start},{},atrim=end={}", tempo_filter(factor), round_to(heard.duration / factor, 4));
         args.extend(strings!["-i", sound]);
         encode.extend(strings!["-map", "1:a:0", "-filter:a", filters.replace(",,", ","), output]);
-        return ffmpeg(&[args, encode].concat());
+        return ffmpeg_lasting(&[args, encode].concat(), None, lasts);
     }
     // Slower than atempo goes in one step.
     with_temp_dir(|folder| {
@@ -593,7 +597,7 @@ fn speed_at([picture, sound]: [&str; 2], output: &str, factor: f64, rate: &str) 
         file.flush()?;
         args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", channels, "-i", slow]);
         encode.extend(strings!["-map", "1:a:0", output]);
-        ffmpeg(&[args, encode].concat())
+        ffmpeg_lasting(&[args, encode].concat(), None, lasts)
     })
 }
 
@@ -759,7 +763,7 @@ pub fn add_audio(input: &str, audio: &str, output: &str) -> Result<()> {
     let mut args = reads(&source, input);
     args.extend(strings!["-i", audio, "-map", "0:v:0", "-map", "1:a:0"]);
     args.extend(copy_or_encode(&source, output));
-    let sound = VideoInfo { has_audio: true, audio_codec: info(audio)?.audio_codec, ..source };
+    let sound = info(audio)?;
     args.extend(sound_args(&sound, output, false));
     args.extend(strings!["-shortest", output]);
     ffmpeg(&args)
@@ -823,7 +827,7 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
             }
             args.extend(strings!["-f", "f32le", "-ar", sound::RATE, "-ac", 2, "-i", whole]);
             sounds = strings!["-map", format!("{}:a", inputs.len())];
-            sounds.extend(sound_args(&VideoInfo { has_audio: true, ..infos[0].clone() }, output, true));
+            sounds.extend(sound_args(&VideoInfo { has_audio: true, channels: 2, ..infos[0].clone() }, output, true));
         }
         let mut picture = strings!["-map", "[v]"];
         if copied.is_some() {
@@ -862,7 +866,7 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
             args.extend(strings!["-movflags", "+faststart"]);
         }
         args.push(output.to_string());
-        ffmpeg(&args)
+        ffmpeg_lasting(&args, None, lengths.iter().sum())
     })
 }
 
@@ -2670,7 +2674,8 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
             }
         }
         args.push(output.to_string());
-        ffmpeg_in(&args, Some(&path_string(folder)))
+        let end = picture_end(input);
+        ffmpeg_lasting(&args, Some(&path_string(folder)), ranges.iter().map(|[from, to]| (to.min(end) - from).max(0.0)).sum())
     })?;
     Ok((probe(output)?.duration(), ranges))
 }
@@ -3645,7 +3650,8 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
         // The model works in blocks of 32 pixels (960x540 renders as 960x544): fill exactly the frame asked for, cropping the edges.
         let mut finish = strings!["-i", clip];
         if options.sound {
-            finish.extend(strings!["-i", sound, "-map", "0:v:0", "-map", "1:a:0", "-af", "apad", "-shortest", "-c:a", "aac", "-b:a", "192k"]);
+            finish.extend(strings!["-i", sound, "-map", "0:v:0", "-map", "1:a:0", "-af", "apad", "-shortest"]);
+            finish.extend(audio_encoder(output, channels_of(&sound)));
         }
         if style != "none" && (rendered_width, rendered_height) != (w, h) {
             let sharpen = if upscaled == "sharp" { ",cas=0.6" } else { "" };

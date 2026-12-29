@@ -993,14 +993,14 @@ fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
         ],
     });
     let movie = write(&dir, "keys.json", &film);
-    // The names CACHE_VERSION 13 gives this movie's cached parts and picture (a final and a draft), encoded
+    // The names CACHE_VERSION 14 gives this movie's cached parts and picture (a final and a draft), encoded
     // by the processor: a part made by NVIDIA's encoder has a name of its own.
     for args in [&["movie", "render", &movie, &at(&dir, "keys.mp4")][..], &["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]] {
         let run = cli_with(args, &[("JOEDIT_VIDEO_CPU", "1")]);
         assert_eq!(run.code, 0, "{}", run.stderr);
     }
-    for name in ["part-28eaa02a0950d499.mp4", "part-16608c8aa0eedd2f.mp4", "picture-bde1202fc011cebc.mp4", "part-7dbab0a68e72a556.mp4", "part-7366d35887e3c45d.mp4", "picture-fd951c44353100a7.mp4"] {
-        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 13");
+    for name in ["part-b8404970d789aee0.mp4", "part-72d994c6682706a1.mp4", "picture-9c7b5af3397a0b2d.mp4", "part-9cd65069acbe7da2.mp4", "part-a535692ede721dd0.mp4", "picture-0fbffb00710f475b.mp4"] {
+        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 14");
     }
     // A movie written from the Rust types reads back as valid (fields not given are left out, not null).
     use joedit::areas::movie::{Movie, Scene, validate};
@@ -1574,6 +1574,25 @@ fn a_change_to_only_the_sound_needs_no_graphics_chip() {
     film["scenes"][0]["color"] = json!("red");
     let other = without(&film);
     assert!(other.code == 1 && other.stderr.contains("No graphics chip"), "{}{}", other.stdout, other.stderr);
+}
+
+#[test]
+fn a_clips_sound_that_starts_after_its_picture_stays_there() {
+    let dir = folder("movie-late-sound", &[]);
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=160x120:r=25:d=4", "-itsoffset", "0.978", "-f", "lavfi", "-i", "sine=frequency=500:duration=2:sample_rate=48000",
+        "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &at(&dir, "late.mp4"),
+    ]);
+    // As a scene, and as a sound track.
+    for (name, film) in [
+        ("scene", json!({ "size": "160x120", "fps": 25, "scenes": [{ "video": "late.mp4", "duration": 3 }] })),
+        ("track", json!({ "size": "160x120", "fps": 25, "scenes": [{ "color": "navy", "duration": 3 }], "audio": [{ "file": "late.mp4" }] })),
+    ] {
+        let output = at(&dir, &format!("{name}.wav"));
+        ok(&["movie", "render", &write(&dir, "movie.json", &film), &output]);
+        let sound = joedit::areas::sound::mono_of(&output).unwrap();
+        near(sound.iter().position(|v| v.abs() > 0.01).unwrap() as f64 / 48000.0, 0.978, 0.03);
+    }
 }
 
 // ---------- 4.1: what the render must notice ----------

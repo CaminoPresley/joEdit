@@ -495,7 +495,7 @@ const LAYER_KEYS: &[&str] = &[
 const KEY_VALUES: &[&str] = &["x", "y", "width", "scale", "rotate", "opacity", "amount"];
 const FX_KEYS: &[&str] = &["effect", "set", "amount", "lut", "keys"];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 13; // bump to throw away old cached parts after changing how films are drawn
+const CACHE_VERSION: u32 = 14; // bump to throw away old cached parts after changing how films are drawn
 
 // Flat moves (Ken Burns) and 2.5D moves that use the picture's depth.
 fn image_motions() -> Vec<String> {
@@ -3518,10 +3518,8 @@ fn mix_sound(movie: &Movie, tracks: &[Track], lengths: &[f64], scene_sound: &str
         sound::mix_clips(&clips, output, &MixOptions { length: Some(length), duck: Some(12.0) })?;
         return Ok(());
     }
-    let raw = ctx.temp_file("mix.wav");
-    sound::mix_clips(&clips, &raw, &MixOptions { length: Some(length), duck: None })?;
-    // Set to the online standard loudness (silent movies stay silent).
-    sound::normalize(&raw, output)?;
+    // At the online standard loudness (silent movies stay silent).
+    sound::mix_and_master(&clips, output, &MixOptions { length: Some(length), duck: None }, -14.0, -1.5)?;
     Ok(())
 }
 
@@ -3558,8 +3556,8 @@ fn encode_sound(mixed: &str, output: &str, length: f64, ceiling: Option<f64>, ct
     args.extend(match extension(output).as_str() {
         "wav" => strings!["-c:a", "pcm_s16le"],
         "mp3" => strings!["-c:a", "libmp3lame", "-b:a", bitrate],
-        "mka" => strings!["-c:a", "aac", "-b:a", bitrate],
-        _ => strings!["-c:a", "aac", "-b:a", bitrate, "-movflags", "+faststart"],
+        "mka" => aac(ctx.kbps, 2),
+        _ => [aac(ctx.kbps, 2), strings!["-movflags", "+faststart"]].concat(),
     });
     args.extend(strings!["-t", num(round_to(length, 3)), output]);
     ffmpeg(&args)

@@ -3,7 +3,8 @@
 //! GOOD_FFMPEG: the real one, which does the work. BAD_FFMPEG: what goes wrong: "encoder" (frames through a pipe into a
 //! video), "hardware" (only the video hardware, in every command), "decoder" (frames of a video out through a pipe) or
 //! "parts" (the parts that video interpolate and stabilize make). A word before it says how: "silent" (no error is logged),
-//! "start" (it fails at once) or "middle" (it fails after some frames). ASKED: a file that gets a line for every command.
+//! "quiet" (nor that frames are missing: it stops asking for more, and only their source tells), "start" (it fails at once)
+//! or "middle" (it fails after some frames). ASKED: a file that gets a line for every command.
 use std::io::{Read, Write};
 use std::process::{Command, exit};
 
@@ -41,11 +42,11 @@ fn main() {
         args.splice(output..output, ["-frames:v".to_string(), "12".to_string()]);
     }
     let ended = Command::new(std::env::var("GOOD_FFMPEG").expect("GOOD_FFMPEG")).args(&args).status().expect("run ffmpeg");
-    if bad && how != "silent" {
+    if bad && how != "silent" && how != "quiet" {
         eprintln!("[{} @ 0] Something went wrong", hardware.as_deref().unwrap_or("codec"));
         exit(0);
     }
-    if bad && hardware.is_some() && !piped {
+    if bad && hardware.is_some() && !piped && how != "quiet" {
         println!("frame=3"); // it was given 12
     }
     exit(if bad { 0 } else { ended.code().unwrap_or(1) });
