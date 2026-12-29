@@ -1665,22 +1665,22 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(f) = on_screen {
         filters.push(fps_on_screen(f));
     }
-    // HDR video is tone-mapped to SDR, like every joEdit output (see bt709), and colors a video does not explain are read
-    // like players do: first. Only when the frames read are smaller or fewer than the file's, HDR is tone-mapped last (much
-    // quicker to look at 4K), with all the colour they have at that size.
-    let front = front_filter(video);
-    let light = |width: u32, height: u32, fps: f64| f64::from(width) * f64::from(height) * fps;
-    let hdr_last = video.is_hdr() && options.graph.is_none() && light(width, height, fps) < light(video.width, video.height, video.fps());
-    if options.graph.is_none() && !hdr_last {
-        filters.extend(front.clone());
-    }
     if let Some(f) = options.fps.filter(|_| on_screen.is_none()) {
         filters.push(format!("fps={f}"));
     }
-    filters.push(scale);
-    if hdr_last {
-        filters.push(format!("format=yuv444p10,{}", HDR_TO_SDR.replace("yuv420p", "yuv444p")));
+    // HDR video is tone-mapped to SDR, like every joEdit output (see bt709), and colors a video does not explain are read
+    // like players do: before the frames are shrunk, since small lights and leaves get darker when HDR light is averaged.
+    // Only 4K read at half its size or smaller is halved first, with all its colour: a third of the time, looks the same.
+    let front = front_filter(video);
+    let far_smaller = video.width * video.height > 1920 * 1200 && width * 2 <= video.width && height * 2 <= video.height;
+    if options.graph.is_none() {
+        if video.is_hdr() && far_smaller {
+            filters.push(format!("scale=iw/2:ih/2:flags=bicubic+accurate_rnd,format=yuv444p10,{}", HDR_TO_SDR.replace("yuv420p", "yuv444p")));
+        } else {
+            filters.extend(front.clone());
+        }
     }
+    filters.push(scale);
     filters.push(if options.yuv { "format=yuv420p" } else { "format=rgba" }.to_string());
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
     if on_screen.is_some() {
