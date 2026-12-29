@@ -1820,6 +1820,11 @@ fn a_filler_whose_word_time_is_far_too_short_goes_whole() {
     run_ffmpeg(&["-loglevel", "error", "-y", "-i", &cut, "-af", "highpass=f=1000:p=2,highpass=f=1000:p=2", &file("short-um-left.wav")]);
     let left = loudness(&file("short-um-left.wav"), 1.0);
     assert!(left < -40.0, "the um is still heard: {left} dB");
+    // The word before it ends (at 0.6 s) after the filler's time begins (at 0.5 s): it stays whole.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='if(between(t,0.61,0.94),0.4*sin(2*PI*2000*t),if(lt(t,0.6)+between(t,0.96,2),0.4*sin(2*PI*200*t),0))':s=16000:d=3", &sound]);
+    fs::write(file("short-um.json"), r#"{"language":"en","words":[{"word":"wait","start":0,"end":0.5},{"word":"um","start":0.5,"end":0.53},{"word":"we","start":0.96,"end":2}]}"#).unwrap();
+    let result = ok_json(&["video", "remove-fillers", &sound, &cut, "--transcript", &file("short-um.json")]);
+    near(result["before"].as_f64().unwrap() - result["after"].as_f64().unwrap(), 0.35, 0.02);
     // As the last word, with nothing after it.
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc='if(between(t,0.5,0.84),0.4*sin(2*PI*2000*t),if(lt(t,0.4),0.4*sin(2*PI*200*t),0))':s=16000:d=1", &sound]);
     fs::write(file("short-um.json"), r#"{"language":"en","words":[{"word":"we","start":0,"end":0.4},{"word":"um.","start":0.49,"end":0.52}]}"#).unwrap();

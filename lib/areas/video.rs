@@ -2939,7 +2939,7 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
     };
     // Not while somebody else speaks too: their words would go with it.
     let goes = |n: usize| -> Result<bool> { Ok((is_filler(n) || is_stumble(n)) && !listen::is_talked_over(&audio, [words[n].start, words[n].end])?) };
-    // The cut starts at the quietest moment just before the word and runs to the end of the pause after it (word times
+    // The cut starts at the quietest moment around the word's start and runs to the end of the pause after it (word times
     // can be a little off; pauses are exact), or, when the speaker runs straight on, to the quietest moment before the
     // next word. It never reaches into a word that stays: a filler left in is better than a word lost. Of a long pause the
     // rest stays (remove-silence takes those): somebody may murmur in it what the transcript does not have.
@@ -2956,7 +2956,8 @@ pub fn remove_fillers(input: &str, output: &str, options: &FillerOptions) -> Res
         removed.push(json!({ "word": word.word, "at": word.start }));
         let before = n.checked_sub(1).map_or(0.0, |p| words[p].end.min(word.start));
         let next = words.get(n + 1).map_or(f64::INFINITY, |next| next.start.max(word.start));
-        let from = quietest(&audio, before.max(word.start - 0.25), word.start + 0.03, word.start).clamp(before, word.start);
+        // (The word before it can end up to 0.12 s after the filler's time begins.)
+        let from = quietest(&audio, before.max(word.start - 0.25), (word.start + 0.12).min(next), word.start + 0.05).clamp(before, next);
         let pause = pauses.iter().find(|[start, _]| *start >= word.start + 0.05 && *start <= next.min(word.end.max(word.start + LEAST) + 0.3));
         let to = match pause {
             Some([start, end]) => start.max((end - 0.03).min(start + LONGEST_PAUSE)),

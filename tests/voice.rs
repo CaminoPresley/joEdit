@@ -637,6 +637,9 @@ fn script_words_line_up_with_the_words_heard() {
     assert_eq!(times, vec![(0.0, 0.3), (0.3, 0.36), (0.36, 0.6)]);
     let times = joedit::areas::voice::line_up(&["one", "two"], &heard(&[("one", 0.0, 0.3)]));
     assert_eq!(times, vec![(0.0, 0.24), (0.24, 0.3)]);
+    // Times that need no change stay as they are, so they never overlap.
+    let times = joedit::areas::voice::line_up(&["one", "two"], &heard(&[("one", 0.0, 0.304), ("two", 0.304, 0.309)]));
+    assert_eq!(times, vec![(0.0, 0.304), (0.304, 0.309)]);
 }
 
 #[test]

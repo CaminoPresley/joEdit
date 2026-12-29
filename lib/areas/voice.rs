@@ -1229,7 +1229,8 @@ pub fn line_up(script: &[&str], heard: &[crate::areas::listen::Word]) -> Vec<(f6
             at = next;
         }
         if ai < script.len() {
-            times[ai] = (round(begins.unwrap_or(heard[aj].start)), heard[aj].end);
+            let start = begins.unwrap_or(heard[aj].start);
+            times[ai] = if start == heard[aj].start { (start, heard[aj].end) } else { (round(start), heard[aj].end.max(round(start))) };
             clock = heard[aj].end;
         }
         (si, hj) = (ai + 1, aj + 1);

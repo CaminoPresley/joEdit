@@ -431,7 +431,7 @@ const CLOCK_JS: &str = r##"((info, fonts) => {
     const at = moved ? v.currentTime : v.loop ? (t + 0.002) % v.duration : Math.min(t + 0.002, v.duration);
     while (v.seeking) await pause(2);
     if (!same || Math.abs(v.currentTime - at) > 0.001) await seek(v, at);
-    if (!same || (moved && !own)) fresh.push(v);
+    if (!same || runs || (moved && !own)) fresh.push(v); // (one that ran has shown pictures of its own)
     placed.set(v, { source: v.currentSrc, time: v.currentTime, own: moved });
     sought.delete(v);
   };
