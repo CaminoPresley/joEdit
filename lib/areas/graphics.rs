@@ -491,7 +491,8 @@ pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn
     let format = if transparent { "png" } else { "jpeg" };
     let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", fps, "-c:v", if transparent { "png" } else { "mjpeg" }, "-i", "-"];
     if let Some(sound) = &options.audio {
-        args.extend(strings!["-i", sound, "-map", "0:v", "-map", "1:a:0", "-c:a", "aac", "-shortest"]);
+        args.extend(strings!["-i", sound, "-map", "0:v", "-map", "1:a:0", "-shortest"]);
+        args.extend(audio_encoder(output));
     }
     // Most video formats need an even width and height.
     if !output.ends_with(".gif") {

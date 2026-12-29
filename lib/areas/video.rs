@@ -2394,7 +2394,8 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
         // The model works in blocks of 32 pixels (960x540 renders as 960x544): fill exactly the frame asked for, cropping the edges.
         let mut finish = strings!["-i", clip];
         if options.sound {
-            finish.extend(strings!["-i", sound, "-map", "0:v:0", "-map", "1:a:0", "-af", "apad", "-shortest", "-c:a", "aac", "-b:a", "192k"]);
+            finish.extend(strings!["-i", sound, "-map", "0:v:0", "-map", "1:a:0", "-af", "apad", "-shortest"]);
+            finish.extend(audio_encoder(output));
         }
         if style == "none" || (rendered_width == w && rendered_height == h) {
             finish.extend(strings!["-c:v", "copy"]);
