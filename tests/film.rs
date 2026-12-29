@@ -80,7 +80,7 @@ fn write(folder: &str, film: &Value) {
 }
 
 fn at(folder: &str, name: &str) -> String {
-    Path::new(folder).join(name).to_string_lossy().into_owned()
+    Path::new(folder).join(name).components().collect::<std::path::PathBuf>().to_string_lossy().into_owned()
 }
 
 fn state(folder: &str) -> Value {
@@ -991,6 +991,19 @@ fn a_review_keeps_the_film_and_its_plan_as_they_were() {
     std::io::Write::write_all(&mut open, b"more").unwrap();
     drop(open);
     assert_eq!(fs::read(round("film-kept.mp4")).unwrap(), film);
+}
+
+#[test]
+fn paths_in_answers_are_written_as_this_system_writes_them() {
+    let folder = film_folder("film paths ü", &two_colors());
+    ok_json(&["film", "render", &folder]);
+    let review = ok_json(&["film", "review", &folder]);
+    let board = ok_json(&["film", "stills", &folder]);
+    let look = review["look"].as_object().unwrap().values();
+    for path in look.chain([&review["film"], &review["findings"], &board["board"]]).map(|path| path.as_str().unwrap()) {
+        assert!(Path::new(path).is_file(), "{path}");
+        assert!(!cfg!(windows) || !path.contains('/'), "{path}");
+    }
 }
 
 #[test]
