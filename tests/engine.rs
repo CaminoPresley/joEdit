@@ -137,6 +137,220 @@ fn programs_are_found_on_the_path_like_the_shell_finds_them() {
 }
 
 #[test]
+fn the_gpu_plug_in_keeps_its_licences_beside_it() {
+    let folder = LIBS.join("onnxruntime");
+    if !folder.join("VERSION-GPU").exists() {
+        return skip("no GPU plug-in for ONNX Runtime on this system");
+    }
+    let text = |name: &str| fs::read_to_string(folder.join(name)).unwrap_or_default();
+    assert!(text("LICENSE-GPU").contains("MIT License"));
+    assert!(text("ThirdPartyNotices-GPU.txt").contains("Dawn"));
+}
+
+#[test]
+fn an_ffmpeg_that_stops_early_but_exits_well_is_never_taken_for_a_success() {
+    let bad = BadFfmpeg::new("bad-ffmpeg", &["opencv"]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=2", "-pix_fmt", "yuv420p", &file("whole.mp4")]);
+    image::RgbaImage::from_pixel(640, 360, image::Rgba([90, 120, 200, 255])).save(file("still-in.png")).unwrap();
+    std::fs::write(file("whole.json"), serde_json::json!({ "size": "640x360", "fps": 24, "scenes": [{ "video": "whole.mp4" }] }).to_string()).unwrap();
+    let (video, still, movie) = (file("whole.mp4"), file("still-in.png"), file("whole.json"));
+    let mut commands = vec![
+        (vec!["picture", "animate", &still, "OUTPUT", "--duration", "2", "--fps", "30"], 60),
+        (vec!["fx", "apply", &video, "OUTPUT", "--effect", "grain"], 48),
+        (vec!["movie", "render", &movie, "OUTPUT"], 48),
+    ];
+    if has_model("faces") {
+        commands.push((vec!["video", "blur-faces", &video, "OUTPUT"], 48));
+    }
+    for (command, frames) in commands {
+        let output = |what: &str| file(&format!("stopped-{}-{what}.mp4", command[1]));
+        let run = |what: &str| {
+            let made = output(what);
+            let args: Vec<&str> = command.iter().map(|arg| if *arg == "OUTPUT" { made.as_str() } else { arg }).collect();
+            bad.cli(what, &args)
+        };
+        for what in ["encoder", "decoder"] {
+            if what == "decoder" && command[0] == "picture" {
+                continue;
+            }
+            let failed = run(what);
+            assert_eq!(failed.code, 1, "{command:?} with a bad {what}: {}", failed.stdout);
+            assert!(failed.stderr.contains("Something went wrong"), "{command:?} with a bad {what}: {}", failed.stderr);
+            assert!(!std::path::Path::new(&output(what)).exists(), "{command:?} with a bad {what} left a video");
+        }
+        // NVIDIA's encoder (where there is one): the whole command again with x264. And nothing bad was kept for a film.
+        for what in ["nvenc", ""] {
+            let made = run(what);
+            assert_eq!(made.code, 0, "{command:?}, {what}: {}", made.stderr);
+            assert_eq!(frame_count(&output(what)), frames, "{command:?}, {what}");
+        }
+    }
+    // Slow filters in parts: one run makes the video when a part has too few frames.
+    let (nine, smooth) = (file("nine.mp4"), file("nine-smooth.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25:duration=9", "-pix_fmt", "yuv420p", &nine]);
+    let made = bad.cli("parts", &["video", "interpolate", &nine, &smooth, "--fps", "50", "--method", "motion"]);
+    assert_eq!((made.code, frame_count(&smooth)), (0, 450), "{}", made.stderr);
+    // Commands that are one ffmpeg command: long enough for NVIDIA's encoder.
+    let (long, small) = (file("long.mp4"), file("long-small.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=6", "-preset", "ultrafast", "-pix_fmt", "yuv420p", &long]);
+    let made = bad.cli("nvenc", &["video", "resize", &long, &small, "--width", "640"]);
+    assert_eq!((made.code, frame_count(&small)), (0, 150), "{}", made.stderr);
+}
+
+// The first part of a file (0..1) as a file of its own: a download that stopped.
+fn cut_file(from: &str, part: f64, to: &str) {
+    let bytes = fs::read(from).unwrap();
+    fs::write(to, &bytes[..(bytes.len() as f64 * part) as usize]).unwrap();
+}
+
+#[test]
+fn frames_missing_at_the_end_of_footage_are_an_error() {
+    let (whole, video, cut) = (file("ends.mp4"), file("ends.mkv"), file("ends-cut.mkv"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3", "-pix_fmt", "yuv420p", &whole]);
+    // Matroska says how long the file is, not how long its picture is.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &whole, "-c", "copy", &video]);
+    cut_file(&video, 0.52, &cut);
+    let commands = |input: &str| {
+        let mut commands = vec![["fx", "apply", input, "--effect", "grain"].map(str::to_string)];
+        if has_model("faces") {
+            commands.push(["video", "blur-faces", input, "--every", "1"].map(str::to_string));
+        }
+        commands
+    };
+    let made = file("ends-made.mp4");
+    let args = |command: &[String; 5]| [command[0].clone(), command[1].clone(), command[2].clone(), made.clone(), command[3].clone(), command[4].clone()];
+    let bad = BadFfmpeg::new("bad-ffmpeg-ends", &["opencv"]);
+    for command in commands(&cut) {
+        let run = cli(&args(&command).each_ref().map(String::as_str));
+        assert!(run.code == 1 && run.stderr.contains("cut off after 1."), "{command:?}: {} {}", run.stdout, run.stderr);
+    }
+    // A decoder that ends early without a word, on a healthy file.
+    for command in commands(&whole) {
+        let run = bad.cli("silent decoder", &args(&command).each_ref().map(String::as_str));
+        assert!(run.code == 1 && run.stderr.contains("it read 0.5 of 3 seconds"), "{command:?}: {} {}", run.stdout, run.stderr);
+    }
+    // Fine: only the last frame is missing, or the sound goes on after the picture.
+    let (nearly, sound) = (file("ends-nearly.mkv"), file("ends-sound.mkv"));
+    cut_file(&video, 0.99, &nearly);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &whole, "-f", "lavfi", "-i", "sine=d=6", "-c:v", "copy", &sound]);
+    for (input, least) in [(nearly, 69), (sound, 72)] {
+        for command in commands(&input) {
+            ok(&args(&command).each_ref().map(String::as_str));
+            assert!(frame_count(&made) >= least, "{command:?}: {}", frame_count(&made));
+        }
+    }
+}
+
+#[test]
+fn nvidias_encoder_is_as_sharp_as_the_processors() {
+    use joedit::core::shared::{FFMPEG, FINAL_CRF, FINAL_PRESET, has_nvenc, nvenc};
+    // How like the original a source looks after encoding (SSIM).
+    let sharpness = |source: &str, encoder: &[String]| {
+        let source = &format!("{source},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p");
+        let output = file("sharpness.mp4");
+        let settings: Vec<&str> = encoder.iter().map(String::as_str).collect();
+        run_ffmpeg(&[&["-loglevel", "error", "-y", "-f", "lavfi", "-i", source, "-colorspace", "bt709"][..], &settings, &[&output]].concat());
+        let compare = "[0]format=yuv420p[a];[1]format=yuv420p[b];[a][b]ssim";
+        let said = std::process::Command::new(FFMPEG.as_str()).args(["-hide_banner", "-i", &output, "-f", "lavfi", "-i", source, "-lavfi", compare, "-f", "null", "-"]).output().unwrap().stderr;
+        let said = String::from_utf8_lossy(&said).into_owned();
+        said.split("All:").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|number| number.parse::<f64>().ok()).unwrap_or_else(|| panic!("{said}"))
+    };
+    let args = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let processor = [("h264", 17.0, args(&format!("-c:v libx264 -preset {FINAL_PRESET} -crf {FINAL_CRF}"))), ("hevc", 22.0, args("-c:v libx265 -preset fast -crf 22 -x265-params log-level=error:open-gop=0"))];
+    for (codec, quality, processor) in processor {
+        if !has_nvenc(codec) {
+            continue;
+        }
+        for source in ["gradients=s=1280x720:r=24:d=1:seed=4:speed=0.01:c0=0x0B1026:c1=0x3A2B57:c2=0xC08050:n=3", "testsrc2=s=1280x720:r=24:d=1", "testsrc2=s=1280x720:r=24:d=1,noise=alls=12:allf=t:all_seed=1"] {
+            let (card, processor) = (sharpness(source, &nvenc(codec, quality)), sharpness(source, &processor));
+            println!("{codec} {source}: {card} {processor}");
+            assert!(card >= processor, "{codec}, {source}: {card} on the card, {processor} on the processor");
+        }
+    }
+}
+
+#[test]
+fn a_damaged_video_is_told_about_and_never_replaced() {
+    let (whole, cut, made) = (file("replace.mp4"), file("replace-cut.mp4"), file("replace-made.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=5", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &whole]);
+    cut_file(&whole, 0.55, &cut);
+    let before = fs::read(&cut).unwrap();
+    for command in [["video", "resize", &cut, &cut, "--width", "320"], ["video", "speed", &cut, &cut, "--factor", "2"]] {
+        let run = cli(&command);
+        assert!(run.code == 1 && run.stderr.contains("not replaced"), "{command:?}: {} {}", run.stdout, run.stderr);
+        assert!(fs::read(&cut).unwrap() == before, "{command:?} changed the file");
+    }
+    let result = ok_json(&["video", "resize", &cut, &made, "--width", "320"]);
+    assert!(result["warnings"][0].as_str().unwrap_or_default().contains("is damaged"), "{result}");
+    // Damaged sound counts too.
+    let (sound, noise) = (file("replace-sound.mp4"), file("replace-noise.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &whole, "-f", "lavfi", "-i", "sine=d=5", "-c:v", "copy", &sound]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &sound, "-c", "copy", "-bsf:a", "noise=amount=if(mod(n\\,40)\\,-1\\,3)", &noise]);
+    let before = fs::read(&noise).unwrap();
+    let run = cli(&["video", "speed", &noise, &noise, "--factor", "2"]);
+    assert!(run.code == 1 && run.stderr.contains("not replaced") && fs::read(&noise).unwrap() == before, "{} {}", run.stdout, run.stderr);
+    // A healthy file is replaced, without a warning.
+    let result = ok_json(&["video", "resize", &whole, &whole, "--width", "320"]);
+    assert_eq!((frame_count(&whole), &result["warnings"]), (120, &serde_json::Value::Null));
+}
+
+#[test]
+fn added_sound_may_end_before_the_picture_of_its_own_file() {
+    // 3 seconds of picture and 1 of sound: the result is as long as the sound.
+    let (whole, short, made) = (file("add.mp4"), file("add-short.mp4"), file("add-made.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=5", "-pix_fmt", "yuv420p", &whole]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3", "-f", "lavfi", "-i", "sine=d=1", "-pix_fmt", "yuv420p", &short]);
+    let result = ok_json(&["video", "add-audio", &whole, &made, "--audio", &short]);
+    assert_eq!(result["warnings"], serde_json::Value::Null);
+    near(result["made"]["duration"].as_f64().unwrap(), 1.0, 0.1);
+}
+
+#[test]
+fn a_second_longer_video_track_does_not_matter() {
+    for kind in ["mp4", "mkv"] {
+        let (two, made) = (file(&format!("tracks.{kind}")), file("tracks-made.mp4"));
+        run_ffmpeg(&[
+            "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3", "-f", "lavfi", "-i", "color=red:size=320x180:rate=24:duration=6", "-map", "0", "-map", "1", "-pix_fmt", "yuv420p", &two,
+        ]);
+        let mut commands = vec![vec!["fx", "apply", &two, &made, "--effect", "grain"], vec!["video", "resize", &two, &made, "--width", "320"], vec!["video", "trim", &two, &made, "--start", "0", "--end", "5"]];
+        if has_model("faces") {
+            commands.push(vec!["video", "blur-faces", &two, &made, "--every", "1"]);
+        }
+        for command in commands {
+            let result = ok_json(&command);
+            assert_eq!((frame_count(&made), &result["warnings"]), (72, &serde_json::Value::Null), "{command:?}");
+        }
+    }
+}
+
+#[test]
+fn a_film_whose_later_part_cannot_be_read_fails() {
+    // The second scene's first frames belong to the crossing in the part before it, so its own part begins later in it.
+    let bad = BadFfmpeg::new("bad-ffmpeg-parts", &[]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=4", "-pix_fmt", "yuv420p", &file("four.mp4")]);
+    let film = serde_json::json!({ "size": "320x180", "fps": 24, "scenes": [{ "color": "navy", "duration": 2 }, { "video": "four.mp4", "transition": { "type": "fade", "duration": 0.4 } }] });
+    std::fs::write(file("four.json"), film.to_string()).unwrap();
+    let run = bad.cli("decoder", &["movie", "render", &file("four.json"), &file("four-made.mp4")]);
+    assert!(run.code == 1 && run.stderr.contains("Something went wrong"), "{} {}", run.stdout, run.stderr);
+    let run = bad.cli("", &["movie", "render", &file("four.json"), &file("four-made.mp4")]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+}
+
+#[test]
+fn videos_too_small_for_a_graphics_cards_encoder_are_made_too() {
+    // NVIDIA's encoder starts at 145x49 pixels: smaller videos are x264's, from ffmpeg commands and from frames.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=0.5", &file("before-small.mp4")]);
+    ok(&["video", "resize", &file("before-small.mp4"), &file("small.mp4"), "--width", "64"]);
+    assert_eq!(probe(&file("small.mp4")).unwrap().video().unwrap().width, 64);
+    let mut writer = write_video(&file("tiny.mp4"), &VideoOptions { width: 64, height: 36, fps: 10.0, ..Default::default() }).unwrap();
+    for _ in 0..3 {
+        writer.write(&[200; 64 * 36 * 4]).unwrap();
+    }
+    writer.finish().unwrap();
+    assert_eq!(probe(&file("tiny.mp4")).unwrap().video().unwrap().height, 36);
+}
+
+#[test]
 fn colours_survive_frame_passes_tagged_bt709_so_players_show_them_the_same() {
     // Six bars of strong colours, 64 pixels wide, written as a video and passed through frames once more.
     let colours: [[u8; 3]; 6] = [[230, 40, 40], [40, 200, 60], [40, 60, 220], [240, 220, 50], [200, 60, 200], [128, 128, 128]];

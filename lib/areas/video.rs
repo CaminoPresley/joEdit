@@ -59,53 +59,12 @@ fn fraction(text: &str) -> f64 {
     if den != 0.0 && num.is_finite() && num > 0.0 { num / den } else { 0.0 }
 }
 
-// What a file really holds, whatever it says: when its picture and its sound end, in seconds from its start (0: there is
-// none, or it has no times), and ffmpeg's complaints about it.
-struct Held {
-    picture: f64,
-    sound: f64,
-    start: f64,
-    timed: bool, // every picture says when it is shown (in an .avi and in raw H.264 they may not)
-    complaint: String,
-}
-
-// Read a file packet by packet, without decoding: about a second for an hour of video.
-fn held(input: &str, data: &Probe) -> Result<Held> {
-    let entries = "packet=codec_type,stream_index,pts_time,dts_time,duration_time,flags:format=start_time";
-    let output = output_safely(Process::new(FFPROBE.as_str()).args(["-v", "error", "-show_entries", entries, "-of", "csv", input]).stdin(Stdio::null()))?;
-    let streams = [data.video(), data.audio()].map(|stream| stream.map(|s| s.index.to_string()));
-    let mut ends = [0.0f64; 2];
-    let (mut start, mut timed, mut untimed) = (0.0, true, 0.0);
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let fields: Vec<&str> = line.split(',').collect();
-        let number = |n: usize| fields.get(n).map(|text| js_number(text)).filter(|n| n.is_finite());
-        if fields[0] == "format" {
-            start = number(1).unwrap_or(0.0);
-            continue;
-        }
-        if fields.get(2).copied() == streams[0].as_deref() && number(3).is_none() {
-            timed = false;
-            untimed += number(5).unwrap_or(0.0);
-        }
-        if let Some(time) = number(3).or(number(4)).filter(|_| !fields.get(6).is_some_and(|flags| flags.contains('D'))) {
-            for (end, _) in ends.iter_mut().zip(&streams).filter(|(_, stream)| stream.as_deref() == fields.get(2).copied()) {
-                *end = end.max(time + number(5).unwrap_or(0.0));
-            }
-        }
-    }
-    let [mut picture, sound] = ends.map(|end| if end > 0.0 { (end - start).max(0.0) } else { 0.0 });
-    if picture <= 0.0 {
-        picture = untimed; // no times at all: as long as its pictures one after the other
-    }
-    Ok(Held { picture, sound, start, timed, complaint: String::from_utf8_lossy(&output.stderr).trim().to_string() })
-}
-
-// The same, for an edit that must have the whole picture: a cut-off file is refused. Both must be true of it: ffmpeg
+// What a file really holds, for an edit that is put together from pieces of it: a cut-off file is refused. Both must be true of it: ffmpeg
 // complains, and there is clearly less than the file says. Alone, either is true of files with nothing wrong.
 fn held_whole(input: &str, source: &VideoInfo) -> Result<Held> {
     let held = held(input, &probe(input)?)?;
-    // (Where only the file says how long it is, that is for picture and sound together, and counts from 0.)
-    let (there, says) = if source.picture_duration > 0.0 { (held.picture, source.picture_duration) } else { (held.picture.max(held.sound) + held.start, source.duration) };
+    // (Where only the file says how long it is, that is for all its tracks together, and counts from 0.)
+    let (there, says) = if source.picture_duration > 0.0 { (held.picture, source.picture_duration) } else { (held.end, source.duration) };
     if !held.complaint.is_empty() && there + (1.5 / source.avg_fps.max(1.0)).max(0.1) < says {
         bail!(
             "\"{input}\" is cut off: it has {} of its {} seconds ({}). {CLI} video convert <file> <new.mp4> keeps what can be read.",
@@ -319,10 +278,11 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
     let length = end.min(source.duration) - start;
     // From the key frame before the start on: what lies before it has times below 0, and is dropped here.
     let picture = format!("{},{}", fps_on_screen(edit_fps(&source)), picture_chain(&VideoInfo { vfr: false, ..source.clone() }, "", output));
-    let mut args = strings!["-noaccurate_seek", "-ss", start, "-i", input, "-t", length, "-map", "0:v:0", "-vf", picture];
-    if start == 0.0 {
-        args.drain(..3); // (an .avi cannot be asked for its start)
-    }
+    // Up to where the picture begins there is nothing to jump over: a jump would land on the first picture, and lose the sound
+    // before it. (Nor can an .avi be asked for its start.)
+    let begins = probe(input)?.video().and_then(|picture| picture.start_time).unwrap_or(0.0);
+    let mut args = if start <= begins { strings!["-itsoffset", -start] } else { strings!["-noaccurate_seek", "-ss", start] };
+    args.extend(strings!["-i", input, "-t", length, "-map", "0:v:0", "-vf", picture]);
     args.extend(sound_map(output));
     if source.has_audio && takes_audio(output) {
         args.extend(strings!["-af", "atrim=start=0"]);
@@ -346,6 +306,122 @@ fn edit_from(source: &VideoInfo, input: &str, output: &str, filters: &str) -> Re
     args.extend(sound_args(source, output, false));
     args.push(output.to_string());
     ffmpeg(&args)
+}
+
+// edit_from for a slow filter that works on one thread: parts of the video are made at the same time, and encoded as
+// one video at `rate`, `frames` frames in all. Every part begins `before` seconds early, so the filter is in its stride by
+// the part's own first frame, and the result is that of one run (nearly every frame bit for bit).
+// cut: what follows the filters when it is one run after all. That is so for short videos, and for all where the frames
+// of a part are not certain: a file that does not say how many it has, a changing frame rate, a picture that begins later
+// than the file or has gaps. (It may have more frames than it shows: a clip trimmed without encoding hides some.)
+fn edit_in_parts(source: &VideoInfo, [input, output]: [&str; 2], filters: &str, cut: &str, rate: &str, frames: f64, before: f64) -> Result<()> {
+    let probed = probe(input)?;
+    let picture = probed.video().context("The video has no picture.")?;
+    let (length, own) = (source.picture_duration, fraction(&source.rate));
+    // Half as many as the processor has threads (more gained nothing), in at most a quarter of the memory: at 1080p
+    // each takes about 600 MB.
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get()) / 2;
+    let memory = 0.6 * f64::from(source.width) * f64::from(source.height) / (1920.0 * 1080.0);
+    let workers = cores.min((hardware().ram_gb / 4.0 / memory) as usize).min(8);
+    // At most 8 seconds each (they wait on the disk without loss), and never shorter than the early start.
+    let parts = (length / before.max(1.0)).min((length / 8.0).max(workers as f64)).floor() as usize;
+    let steady = !source.vfr && picture.start_time == Some(0.0) && picture.frames.is_some_and(|count| count as f64 > length * own - 0.5);
+    if workers >= 2 && parts >= 2 && steady && !has_extension(output, PICTURE_TYPES) && !stays_see_through(source, output) {
+        match parts_together(source, [input, output], filters, rate, frames, before, (parts, workers)) {
+            // The parts did not give the frames they should have: one run does.
+            Err(error) if error.is::<OtherFrames>() => {}
+            result => return result,
+        }
+    }
+    edit_from(source, input, output, &format!("{filters}{cut}"))
+}
+
+// A part of a video that has more or fewer frames than it should.
+#[derive(Debug)]
+struct OtherFrames;
+
+impl std::fmt::Display for OtherFrames {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "a part of the video has other frames than it should")
+    }
+}
+
+impl std::error::Error for OtherFrames {}
+
+fn parts_together(source: &VideoInfo, [input, output]: [&str; 2], filters: &str, rate: &str, frames: f64, before: f64, (parts, workers): (usize, usize)) -> Result<()> {
+    let (fps, own) = (fraction(rate), fraction(&source.rate));
+    // The first frame of a part (0 = the first part; after the last one: the end).
+    let first_frame = |part: usize| (frames * part as f64 / parts as f64).round();
+    with_temp_dir(|folder| {
+        let make = |part: usize| -> Result<String> {
+            // Read from halfway before a frame, so it is certain which one is the first; every frame then gets its exact time
+            // in the file back (seeking moves it by part of a tick, and minterpolate minds). (settb: minterpolate counts time in frames, too coarse for the half ones where a part ends.)
+            let read = ((first_frame(part) / fps - before) * own - 0.001).ceil().max(0.0);
+            let start = (read - 0.5).max(0.0) / own;
+            let (from, to) = ((first_frame(part) - 0.5).max(0.0) / fps, (first_frame(part + 1) - 0.5) / fps);
+            let rate = &source.rate;
+            let chain = format!("setpts=round(round((T+{start})*{rate})/({rate}*TB)),{}{filters},settb=AVTB,trim=start={from}:end={to},crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", first_filters(source));
+            let file = file_in(folder, &format!("{part}.h264"));
+            let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
+            args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-ss", start, "-i", input, "-map", "0:v:0", "-vf", chain, "-fps_mode", "passthrough"]);
+            args.extend(strings!["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "2", "-f", "h264", file]);
+            let said = run("ffmpeg", &args)?;
+            check_encoded(&args, true, &said, "", (first_frame(part + 1) - first_frame(part)) as u64).map_err(|_| OtherFrames)?;
+            Ok(file)
+        };
+        let mut args = strings!["-f", "h264", "-framerate", rate, "-i", "-", "-i", input, "-map", "0:v"];
+        args.extend(if source.has_audio && takes_audio(output) { strings!["-map", "1:a:0"] } else { strings!["-an"] });
+        args.extend(strings!["-vf", last_filters(output)]);
+        args.extend(encoder_args(output));
+        args.extend(sound_args(source, output, false));
+        args.push(output.to_string());
+        encode_from_pipe(&args, |mut pipe| {
+            std::thread::scope(|scope| {
+                let mut running = std::collections::VecDeque::new();
+                for part in 0..parts + workers {
+                    if part < parts {
+                        running.push_back(scope.spawn(move || make(part)));
+                    }
+                    // The oldest part is encoded while the others are made.
+                    if part + 1 >= workers && let Some(oldest) = running.pop_front() {
+                        let file = oldest.join().map_err(|_| anyhow!("A part of the video failed."))??;
+                        std::io::copy(&mut fs::File::open(&file)?, &mut pipe)?;
+                        fs::remove_file(&file)?;
+                        job_progress(&format!("part {} of {parts}", part + 2 - workers));
+                    }
+                }
+                Ok(frames as u64)
+            })
+        })
+    })
+}
+
+// Run ffmpeg on a picture that comes through a pipe (its input "-"): `feed` writes it there and answers how many frames it
+// is. Fails unless every one of them is in the result.
+fn encode_from_pipe(args: &[String], feed: impl FnOnce(fs::File) -> Result<u64>) -> Result<()> {
+    let args = bt709(&[&strings!["-hide_banner", "-loglevel", "error", "-y"], args].concat());
+    let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
+    let mut command = Process::new(FFMPEG.as_str());
+    command.args(COUNT_FRAMES).args(&args).stdout(stdout).stderr(stderr);
+    let (mut encoder, pipe) = spawn_with_frames(command, true)?;
+    let fed = feed(pipe);
+    let stopped = |error: &Error| error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe);
+    let frames = match fed {
+        Ok(frames) => frames,
+        Err(error) if stopped(&error) => {
+            encoder.wait()?;
+            bail!("ffmpeg failed: it stopped before the end. {}", messages.read().trim());
+        }
+        Err(error) => {
+            let _ = encoder.kill(); // half a video is none
+            let _ = encoder.wait();
+            return Err(error);
+        }
+    };
+    let succeeded = encoder.wait()?.success();
+    // (A .gif leaves out pictures that show nothing new.)
+    let said = if has_extension(args.last().map_or("", |output| output), &["gif"]) { format!("frame={frames}") } else { said.read() };
+    check_encoded(&args, succeeded, &said, &messages.read(), frames)
 }
 
 /// Resize. Give width, height, or both (0 = not given). With one, the aspect ratio is kept.
@@ -700,7 +776,7 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
         let frames = ((held.picture * fps - 0.05).ceil() as u64).max(1);
         // How often the next picture is shown again: the last one for as long as the sound goes on after it.
         let mut again = if sounds { ((held.sound - held.picture) * fps).round().max(0.0) as u64 } else { 0 };
-        let decode = |piece: u64| -> Result<(Child, Messages)> {
+        let decode = |piece: u64| -> Result<Reading> {
             let first = piece * together;
             let count = together.min(frames - first);
             let filters = format!(
@@ -713,10 +789,12 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
             }
             args.extend(strings!["-i", timed, "-map", "0:v:0", "-vf", filters, "-f", "rawvideo", "-"]);
             let (messages, stderr) = Messages::new()?;
-            let child = spawn_safely(Process::new(FFMPEG.as_str()).args(reading_alpha(&args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr))?;
-            Ok((child, messages))
+            let mut command = Process::new(FFMPEG.as_str());
+            command.args(reading_alpha(&args)).stdin(Stdio::null()).stderr(stderr);
+            let (ffmpeg, pictures) = spawn_with_frames(command, false)?;
+            Ok(Reading { ffmpeg, pictures, args, messages })
         };
-        let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", raw];
+        let mut args = strings!["-f", "rawvideo", "-pix_fmt", raw];
         args.extend(strings!["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
         args.extend(strings!["-s", format!("{width}x{height}"), "-r", fps, "-i", "-"]);
         if sounds {
@@ -728,53 +806,53 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
         args.extend(strings!["-vf", picture_chain(&ready_made, "", output)]);
         args.extend(picture_encoder(&ready_made, output));
         args.push(output.to_string());
-        let (messages, stderr) = Messages::new()?;
-        let mut encoder = spawn_safely(Process::new(FFMPEG.as_str()).args(bt709(&args)).stdin(Stdio::piped()).stderr(stderr))?;
-        let mut into = encoder.stdin.take().context("ffmpeg takes no input")?;
-        // While a piece is encoded, the one before it is decoded.
-        let last = (frames - 1) / together;
-        let mut ready = Some(decode(last)?);
-        let mut pictures = Vec::new();
-        // Answers false when the encoder stopped.
-        let mut send = || -> Result<bool> {
+        encode_from_pipe(&args, |mut into| {
+            // While a piece is encoded, the one before it is decoded.
+            let last = (frames - 1) / together;
+            let mut ready = Some(decode(last)?);
+            let mut pictures = Vec::new();
+            let mut sent = 0;
             for piece in (0..=last).rev() {
-                let Some((mut decoder, problems)) = ready.take() else { break };
+                let Some(mut reading) = ready.take() else { break };
                 if piece > 0 {
                     ready = Some(decode(piece - 1)?);
                 }
                 pictures.clear();
-                decoder.stdout.take().context("ffmpeg gave no output")?.read_to_end(&mut pictures)?;
-                let ended_well = decoder.wait()?.success();
+                reading.pictures.read_to_end(&mut pictures)?;
+                let (ended_well, problems) = (reading.ffmpeg.wait()?.success(), reading.messages.read());
                 let missing = together.min(frames - piece * together) - (pictures.len() / bytes) as u64;
                 // (Without a complaint, a picture just ends a little before its file says.)
-                if !ended_well || (missing as f64 > (fps * 0.1).max(1.5) && !problems.read().is_empty()) {
-                    bail!("ffmpeg failed: {missing} frames of \"{input}\" cannot be read. {}", problems.read().trim());
+                if !ended_well || (missing as f64 > (fps * 0.1).max(1.5) && !problems.is_empty()) {
+                    bail!("ffmpeg failed: {missing} frames of \"{input}\" cannot be read. {}", problems.trim());
                 }
+                note_damage(&reading.args, &problems);
                 again += missing;
                 if let Some(first) = pictures.get(..bytes) {
-                    let mut pieces = std::iter::repeat_n(first, std::mem::take(&mut again) as usize).chain([&pictures[..]]);
-                    if pieces.any(|piece| into.write_all(piece).is_err()) {
-                        return Ok(false);
+                    sent += again + (pictures.len() / bytes) as u64;
+                    for _ in 0..std::mem::take(&mut again) {
+                        into.write_all(first)?;
                     }
+                    into.write_all(&pictures)?;
                 }
             }
-            Ok(true)
-        };
-        let sent = send();
-        if let Some((mut decoder, _)) = ready {
-            let _ = decoder.kill();
-            let _ = decoder.wait();
-        }
-        if sent.is_err() {
-            let _ = encoder.kill(); // half a video is none
-        }
-        drop(into);
-        let encoded = encoder.wait()?.success();
-        if !sent? || !encoded {
-            bail!("ffmpeg failed: {}", messages.read().trim());
-        }
-        Ok(())
+            Ok(sent)
+        })
     })
+}
+
+// An ffmpeg that gives pictures through a pipe. It is stopped when nobody wants them any more.
+struct Reading {
+    ffmpeg: Child,
+    pictures: fs::File,
+    args: Vec<String>,
+    messages: Messages,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let _ = self.ffmpeg.kill();
+        let _ = self.ffmpeg.wait();
+    }
 }
 
 // Writes the sound of a video backwards, exactly `length` seconds of it, as bare samples; returns the ffmpeg input
@@ -839,14 +917,15 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
     if gpu::gpu().is_err() {
         let (search, zoom) = (16.0 * js_round(1.0 + strength * 2.0), zoom.unwrap_or(0.05));
         let crop = if zoom > 0.0 { format!(",crop=iw/{0}:ih/{0},scale={1}:{2}", 1.0 + zoom, even(f64::from(source.width)), even(f64::from(source.height))) } else { String::new() };
-        edit_picture(input, output, &format!("deshake=rx={search}:ry={search}:edge=mirror{crop},setsar=1"))?;
+        // It smooths the camera's path over the frames before: after 120 of them a part follows the same path.
+        let frames = js_round(source.picture_duration * fraction(&source.rate));
+        edit_in_parts(&source, [input, output], &format!("deshake=rx={search}:ry={search}:edge=mirror{crop},setsar=1"), "", &source.rate, frames, 120.0 / source.fps.max(1.0))?;
         return Ok(Stabilized { shake: search, zoom, shots: 1 });
     }
     let fps = edit_fps(&source);
     let (width, height) = (f64::from(source.width & !1), f64::from(source.height & !1));
     let calm = 0.8 * 14f64.powf(strength); // seconds: movement quicker than this is shake
-    let (held, moves) = rayon::join(|| held_whole(input, &source), || camera_moves(input, &source, fps, None));
-    let (held, moves) = (held?, moves?);
+    let moves = camera_moves(input, &source, fps, None)?;
     let mut answer = Stabilized { shake: 0.0, zoom: 0.0, shots: 0 };
     let mut frames: Vec<Steadied> = Vec::with_capacity(moves.len());
     for shot in moves.chunk_by(|_, next| next.is_some()) {
@@ -863,7 +942,7 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
     }
     let shader = steady_shader()?;
     let size = [(source.width & !1).max(2), (source.height & !1).max(2)];
-    move_frames([input, output], (&source, &held), size, FrameOptions { width: Some(size[0]), height: Some(size[1]), ..Default::default() }, |number| {
+    move_frames([input, output], &source, size, FrameOptions { width: Some(size[0]), height: Some(size[1]), ..Default::default() }, |number| {
         let steady = frames.get(number).or(frames.last()).copied().filter(|steady| *steady != Steadied::default())?;
         let shader = &shader;
         Some(move |picture: Picture| {
@@ -879,7 +958,7 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
 // Writes a video whose frames the graphics chip moves. size: of the new frames. read: how to read the old ones. place: how a
 // frame (by its number) is drawn, None for one that stays as it is. Frames that hold BT.709 yuv go to the chip and to the
 // encoder as they are: nothing is converted, and one that stays is not touched at all.
-fn move_frames<D: Fn(Picture) -> Result<Picture>>([input, output]: [&str; 2], (source, held): (&VideoInfo, &Held), [width, height]: [u32; 2], read: FrameOptions, place: impl Fn(usize) -> Option<D>) -> Result<()> {
+fn move_frames<D: Fn(Picture) -> Result<Picture>>([input, output]: [&str; 2], source: &VideoInfo, [width, height]: [u32; 2], read: FrameOptions, place: impl Fn(usize) -> Option<D>) -> Result<()> {
     let transparent = stays_see_through(source, output);
     let yuv = !transparent && !has_extension(output, &["gif"]) && source.plain_yuv;
     let format = if yuv { Format::video(Packing::Yuv420p, Colour::VIDEO) } else { Format::RGBA };
@@ -888,7 +967,7 @@ fn move_frames<D: Fn(Picture) -> Result<Picture>>([input, output]: [&str; 2], (s
     let audio_copy = sound_args(source, output, false).iter().any(|arg| arg == "copy");
     let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, audio_copy, transparent, yuv, ..Default::default() })?.behind(3);
     let mut readback = Reader::new(width, height, &format, 3)?;
-    let mut frames = read_frames(input, &FrameOptions { fps: Some(fps), on_screen: true, yuv, ..read })?.ahead(3);
+    let mut frames = read_frames(input, &FrameOptions { fps: Some(fps), on_screen: true, whole: true, yuv, ..read })?.ahead(3);
     let mut number = 0;
     while let Some(frame) = frames.next().transpose()? {
         if let Some(draw) = place(number) {
@@ -908,9 +987,6 @@ fn move_frames<D: Fn(Picture) -> Result<Picture>>([input, output]: [&str; 2], (s
     }
     while let Some(pixels) = readback.last()? {
         writer.write(pixels)?;
-    }
-    if number as f64 / fps + (2.0 / fps).max(0.25) < held.picture && !held.complaint.is_empty() {
-        bail!("Only {} of the {} seconds of \"{input}\" can be read.", round(number as f64 / fps), round(held.picture));
     }
     writer.finish()
 }
@@ -1267,7 +1343,7 @@ fn jolt(before: &Grey, after: &Grey) -> [f32; 2] {
 // How the camera moved up to each frame of a video (see camera_move), None where a new shot begins.
 fn camera_moves(input: &str, source: &VideoInfo, fps: f64, range: Option<[f64; 2]>) -> Result<Vec<Option<[f64; 4]>>> {
     let small = (640.0 / f64::from(source.width.max(source.height))).min(1.0);
-    let options = FrameOptions { fps: Some(fps), width: Some(even(f64::from(source.width) * small).max(64)), start: range.map(|r| r[0]), duration: range.map(|r| r[1] - r[0]), on_screen: true, ..Default::default() };
+    let options = FrameOptions { fps: Some(fps), width: Some(even(f64::from(source.width) * small).max(64)), start: range.map(|r| r[0]), duration: range.map(|r| r[1] - r[0]), on_screen: true, whole: range.is_none(), ..Default::default() };
     let mut frames = read_frames(input, &options)?.ahead(8);
     let mut moves = Vec::new();
     let mut last: Option<Vec<Grey>> = None;
@@ -1347,12 +1423,22 @@ pub fn overlay(input: &str, layer: &str, output: &str, options: &OverlayOptions)
         bail!("--width is a part of the video's width, more than 0 up to 1 (0 = the layer's own size).");
     }
     let fade = options.fade.unwrap_or(0.0).min((end - at) / 2.0);
-    // A picture is repeated for the whole video; a video layer starts at `at`.
-    let source = if is_picture { strings!["-loop", "1", "-t", main.duration, "-i", layer] } else { strings!["-itsoffset", at, "-i", layer] };
+    // A picture is made ready once, then repeated for the whole video; a video layer starts at `at`. (A GIF moves.)
+    let repeated = is_picture && !has_extension(layer, &["gif"]);
+    let source = if repeated {
+        strings!["-i", layer]
+    } else if is_picture {
+        strings!["-loop", "1", "-t", main.duration, "-i", layer]
+    } else {
+        strings!["-itsoffset", at, "-i", layer]
+    };
     let scale = if width == 0.0 { "scale=iw:ih".to_string() } else { format!("scale={}:-2", even(f64::from(main.width) * width)) };
     let mut look = vec![format!("{layer_sdr}{scale}"), "format=rgba".to_string()];
     if opacity < 1.0 {
         look.push(format!("colorchannelmixer=aa={opacity}"));
+    }
+    if repeated {
+        look.push(format!("loop=-1:1,settb=AVTB,setpts=N/{}/TB,trim=end={}", edit_fps(&main), main.duration));
     }
     if fade > 0.0 {
         look.push(format!("fade=t=in:st={at}:d={fade}:alpha=1"));
@@ -2509,7 +2595,7 @@ pub fn blur_faces(input: &str, output: &str, options: &BlurFacesOptions) -> Resu
     // Decoding and encoding run on their own threads, so decoding, blurring and encoding overlap.
     // (read_frames tone-maps HDR footage itself.)
     let mut writer = write_video(output, &VideoOptions { width, height, fps: rate, audio, transparent: stays_see_through(&details, output), ..Default::default() })?.behind(3);
-    let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), on_screen: true, ..Default::default() })?.ahead(3);
+    let frames = read_frames(input, &FrameOptions { fps: Some(rate), width: Some(width), height: Some(height), on_screen: true, whole: true, ..Default::default() })?.ahead(3);
     let mut blurred = 0;
     for frame in frames {
         let mut frame = frame?;
@@ -2734,9 +2820,12 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
         let (width, height) = made.video().map(|v| (v.width, v.height)).unwrap_or_default();
         answer(json!({ "width": width, "height": height, "samples": path.len(), "found": found, "cached": cached, "path": path }))
     };
-    // While the subject is found, the graphics chip starts and the file is looked through.
-    let (follow, (held, chip)) = rayon::join(|| follow_path(input, aspect, &options), || (held_whole(input, &source), gpu::gpu().is_ok()));
-    let (held, follow) = (held?, follow?);
+    // While the subject is found, the graphics chip starts.
+    let (follow, chip) = rayon::join(|| follow_path(input, aspect, &options), || gpu::gpu().is_ok());
+    let follow = match follow {
+        Ok(follow) => follow,
+        Err(error) => return held_whole(input, &source).and(Err(error)), // (a cut-off file is told as such)
+    };
     // Without a graphics chip, ffmpeg's crop: it moves in steps of 2 pixels.
     if !chip || has_extension(output, &["gif"]) {
         return with_temp_dir(|folder| {
@@ -2769,7 +2858,7 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
     };
     let ((left, wide), (top, high)) = (reach(0, follow.width, source.width), reach(1, follow.height, source.height));
     let part = FrameOptions { width: Some(wide as u32), height: Some(high as u32), graph: Some(format!("[0:v:0]crop={wide}:{high}:{left}:{top}[pre]")), ..Default::default() };
-    move_frames([input, output], (&source, &held), [made_width, made_height], part, |number| {
+    move_frames([input, output], &source, [made_width, made_height], part, |number| {
         let [x, y] = follow.frames[number.min(follow.frames.len() - 1)];
         let shift = [(wide - follow.width) / 2.0 - (x - left), (high - follow.height) / 2.0 - (y - top)].map(|v| v as f32);
         let shader = &shader;
@@ -3338,7 +3427,7 @@ fn frames_by_ai(
     let held = held_whole(input, source)?;
     let total = js_round(held.picture * new_rate).max(1.0) as usize;
     let started = Instant::now();
-    let mut encode = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-framerate", rates[1], "-i", "-", "-i", input, "-map", "0:v"];
+    let mut encode = strings!["-f", "image2pipe", "-c:v", "png", "-framerate", rates[1], "-i", "-", "-i", input, "-map", "0:v"];
     encode.extend(if source.has_audio && takes_audio(output) { strings!["-map", "1:a:0"] } else { strings!["-an"] });
     encode.extend(strings!["-vf", format!("{filter}{}", last_filters(output))]);
     encode.extend(encoder_args(output));
@@ -3346,25 +3435,17 @@ fn frames_by_ai(
     encode.push(output.to_string());
     with_temp_dir(|folder| {
         let timed = with_times(input, &held, folder)?;
-        let (messages, stderr) = Messages::new()?;
-        let mut encoder = spawn_safely(Process::new(FFMPEG.as_str()).args(bt709(&encode)).stdin(Stdio::piped()).stderr(stderr))?;
-        let mut into = encoder.stdin.take().context("ffmpeg takes no input")?;
-        // Answers how many pictures there should be, and how many the encoder took.
-        let made = std::thread::scope(|scope| -> Result<[usize; 2]> {
+        encode_from_pipe(&encode, |mut into| std::thread::scope(|scope| {
             let (send, receive) = std::sync::mpsc::sync_channel::<(Vec<String>, [String; 2])>(0);
-            let sender = scope.spawn(move || -> Result<usize> {
-                let mut sent = 0;
+            let sender = scope.spawn(move || -> Result<()> {
                 for (pictures, folders) in receive {
                     for picture in &pictures {
                         let picture = fs::read(picture).with_context(|| format!("The picture {picture} cannot be read"))?;
-                        if into.write_all(&picture).is_err() {
-                            return Ok(sent); // the encoder stopped, and says why below
-                        }
-                        sent += 1;
+                        into.write_all(&picture)?;
                     }
                     folders.iter().for_each(|folder| remove_folder(Path::new(folder)));
                 }
-                Ok(sent)
+                Ok(())
             });
             let (mut frame, mut picture) = (0, 0); // where this part begins
             loop {
@@ -3404,7 +3485,7 @@ fn frames_by_ai(
                         None => file_in(Path::new(big), &format!("{:08}.png", n + 1)),
                     });
                     if send.send((pictures.collect(), folders)).is_err() {
-                        break; // the encoder stopped
+                        break; // the encoder stopped, or a picture cannot be read
                     }
                 }
                 (frame, picture) = (frame + part.moves, picture + part.keeps);
@@ -3413,17 +3494,9 @@ fn frames_by_ai(
                 }
             }
             drop(send);
-            Ok([picture, sender.join().map_err(|_| anyhow!("The pictures could not be sent to ffmpeg."))??])
-        });
-        let encoded = encoder.wait()?.success();
-        let [wanted, sent] = made?;
-        // (An unreadable picture is left out without ffmpeg failing.)
-        let count = &["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", output];
-        let short = || Ok::<_, Error>(!has_extension(output, &["gif"]) && js_number(run("ffprobe", count)?.trim()) < wanted as f64);
-        if !encoded || sent < wanted || short()? {
-            bail!("ffmpeg failed: not every picture became part of the video. {}", messages.read().trim());
-        }
-        Ok(())
+            sender.join().map_err(|_| anyhow!("The pictures could not be sent to ffmpeg."))??;
+            Ok(picture as u64)
+        }))
     })
 }
 
@@ -3491,8 +3564,8 @@ fn interpolate_to(input: &str, output: &str, fps: f64, method: &str, with_sound:
         // follow, and the result is cut to the clip's own length.
         let length = if source.picture_duration > 0.0 { source.picture_duration } else { source.duration };
         let frames = js_round(length * fps).max(1.0);
-        let filter = format!("tpad=stop_mode=clone:stop=4,minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,trim=end_frame={frames}");
-        edit_from(&source, input, output, &filter)?;
+        let filter = format!("tpad=stop_mode=clone:stop=4,minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1");
+        edit_in_parts(&source, [input, output], &filter, &format!(",trim=end_frame={frames}"), &fps.to_string(), frames, 6.0 / source.fps.max(1.0))?;
         return answer(json!({ "method": "motion", "fps": fps }));
     }
     let program = asset_program("interpolator", "rife-ncnn-vulkan", "AI interpolation")?;

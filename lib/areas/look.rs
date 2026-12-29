@@ -2065,13 +2065,28 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
         "file": input, "folder": folder, "duration": round(details.duration), "width": details.width, "height": details.height,
         "fps": round(details.fps), "hasAudio": details.has_audio,
     });
+    // What the AI models see, each only when it is installed: they look while the rest is worked out.
+    let checks = every.unwrap_or_else(|| (length / 30.0).ceil().max(2.0));
+    let (mut missing, mut looking) = (Vec::new(), Vec::new());
+    for part in ["text", "things", "faces", "colors"] {
+        if let Some(model) = part_model(part).filter(|m| !is_model_installed(m)) {
+            missing.push(model);
+            continue;
+        }
+        let (input, folder) = (input.to_string(), folder.clone());
+        looking.push((part, std::thread::spawn(move || index_file(&input, "video", checks, Path::new(&folder), &[part.to_string()], false))));
+    }
     // The whole video at a glance.
     let sheet_file = file_in(&folder, "sheet.png");
-    let shown = sheet(input, &sheet_file, count, 320)?;
+    let (shown, found) = std::thread::scope(|scope| {
+        let shown = scope.spawn(|| sheet(input, &sheet_file, count, 320));
+        let found = scenes(input, 0.3);
+        (shown.join(), found)
+    });
+    let (shown, cuts) = (shown.map_err(|_| anyhow!("The contact sheet failed."))??, found?.cuts);
     out["sheet"] = json!(sheet_file);
     out["sheetTimes"] = json!(shown.times);
     // The shots.
-    let cuts = scenes(input, 0.3)?.cuts;
     let mut edges = vec![0.0];
     edges.extend(cuts.iter().copied().filter(|c| *c > 0.0 && *c < length));
     edges.push(round(length));
@@ -2123,15 +2138,9 @@ pub fn watch(input: &str, output: Option<&str>, count: usize, every: Option<f64>
         busiest.push(json!({ "start": round(start), "end": round(end), "motion": moves[i], "strip": file }));
     }
     out["busiest"] = json!(busiest);
-    // What the AI models see, each only when it is installed. A model that fails is a warning: the rest still comes.
-    let checks = every.unwrap_or_else(|| (length / 30.0).ceil().max(2.0));
-    let mut missing = Vec::new();
-    for part in ["text", "things", "faces", "colors"] {
-        if let Some(model) = part_model(part).filter(|m| !is_model_installed(m)) {
-            missing.push(model);
-            continue;
-        }
-        match index_file(input, "video", checks, Path::new(&folder), &[part.to_string()], false) {
+    // A model that fails is a warning: the rest still comes.
+    for (part, look) in looking {
+        match look.join().unwrap_or_else(|_| Err(anyhow!("it stopped"))) {
             Ok(mut found) => out[if part == "things" { "objects" } else { part }] = found.remove(part).unwrap_or(Value::Null),
             Err(error) => warn(&format!("{part} were left out: {error}")),
         }

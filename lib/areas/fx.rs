@@ -2094,9 +2094,9 @@ pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: im
     }
     // A see-through picture or video stays see-through in a .mov (ProRes 4444) or .webm (VP9 with alpha).
     let transparent = see_through && has_extension(output, &["mov", "webm"]);
-    // The chip takes and gives yuv where it can, so ffmpeg converts no colours (a GIF's palette and a see-through picture
-    // need the RGBA).
-    let yuv = !see_through && !has_extension(output, &["gif"]);
+    // Footage that is yuv itself goes to the chip and to the encoder as it is, so ffmpeg converts no colours. Anything else
+    // stays RGBA both ways: the chip would soften fine colour on the way out (and a GIF's palette needs the RGBA).
+    let yuv = plain && !has_extension(output, &["gif"]);
     let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, transparent, yuv, ..Default::default() })?.behind(3);
     let moment = |time: f64| Moment { time, progress: (time / duration).min(1.0), amount: None };
     let format = if yuv { Format::video(Packing::Yuv420p, Colour::VIDEO) } else { Format::RGBA };
@@ -2119,11 +2119,10 @@ pub fn on_every_frame(input: &str, output: &str, duration: Option<f64>, draw: im
         }
     } else {
         // A video: decoded ahead on one thread and encoded on another, while the GPU does the effects.
-        let given = if plain { Format::video(Packing::Yuv420p, Colour::VIDEO) } else { Format::RGBA };
-        let mut frames = read_frames(input, &FrameOptions { width: Some(width), height: Some(height), fps: Some(fps), yuv: plain, ..Default::default() })?.ahead(3);
+        let mut frames = read_frames(input, &FrameOptions { width: Some(width), height: Some(height), fps: Some(fps), yuv, whole: true, ..Default::default() })?.ahead(3);
         let mut n = 0;
         while let Some(frame) = frames.next().transpose()? {
-            show(draw(Picture::from_frame(&frame.pixels, width, height, &given)?, n, moment(frame.time))?)?;
+            show(draw(Picture::from_frame(&frame.pixels, width, height, &format)?, n, moment(frame.time))?)?;
             frames.recycle(frame.pixels);
             n += 1;
         }
