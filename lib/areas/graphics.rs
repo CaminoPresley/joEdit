@@ -289,10 +289,10 @@ impl Drop for Chrome {
 // Script added to every page before it loads: the page's clock is joEdit's, and Math.random gives the same numbers in
 // every run. __joeditSeek draws the moment t and answers whether the page stands still there: nothing in it is
 // scheduled or moving, and nothing was changed.
-const CLOCK_JS: &str = r##"(() => {
+const CLOCK_JS: &str = r##"((info, fonts) => {
   const START = 1700000000000;
   const wait = window.setTimeout.bind(window), stamp = performance.now.bind(performance);
-  let now = 0, queue = [], timers = [], nextId = 1, drawing = false, changed = false, first = true;
+  let now = 0, queue = [], timers = [], nextId = 1, changed = false, first = true;
   window.requestAnimationFrame = (cb) => { const id = nextId++; queue.push([id, cb]); return id; };
   window.cancelAnimationFrame = (id) => { queue = queue.filter((q) => q[0] !== id); };
   performance.now = () => now;
@@ -310,17 +310,17 @@ const CLOCK_JS: &str = r##"(() => {
     return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
   };
 
-  // Timers go off when the clock reaches them, in order. One without a delay goes off at once, as in any page, and so
-  // does one the page itself waits for while it draws a frame (`real`: when it would go off on a real clock).
+  // Timers go off when the clock reaches them, in order. One without a delay goes off at once, as in any page.
+  // `real` is when a timer goes off on a real clock: for a page that waits for it while it draws a frame.
   const run = async (timer) => {
-    if (timer.every) timer.due += timer.every;
+    if (timer.every) { timer.due += timer.every; timer.real += timer.every; }
     else timers = timers.filter((t) => t !== timer);
     try { typeof timer.cb === "function" ? timer.cb(...timer.args) : (0, eval)(String(timer.cb)); } catch (error) { reportError(error); }
     await null;
   };
   const addTimer = (cb, delay, args, repeat) => {
     delay = Math.max(0, Number(delay) || 0);
-    const timer = { id: nextId++, cb, args, due: now + delay, every: repeat ? Math.max(4, delay) : 0, real: drawing ? stamp() + delay : Infinity };
+    const timer = { id: nextId++, cb, args, due: now + delay, every: repeat ? Math.max(4, delay) : 0, real: stamp() + delay };
     timers.push(timer);
     if (delay < 1 && !repeat) wait(() => { if (timers.includes(timer)) run(timer); }, 0);
     return timer.id;
@@ -328,44 +328,48 @@ const CLOCK_JS: &str = r##"(() => {
   window.setTimeout = (cb, delay, ...args) => addTimer(cb, delay, args, false);
   window.setInterval = (cb, delay, ...args) => addTimer(cb, delay, args, true);
   window.clearTimeout = window.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
+  const earliest = (when) => timers.reduce((a, b) => (a && a[when] <= b[when] ? a : b), null);
   const runTimers = async (until) => {
     for (let n = 0; n < 100000; n++) {
-      const next = timers.reduce((a, b) => (b.due < (a?.due ?? Infinity) ? b : a), null);
-      if (!next || next.due > until) return;
-      now = Math.max(now, next.due);
+      const next = earliest("due");
+      if (!next || next.due > until + 0.01) return; // (1000 / 30 added up is a hair more than the frame's time)
+      now = Math.min(Math.max(now, next.due), until);
       await run(next);
       meet();
     }
   };
-  // Wait for something the page does while it draws a frame.
+  // Wait for joedit.render. The clock stands still meanwhile, so the timers it waits for go off in real time: the ones
+  // from before 0.1 s later than that, so that they rarely run ahead of the clock when it waits for something else.
   const finish = async (work) => {
     let done = false;
+    for (const timer of timers) timer.real = stamp() + timer.due - now + 100;
     const watch = async () => {
       while (!done) {
         await new Promise((r) => wait(r, 2));
-        const next = timers.find((t) => t.real <= stamp());
-        if (!done && next) await run({ ...next, every: 0 }), (timers = timers.filter((t) => t !== next));
+        const next = earliest("real");
+        if (!done && next?.real <= stamp()) await run(next);
       }
     };
     watch();
-    try { return await work; } finally { done = true; }
+    try { await work; } finally { done = true; }
   };
 
-  // CSS transitions and animations (and element.animate) start at the moment they first show up.
-  const born = new WeakMap();
+  // CSS transitions and animations (and element.animate) start at the moment they first show up. One the page has
+  // paused is the page's to move.
+  const met = new WeakMap(); // animation -> the clock's time and its own when it showed up
   const meet = () => {
-    const all = document.getAnimations();
-    for (const a of all) if (!born.has(a)) born.set(a, first ? 0 : now);
-    return all;
+    const fresh = document.getAnimations().filter((a) => !met.has(a) && a.playState !== "paused");
+    for (const a of fresh) met.set(a, { since: first ? 0 : now, from: a.currentTime ?? 0 });
+    return fresh;
   };
-  // Put them all at the clock's time. Answers whether any still moves.
-  const animate = () => {
+  // Put animations at the clock's time. Answers whether any still moves.
+  const animate = (all) => {
     let moving = false;
-    for (const a of meet()) {
+    for (const a of all) {
       if (a.timeline !== document.timeline || !a.playbackRate) continue; // moved by scrolling, or not at all
-      const end = a.effect?.getComputedTiming().endTime ?? 0, rate = a.playbackRate;
-      const time = (now - born.get(a)) * rate + (rate < 0 ? end : 0);
-      const over = rate < 0 ? time <= 0 : time >= end;
+      const end = a.effect?.getComputedTiming().endTime ?? 0, { since, from } = met.get(a);
+      const time = from + (now - since) * a.playbackRate;
+      const over = a.playbackRate < 0 ? time <= 0 : time >= end;
       moving ||= !over;
       if (over && Number.isFinite(end)) { if (a.playState !== "finished") a.finish(); }
       else { a.pause(); a.currentTime = time; }
@@ -373,28 +377,29 @@ const CLOCK_JS: &str = r##"(() => {
     return moving;
   };
 
-  window.joedit = Object.assign({ time: 0 }, INFO);
+  window.joedit = Object.assign({ time: 0 }, info);
   const observer = new MutationObserver(() => { changed = true; });
   observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   window.__joeditSeek = async (t) => {
-    drawing = true;
-    await finish(runTimers(t * 1000));
+    await runTimers(t * 1000);
     now = t * 1000;
     window.joedit.time = t;
     const callbacks = queue; queue = [];
     for (const [, cb] of callbacks) { try { cb(now); } catch (error) { reportError(error); } }
-    animate();
+    meet();
+    let moving = animate(document.getAnimations().filter((a) => met.has(a)));
     if (window.gsap) window.gsap.globalTimeline.seek(t);
     for (const svg of document.querySelectorAll("svg")) if (!svg.ownerSVGElement) { svg.pauseAnimations(); svg.setCurrentTime(t); }
     for (const v of document.querySelectorAll("video")) {
       if (v.error || v.networkState === 3) continue; // no such video: it would never answer
       v.pause();
-      const at = v.loop && v.duration ? t % v.duration : Math.min(t, v.duration || t);
-      if (Math.abs(v.currentTime - at) > 0.001) await new Promise((r) => { v.onseeked = r; v.currentTime = at; });
+      // A hair past the moment: exactly where two frames meet, it could be either.
+      const at = v.loop && v.duration ? (t + 0.002) % v.duration : Math.min(t + 0.002, v.duration || Infinity);
+      if (Math.abs(v.currentTime - at) > 0.001) await new Promise((r) => { v.addEventListener("seeked", r, { once: true }); v.currentTime = at; });
     }
     if (window.joedit.render) await finish(window.joedit.render(t));
-    const moving = animate(); // also what render just started
-    first = drawing = false;
+    moving = animate(meet()) || moving; // what render just started
+    first = false;
     const same = !changed && !observer.takeRecords().length;
     changed = false;
     return same && !moving && !queue.length && !timers.length && !window.joedit.render && !window.gsap
@@ -403,13 +408,13 @@ const CLOCK_JS: &str = r##"(() => {
   };
   document.addEventListener("DOMContentLoaded", () => {
     const style = document.createElement("style");
-    style.textContent = FONTS;
+    style.textContent = fonts;
     document.head.prepend(style);
     // Nothing plays by itself while the page loads.
     for (const svg of document.querySelectorAll("svg")) if (!svg.ownerSVGElement) svg.pauseAnimations();
     for (const v of document.querySelectorAll("video")) { v.autoplay = false; v.pause(); }
   });
-})();"##;
+})"##;
 
 // The clock script for a page: with what window.joedit tells it, and joEdit's fonts.
 fn clock_script(info: &Value) -> String {
@@ -419,7 +424,7 @@ fn clock_script(info: &Value) -> String {
         .iter()
         .filter_map(|(file, family)| Some(format!("@font-face{{font-family:'{family}';font-weight:100 900;src:url('{}')}}", sound::file_url(fonts.as_ref()?.join(file)).ok()?)))
         .collect();
-    CLOCK_JS.replace("INFO", &json_text(info)).replace("FONTS", &json_text(&font_faces))
+    format!("{CLOCK_JS}({}, {});", json_text(info), json_text(&font_faces))
 }
 
 /// An HTML page open in Chrome (see `with_page`): its DevTools connection and session.
@@ -596,15 +601,18 @@ pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn
         (page_options.width, page_options.height) = (even(f64::from(page_options.width)), even(f64::from(page_options.height)));
     }
     let (width, height) = (page_options.width, page_options.height);
-    let video = VideoOptions { width, height, fps, audio: options.audio.clone(), audio_end: Some(f64::from(frames) / fps), transparent: options.transparent, ..Default::default() };
+    // JPEG is much faster, and a video keeps no more of the colors than it does. It is JPEG or PNG for the whole video:
+    // a change would show as a flash.
+    let jpeg = !options.transparent && !has_extension(output, &["gif"]);
+    let video = VideoOptions { width, height, fps, audio: options.audio.clone(), audio_end: Some(f64::from(frames) / fps), transparent: options.transparent, jpeg, ..Default::default() };
     let mut writer = FrameWriter::new(output, &video)?;
-    // Screenshots are decoded and encoded on another thread, while Chrome draws the next frame. None: the same again.
+    // Screenshots are read and encoded on another thread, while Chrome draws the next frame. None: the same again.
     let (send, shots) = mpsc::sync_channel::<Option<Vec<u8>>>(3);
     std::thread::scope(|threads| {
         let writing = threads.spawn(move || -> Result<()> {
             for shot in shots {
                 match shot {
-                    Some(shot) => writer.write_picture(&shot)?,
+                    Some(shot) => writer.write_picture(shot)?,
                     None => writer.write_again()?,
                 }
             }
@@ -618,8 +626,7 @@ pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn
                 let still = page.seek(time).map_err(|error| anyhow!("{error} (at {} s)", round(time)))?;
                 let mut shot = None;
                 if !(still && resting) {
-                    // JPEG while the page moves (fast), PNG when it can be see-through or stands still (lossless).
-                    let picture = page.screenshot(if options.transparent || still { "png" } else { "jpeg" })?;
+                    let picture = page.screenshot(if jpeg { "jpeg" } else { "png" })?;
                     resting = still && picture == last;
                     if picture != last {
                         last.clone_from(&picture);
@@ -666,6 +673,7 @@ pub fn still(file: &str, output: &str, time: f64, options: &RenderOptions) -> Re
 // Writes frames into a video: pictures from Chrome, or a Skia canvas's pixels. Encoding runs on another thread.
 struct FrameWriter {
     writer: WriterBehind,
+    jpeg: bool,        // the pictures are JPEG and go to ffmpeg as they are
     see_through: bool, // the video keeps transparency
     spread: bool,      // its clear pixels carry the colors beside them (GIF has none to carry)
     last: Vec<u8>,     // the last frame, as written
@@ -675,12 +683,16 @@ impl FrameWriter {
     fn new(output: &str, options: &VideoOptions) -> Result<FrameWriter> {
         let see_through = options.transparent && has_extension(output, &["mov", "webm", "gif"]);
         let spread = see_through && !has_extension(output, &["gif"]);
-        Ok(FrameWriter { writer: write_video(output, options)?.behind(3), see_through, spread, last: Vec::new() })
+        Ok(FrameWriter { writer: write_video(output, options)?.behind(3), jpeg: options.jpeg, see_through, spread, last: Vec::new() })
     }
 
     // A frame as a picture file's bytes (Chrome's screenshot).
-    fn write_picture(&mut self, picture: &[u8]) -> Result<()> {
-        let image = Image::from_encoded(skia_safe::Data::new_copy(picture)).context("Could not read Chrome's screenshot.")?;
+    fn write_picture(&mut self, picture: Vec<u8>) -> Result<()> {
+        if self.jpeg {
+            self.last = picture;
+            return self.write_again();
+        }
+        let image = Image::from_encoded(skia_safe::Data::new_copy(&picture)).context("Could not read Chrome's screenshot.")?;
         let info = self.layout(image.dimensions());
         if !image.read_pixels(&info, &mut self.last, info.min_row_bytes(), (0, 0), skia_safe::image::CachingHint::Disallow) {
             bail!("Could not read Chrome's screenshot.");
@@ -3832,7 +3844,14 @@ fn add_natives<'js>(js: &Ctx<'js>, canvases: &Rc<RefCell<Canvases>>, folder: &Pa
         Ok(cs.library.borrow_mut().add_image(image))
     });
     // Fonts.
-    native!("registerFont", |cs, bytes: ArrayBuffer<'js>, family: String| register_font(&bytes_of(&bytes), Some(&family)));
+    native!("registerFont", |cs, bytes: ArrayBuffer<'js>, family: String| {
+        let family = register_font(&bytes_of(&bytes), Some(&family))?;
+        // Texts laid out before may look different now.
+        let mut library = cs.library.borrow_mut();
+        library.lines.clear();
+        library.blocks.clear();
+        Ok(family)
+    });
     native!("hasFont", |cs, family: String| Ok(font_installed(&family)));
     // node:fs and node:path.
     native!("readFile", |cs, file: String| Ok(Bytes(fs::read(&file).map_err(|e| anyhow!(sound::file_error(e, "open", &file)))?)));
@@ -4169,15 +4188,21 @@ pub struct CaptionGroups {
 // Word colors for different speakers (with speaker_colors on): the first speaker stays white.
 const SPEAKER_COLORS: [&str; 6] = ["#FFFFFF", "#7FDBFF", "#FFD166", "#FF8FAB", "#B5F44A", "#C9A7FF"];
 
+// The words that say something, in the order they are said.
+fn in_order(words: &[CaptionWord]) -> Vec<&CaptionWord> {
+    let mut words: Vec<&CaptionWord> = words.iter().filter(|w| !w.word.trim().is_empty()).collect();
+    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    words
+}
+
 /// Words grouped into captions. A caption ends at the end of a sentence, before a pause, at a comma once it is half
 /// full, when the next word would pass max_chars, or when it would stay on screen longer than 5 seconds.
 pub fn caption_groups(words: &[CaptionWord], max_chars: usize) -> Vec<Vec<CaptionWord>> {
-    let words: Vec<&CaptionWord> = words.iter().filter(|w| !w.word.trim().is_empty()).collect();
     // First phrases: a caption ends with a sentence, at a comma once it is half full, at a pause in the speech
     // (0.25 s or more, with or without punctuation) and after 5 seconds.
     let mut phrases: Vec<Vec<&CaptionWord>> = Vec::new();
     let mut phrase: Vec<&CaptionWord> = Vec::new();
-    for word in words {
+    for word in in_order(words) {
         if let Some(last) = phrase.last() {
             let said = last.word.trim_end();
             let sentence = said.ends_with(['.', '!', '?', '…', '。', '！', '？']);
@@ -4252,7 +4277,7 @@ impl CaptionLook {
         let (width, height) = (f64::from(options.width), f64::from(options.height));
         let mut speakers: Vec<String> = Vec::new();
         if options.speaker_colors {
-            for speaker in words.iter().filter_map(|w| w.speaker.clone()).filter(|s| !s.is_empty()) {
+            for speaker in in_order(words).iter().filter_map(|w| w.speaker.clone()).filter(|s| !s.is_empty()) {
                 if !speakers.contains(&speaker) {
                     speakers.push(speaker);
                 }
@@ -4340,9 +4365,10 @@ fn set_caption(group: &[CaptionWord], o: &CaptionLook) -> SetCaption {
     let (width, height, size) = (o.width as f32, o.height as f32, o.size as f32);
     let look = Type { line_height: 1.25, word_spacing: if o.style == CaptionStyle::Pop { size * 0.25 } else { 0.0 }, ..Type::new(&o.font, size, weight, &o.color) };
     // Lines as even as they can be in the middle 88% of the frame; a caption that needs more than max_lines lines is
-    // set smaller.
+    // set smaller, and one with a very long word as small as that word needs.
     let room = width * 0.88;
-    let (_, size) = fit_text(&text, &look, room, "center", o.max_lines, f32::INFINITY, size * 0.45);
+    let (fitted, size) = fit_text(&text, &look, room, "center", o.max_lines, f32::INFINITY, size * 0.45);
+    let size = size * (room / fitted.min_intrinsic_width()).min(1.0);
     let (mut paragraph, offset) = balanced(&text, &look.sized(size), room, "center");
     let margin = o.margin as f32;
     let top = match o.position.as_str() {
@@ -4474,10 +4500,10 @@ fn caption_states(groups: &[Vec<CaptionWord>], style: CaptionStyle, duration: f6
     let frame = 1.0 / fps.max(1.0);
     for (g, group) in groups.iter().enumerate() {
         let (Some(first), Some(last)) = (group.first(), group.last()) else { continue };
-        let next_start = groups.get(g + 1).and_then(|next| next.first()).map_or(duration, |w| w.start);
+        let next = groups.get(g + 1).and_then(|next| next.first()).map(|word| word.start);
         // A word never stays up long after it was said (a transcript's last word can claim a long silence).
         let last_end = last.end.min(last.start + 1.5);
-        let group_end = if next_start - (last_end + 0.4) < CAPTION_GAP { next_start } else { last_end + 0.4 };
+        let group_end = next.filter(|next| next - (last_end + 0.4) < CAPTION_GAP).unwrap_or(last_end + 0.4);
         let group_end = group_end.min(duration.max(first.start));
         if first.start > time {
             states.push(CaptionState { start: time, end: first.start, group: None, active: None, entrance: 1.0 });
@@ -4499,7 +4525,10 @@ fn caption_states(groups: &[Vec<CaptionWord>], style: CaptionStyle, duration: f6
                     }
                 }
             }
-            if end > from {
+            // (The same picture as before just stays: minimal captions mark no word.)
+            if let Some(last) = states.last_mut().filter(|last| last.group == Some(g) && last.active == active && last.entrance == 1.0) {
+                last.end = last.end.max(end);
+            } else if end > from {
                 states.push(CaptionState { start: from, end, group: Some(g), active, entrance: 1.0 });
             }
             time = time.max(end);
@@ -4646,14 +4675,20 @@ fn repeat_pictures(once: &str, output: &str, options: &CaptionsOverlayOptions, f
     let (scale, step) = if (fps - fps.round()).abs() < 1e-6 { (fps.round() as u32 * 1000, 1000) } else { (js_round(fps * 1001.0 / 1000.0) as u32 * 1000, 1001) };
     let (scale, step) = if (f64::from(scale) / f64::from(step) - fps).abs() < 1e-3 { (scale, step) } else { (js_round(fps * 1000.0) as u32, 1000) };
     let count = frames.len() as u32;
-    let length = count * step;
+    // How long it is, in those (64 bits: hours at 240 fps are more than 32 hold) and in milliseconds.
+    let length = u64::from(count) * u64::from(step);
+    let milliseconds = (length * 1000).div_ceil(u64::from(scale)) as u32;
 
     let head = [atom("ftyp", &[b"qt  ", &long(&[0x200]), b"qt  "]), long(&[1]), b"mdat".to_vec(), (data_size + 16).to_be_bytes().to_vec()].concat();
 
     let matrix = long(&[0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000]);
-    let mvhd = atom("mvhd", &[&long(&[0, 0, 0, scale, length, 0x10000]), &short(&[0x100, 0, 0, 0, 0, 0]), &matrix, &long(&[0, 0, 0, 0, 0, 0, 2])]);
-    let tkhd = atom("tkhd", &[&long(&[0xf, 0, 0, 1, 0, length, 0, 0]), &short(&[0, 0, 0, 0]), &matrix, &long(&[width << 16, height << 16])]);
-    let mdhd = atom("mdhd", &[&long(&[0, 0, 0, scale, length]), &short(&[0x7fff, 0])]);
+    let mvhd = atom("mvhd", &[&long(&[0, 0, 0, 1000, milliseconds, 0x10000]), &short(&[0x100, 0, 0, 0, 0, 0]), &matrix, &long(&[0, 0, 0, 0, 0, 0, 2])]);
+    let tkhd = atom("tkhd", &[&long(&[0xf, 0, 0, 1, 0, milliseconds, 0, 0]), &short(&[0, 0, 0, 0]), &matrix, &long(&[width << 16, height << 16])]);
+    let times = match u32::try_from(length) {
+        Ok(length) => long(&[0, 0, 0, scale, length]),
+        Err(_) => [long(&[1 << 24, 0, 0, 0, 0, scale]), length.to_be_bytes().to_vec()].concat(), // version 1: 64-bit times
+    };
+    let mdhd = atom("mdhd", &[&times, &short(&[0x7fff, 0])]);
     let hdlr = |kind: &[u8], name: &[u8]| atom("hdlr", &[&long(&[0]), kind, name, &long(&[0, 0, 0]), &[0]]);
     let stts = atom("stts", &[&long(&[0, 1, count, step])]);
     let stsc = atom("stsc", &[&long(&[0, 1, 1, 1, 1])]);

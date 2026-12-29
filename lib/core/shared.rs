@@ -1646,6 +1646,8 @@ pub struct VideoOptions {
     /// The frames come as yuv420p in BT.709 (width * height * 3 / 2 bytes, both even), which the graphics chip makes
     /// (gpu's Format::video): ffmpeg then has no colours to convert, and gets less than half the bytes.
     pub yuv: bool,
+    /// The frames come as JPEG pictures.
+    pub jpeg: bool,
 }
 
 /// Writes RGBA frames into a video: `write(pixels)` for every frame, then `finish()`.
@@ -1661,9 +1663,14 @@ pub struct VideoWriter {
 
 /// Start writing a video.
 pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> {
-    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo"];
-    args.extend(if options.yuv { strings!["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"] } else { strings!["-pix_fmt", "rgba"] });
-    args.extend(strings!["-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"]);
+    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y"];
+    if options.jpeg {
+        args.extend(strings!["-f", "image2pipe", "-c:v", "mjpeg", "-framerate", options.fps, "-i", "-"]);
+    } else {
+        args.extend(strings!["-f", "rawvideo"]);
+        args.extend(if options.yuv { strings!["-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709"] } else { strings!["-pix_fmt", "rgba"] });
+        args.extend(strings!["-s", format!("{}x{}", options.width, options.height), "-r", options.fps, "-i", "-"]);
+    }
     let mut rest = Vec::new();
     if let Some(audio) = options.audio.as_ref().filter(|_| takes_audio(output)) {
         if let Some(end) = options.audio_end {
@@ -1680,6 +1687,10 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
         encoder = strings!["-c:v", "prores_aw", "-profile:v", "4", "-pix_fmt", "yuva444p10le", "-threads", "6"];
     }
     rest.extend(encoder);
+    if options.jpeg {
+        // Without it, the colors come out up to 2 of 255 too dark, and gray a little green.
+        rest.extend(strings!["-sws_flags", "accurate_rnd+bicubic"]);
+    }
     rest.push(output.to_string());
     // Short graphics (they compress easily: about 5 seconds of 1080p) are done sooner with x264 (see ffmpeg_in).
     let short = options.audio_end.is_some_and(|end| f64::from(options.width) * f64::from(options.height) * options.fps * end < 300e6);
