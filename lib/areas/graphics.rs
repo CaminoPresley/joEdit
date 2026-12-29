@@ -412,22 +412,26 @@ const CLOCK_JS: &str = r##"((info, fonts) => {
   };
   // Put a video at the clock's time. drawn: joedit.render has run since: what it moved itself stays there, and what it
   // added is shown too.
-  const placed = new WeakMap(); // video -> the source and the time it was put at
+  const placed = new WeakMap(); // video -> the source and the time it was put at, and whether the page moved it there
+  const sought = new WeakSet(); // the videos that were moved since, also to where they were
   const place = async (v, t, drawn) => {
     // A new source is taken up a moment after the page has set it. One that fails, or a video without any, is left alone.
     if (v.networkState === 3 && !v.error) await pause(4);
     while (v.readyState < 1 && !v.error && (v.networkState === 2 || (v.networkState === 3 && v.hasAttribute("src")))) await pause(2);
     if (!v.seekable.length) return;
-    const last = placed.get(v), same = last?.source === v.currentSrc, runs = !v.paused;
+    const last = placed.get(v), same = last?.source === v.currentSrc, own = same && last.own, runs = !v.paused;
+    if (!last) v.addEventListener("seeking", () => sought.add(v));
+    if (own && !drawn) return; // the page will move it again (moving it here first would cost another picture)
     v.pause();
-    const moved = drawn && !runs && v.currentTime !== (same ? last.time : 0);
-    if (drawn && same && !runs && !moved) return;
+    const moved = drawn && !runs && (v.seeking || sought.has(v) || v.currentTime !== (same ? last.time : 0));
+    if (drawn && same && !own && !runs && !moved) return;
     // A hair past the moment: exactly where two frames meet, it could be either.
     const at = moved ? v.currentTime : v.loop ? (t + 0.002) % v.duration : Math.min(t + 0.002, v.duration);
     while (v.seeking) await pause(2);
     if (!same || Math.abs(v.currentTime - at) > 0.001) await seek(v, at);
-    if (!same || moved) fresh.push(v);
-    placed.set(v, { source: v.currentSrc, time: v.currentTime });
+    if (!same || (moved && !own)) fresh.push(v);
+    placed.set(v, { source: v.currentSrc, time: v.currentTime, own: moved });
+    sought.delete(v);
   };
   // Between two screenshots Chrome may take up only the first new picture of a video. So a screenshot is taken when a
   // video had another one before, and then it shows its picture once more (a hair further, or it would not be a new one).
@@ -438,6 +442,7 @@ const CLOCK_JS: &str = r##"((info, fonts) => {
       await seek(v, time);
       await new Promise((r) => nextPicture(r));
     }
+    sought.delete(v);
   }));
   const placeVideos = (t, drawn) => Promise.all([...document.querySelectorAll("video")].map((v) => place(v, t, drawn)));
 
