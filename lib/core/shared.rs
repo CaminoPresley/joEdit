@@ -606,13 +606,21 @@ struct ToEncode {
     drawn: bool, // see VideoOptions
 }
 
-// What an ffmpeg command makes: as big as its last scale or crop says, or else as its first video, which is as long.
+// What an ffmpeg command makes: as big as its last scale or crop says (a side it leaves open, as in scale=-2:720, keeps the
+// shape), or else as its first video, which is as long.
 fn picture_of(args: &[String]) -> ToEncode {
-    static SIZE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:scale|crop)=(\d+):(-?\d*)").expect("size pattern"));
+    static SIZE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?:scale|crop)=(-?\d+):(-?\d*)").expect("size pattern"));
     let filters = args[after_inputs(args)..].windows(2).find(|pair| pair[0] == "-vf").map_or("", |pair| pair[1].as_str());
     let inputs: Vec<VideoFacts> = args.windows(2).filter(|pair| pair[0] == "-i").map(|pair| video_facts(&pair[1])).collect();
-    let made = SIZE.captures_iter(filters).last().map(|size| (size[1].parse().unwrap_or(0), size[2].parse().unwrap_or(0)));
-    let (width, height) = made.or_else(|| inputs.iter().map(|input| (input.width, input.height)).find(|size| size.0 > 0)).unwrap_or_default();
+    let (across, down) = inputs.iter().map(|input| (input.width, input.height)).find(|size| size.0 > 0).unwrap_or_default();
+    let fitting = |side: u32, of: u32, by: u32| (f64::from(side) * f64::from(of) / f64::from(by.max(1))).round() as u32;
+    let made = SIZE.captures_iter(filters).last().map(|size| (size[1].parse::<u32>().ok(), size[2].parse::<u32>().ok()));
+    let (width, height) = match made {
+        Some((Some(width), Some(height))) => (width, height),
+        Some((Some(width), None)) => (width, fitting(width, down, across)),
+        Some((None, Some(height))) => (fitting(height, across, down), height),
+        _ => (across, down),
+    };
     ToEncode { width, height, pixels: inputs.iter().map(|input| input.pixels).sum(), ..Default::default() }
 }
 
@@ -1393,6 +1401,24 @@ impl Stream {
         is(&self.pix_fmt, "yuv420p") && self.matrix() == "bt709" && !is(&self.color_range, "pc") && !self.is_hdr()
     }
 
+    /// True when black is 0 and white the highest value, as in pictures.
+    pub fn is_full_range(&self) -> bool {
+        self.color_range.as_deref() == Some("pc") || self.pix_fmt.as_deref().is_some_and(|format| format.starts_with("yuvj"))
+    }
+
+    /// The layout of the frames that read_frames gives of this video with `yuv`: its own 4:2:0 colour, with 8 bits or more.
+    /// (HDR is that after its tone-map.) None: it holds other colour, or see-through parts.
+    pub fn yuv_frames(&self) -> Option<&'static str> {
+        let kind = self.pix_fmt.as_deref()?;
+        let deep = ["yuv420p9", "yuv420p1", "p010", "p012", "p016"].iter().any(|start| kind.starts_with(start));
+        match kind {
+            _ if self.has_alpha() => None,
+            _ if self.is_hdr() => Some("yuv420p"),
+            "yuv420p" | "yuvj420p" | "nv12" => Some("yuv420p"),
+            _ => deep.then_some("yuv420p10le"),
+        }
+    }
+
     /// True for HDR video (PQ or HLG light): it needs `HDR_TO_SDR` before anything shows it as SDR.
     pub fn is_hdr(&self) -> bool {
         matches!(self.color_transfer.as_deref(), Some("smpte2084" | "arib-std-b67"))
@@ -1528,8 +1554,8 @@ pub struct Frame {
 /// on_screen (with start and fps): frame n is the one on screen at start + n / fps, also when it began before `start`
 /// (normally the first frame is the first one that begins there). So a clip read in two goes gives the frames it gives
 /// in one, and a clip shorter than a frame still gives its one picture.
-/// yuv: the frames as yuv420p, not RGBA (width * height * 3 / 2 bytes, both even), for the graphics chip to read. Only for
-/// video that is_plain_yuv.
+/// yuv: the frames in 4:2:0 as the video holds them, not RGBA, for the graphics chip to read: `Stream::yuv_frames`, which only
+/// some videos have. Width and height are even (an odd row or column of the video is left out).
 /// whole: every frame to the end is needed (with fps): fails when ffmpeg stops early, or the file is cut off.
 #[derive(Debug, Clone, Default)]
 pub struct FrameOptions {
@@ -1649,10 +1675,10 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
         let fps = video.fps();
         if fps > 0.0 { fps } else { 30.0 }
     });
-    // swscale's exact settings: colors are spread smoothly over the pixels (by default each 2x2 block keeps one color,
-    // which leaves steps along red and blue edges) and rounded right. A frame that keeps its size only needs its colors
-    // spread, which bicublin does in half the time; a resized one is sharper with bicubic.
-    let kernel = if (width, height) == (video.width, video.height) { "bicublin" } else { "bicubic" };
+    // swscale's exact settings: rounded right. In a frame that keeps its size every 2x2 block gets the color the video keeps
+    // for it, which write_video gathers again just as it was: frames that go out and back in lose no color. (Spread smoothly
+    // the edges of small colored things went grey.) A resized one has its colors spread too, and is sharper with bicubic.
+    let kernel = if (width, height) == (video.width, video.height) { "neighbor" } else { "bicubic" };
     let exact = format!(":flags={kernel}+accurate_rnd+full_chroma_int");
     let scale = if options.height.is_some() {
         format!("scale={width}:{height}:force_original_aspect_ratio=increase{exact},crop={width}:{height}")
@@ -1674,8 +1700,13 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(f) = options.fps.filter(|_| on_screen.is_none()) {
         filters.push(format!("fps={f}"));
     }
-    filters.push(scale);
-    filters.push(if options.yuv { "format=yuv420p" } else { "format=rgba" }.to_string());
+    let yuv = if options.yuv { Some(video.yuv_frames().with_context(|| format!("\"{input}\" does not hold 4:2:0 colour."))?) } else { None };
+    let own_size = (width, height) == (video.width & !1, video.height & !1);
+    filters.push(if yuv.is_some() && own_size { format!("crop={width}:{height}:0:0") } else { scale }); // (crop touches no colour)
+    if yuv.is_some() && video.is_full_range() {
+        filters.push("scale=in_range=pc:out_range=pc".to_string());
+    }
+    filters.push(format!("format={}", yuv.unwrap_or("rgba")));
     let mut args = strings!["-hide_banner", "-loglevel", "error"];
     if on_screen.is_some() {
         args.push("-noaccurate_seek".to_string());
@@ -1714,7 +1745,11 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     // (A file that does not say how long its picture is says how long it is in all.)
     let wanted = options.whole.then(|| video.duration.unwrap_or(probed.duration()) - options.start.unwrap_or(0.0));
     let area = width as usize * height as usize;
-    let size = if options.yuv { area * 3 / 2 } else { area * 4 };
+    let size = match yuv {
+        Some("yuv420p") => area * 3 / 2,
+        Some(_) => area * 3, // 2 bytes for every value
+        None => area * 4,
+    };
     Ok(FrameReader { child, stdout, messages, width, height, fps, size, start: options.start.unwrap_or(0.0), index: 0, limit, input: input.to_string(), stream: video.index, wanted, finished: false })
 }
 
@@ -1903,6 +1938,9 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
         args.extend(audio_encoder(output));
     }
     args.extend(video_encoder(output, options.transparent, options.draft));
+    if !options.yuv {
+        args.extend(strings!["-sws_flags", "area+accurate_rnd"]); // a 2x2 block's color is its average (see read_frames)
+    }
     args.push(output.to_string());
     // (With the inputs: the file that brings the sound may have a picture of its own, whose colors are not those of the frames.)
     let args = bt709(&args);

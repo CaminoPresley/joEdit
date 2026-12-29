@@ -204,7 +204,7 @@ fn frames_are_the_same_as_the_processor_decodes() {
     let mut other = Vec::new();
     for video in videos {
         let raw = Command::new(FFMPEG.as_str())
-            .args(["-loglevel", "error", "-i", &video, "-vf", "scale=640:360:flags=bicublin+accurate_rnd+full_chroma_int,format=rgba", "-f", "rawvideo", "-"])
+            .args(["-loglevel", "error", "-i", &video, "-vf", "scale=640:360:flags=neighbor+accurate_rnd+full_chroma_int,format=rgba", "-f", "rawvideo", "-"])
             .output()
             .unwrap()
             .stdout;
@@ -230,11 +230,19 @@ fn tiny_and_huge_videos_are_edited() {
         assert_eq!(colors_of(&flipped), vec!['r'; 10], "{size}");
     }
     // Taller than the media engine takes: it is not even asked.
-    let (tall, flipped, scaled, asked) = (file("tall.mp4"), file("tall-flipped.mp4"), file("tall-scaled.mp4"), file("tall-asked.txt"));
-    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=720x4100:r=10:d=1", "-pix_fmt", "yuv420p", &tall]);
+    let (tall, portrait, made, asked) = (file("tall.mp4"), file("portrait.mp4"), file("tall-made.mp4"), file("tall-asked.txt"));
+    for (size, video) in [("720x4100", &tall), ("640x3840", &portrait)] {
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=red:s={size}:r=10:d=1"), "-pix_fmt", "yuv420p", video]);
+    }
     let _ = fs::remove_file(&asked);
     let watched = BadFfmpeg::new("tall-ffmpeg", &[]);
-    for args in [vec!["video", "flip", &tall, &flipped, "--direction", "horizontal"], vec!["video", "resize", &tall, &scaled, "--width", "700", "--height", "4200"]] {
+    // (With one side given, the other follows from the video.)
+    for args in [
+        vec!["video", "flip", &tall, &made, "--direction", "horizontal"],
+        vec!["video", "resize", &tall, &made, "--width", "700", "--height", "4200"],
+        vec!["video", "resize", &portrait, &made, "--height", "4200"],
+        vec!["video", "resize", &portrait, &made, "--width", "700"],
+    ] {
         let run = watched.cli_with("", &args, &[("ASKED", &asked)]);
         assert_eq!(run.code, 0, "{args:?}: {}", run.stderr);
     }

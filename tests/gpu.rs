@@ -251,6 +251,50 @@ fn shaders_take_numbers_by_name_and_name_the_line_of_a_mistake() {
     close(pixel_at(&lit, 16, 1, 1), [0.0; 4], 0.0);
 }
 
+// How far two planes of values are apart, in dB.
+fn planes_apart(a: &[u16], b: &[u16], top: f64) -> f64 {
+    let off: f64 = a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2)).sum::<f64>() / a.len() as f64;
+    if off == 0.0 { 99.0 } else { 10.0 * (top * top / off).log10() }
+}
+
+#[test]
+fn footage_nobody_touches_keeps_its_colour_planes() {
+    if !has_gpu() {
+        return;
+    }
+    let (width, height) = (240u32, 136u32);
+    // Hard edges between strong colours, which is where the colour of 4:2:0 frames gets lost.
+    let lines = |x: u32, y: u32| if (x + y) % 5 < 2 { [230, 60, 40] } else { [40, 120, 230] };
+    let ramps = |x: u32, y: u32| [(x * 255 / width) as u8, (y * 255 / height) as u8, 255 - (x * 255 / width) as u8];
+    let squares = |x: u32, y: u32| [0, 1, 2].map(|bit| if (x / 7 + y / 5 * 3) >> bit & 1 == 1 { 255 } else { 0 });
+    type Card<'a> = (&'a str, &'a dyn Fn(u32, u32) -> [u8; 3], f64);
+    let cards: [Card; 3] = [("diagonal lines", &lines, 60.0), ("ramps", &ramps, 60.0), ("squares of full colours", &squares, 40.0)];
+    for (name, card, least) in cards {
+        let pixels: Vec<u8> = (0..width * height).flat_map(|n| { let [r, g, b] = card(n % width, n / width); [r, g, b, 255] }).collect();
+        let picture = Picture::from_frame(&pixels, width, height, &Format::RGBA).unwrap();
+        for packing in [Packing::Yuv420p, Packing::Nv12, Packing::Yuv420p10] {
+            let format = Format::video(packing, Colour::VIDEO);
+            let footage = picture.to_frame(&format).unwrap();
+            let back = Picture::from_frame(&footage, width, height, &format).unwrap().to_frame(&format).unwrap();
+            let values = |bytes: &[u8]| -> Vec<u16> {
+                if packing == Packing::Yuv420p10 { bytes.chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect() } else { bytes.iter().map(|b| u16::from(*b)).collect() }
+            };
+            let (before, after, top) = (values(&footage), values(&back), if packing == Packing::Yuv420p10 { 1023.0 } else { 255.0 });
+            let luma = (width * height) as usize;
+            for (plane, part) in [("brightness", 0..luma), ("colour", luma..before.len())] {
+                let apart = planes_apart(&before[part.clone()], &after[part], top);
+                assert!(apart >= least, "{name}, {packing:?}: {plane} came back at {apart:.1} dB");
+            }
+        }
+    }
+    // A coloured light, brighter than a screen shows, does not colour the dark beside it much.
+    let numbers: Vec<f32> = (0..64 * 64).flat_map(|n| if (n % 64 - 31i32).abs() < 3 { [4.0, 0.5, 0.2, 1.0] } else { [0.0, 0.0, 0.0, 1.0] }).collect();
+    let (light, format) = (Picture::from_numbers(&numbers, 64, 64).unwrap(), Format::video(Packing::Yuv420p, Colour::VIDEO));
+    let seen = Picture::from_frame(&light.to_frame(&format).unwrap(), 64, 64, &format).unwrap().to_frame(&Format::RGBA).unwrap();
+    let worst = seen.iter().zip(light.to_frame(&Format::RGBA).unwrap()).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+    assert!(worst < 80, "a light shines {worst} levels beside itself");
+}
+
 // How fast frames go through (not a check): cargo test --release --test gpu speed -- --ignored --nocapture
 #[test]
 #[ignore]

@@ -781,6 +781,23 @@ fn chroma(at: vec2i) -> vec2f {
   if (f.paired > 0.0) { return vec2f(sample(first + n * 2u), sample(first + n * 2u + 1u)); }
   return vec2f(sample(first + n), sample(first + u32(size.x * size.y) + n));
 }
+// Colour kept for fewer pixels (each on the left luma pixel, halfway between rows), at every pixel. These weights are the
+// ones that PACK's way back undoes exactly, so a picture nobody touched keeps the colour planes it came with; they also
+// come closer to the full colour than the straight blend of the nearest ones, which PACK's weights would blur.
+fn across(at: vec2i, odd: bool) -> vec2f {
+  if (f.chroma.x < 2.0) { return chroma(at); }
+  let next = vec2i(1, 0);
+  if (odd) { return 0.59375 * (chroma(at) + chroma(at + next)) - 0.09375 * (chroma(at - next) + chroma(at + 2 * next)); }
+  return 1.40625 * chroma(at) - 0.25 * (chroma(at - next) + chroma(at + next)) + 0.046875 * (chroma(at - 2 * next) + chroma(at + 2 * next));
+}
+fn spread(p: vec2u) -> vec2f {
+  let at = vec2i(p / vec2u(f.chroma));
+  let odd = (p.x & 1u) == 1u;
+  let here = across(at, odd);
+  if (f.chroma.y < 2.0) { return here; }
+  let slope = (across(at + vec2i(0, 1), odd) - across(at - vec2i(0, 1), odd)) / 8.0;
+  return select(here - slope, here + slope, (p.y & 1u) == 1u);
+}
 @fragment fn unpack(@builtin(position) at: vec4f) -> @location(0) vec4f {
   let p = vec2u(at.xy);
   let n = p.y * u32(f.size.x) + p.x;
@@ -790,14 +807,7 @@ fn chroma(at: vec2i) -> vec2f {
   else if (f.kind == 2.0) { c = vec4f(unpack2x16float(words[n * 2u]), unpack2x16float(words[n * 2u + 1u])); }
   else {
     let y = (sample(n) - f.low) / f.range;
-    // Colour is kept for fewer pixels (each on the left luma pixel, halfway between rows): blend the nearest ones.
-    let where_ = vec2f(vec2u(p)) / f.chroma - vec2f(0.0, select(0.0, 0.25, f.chroma.y > 1.0));
-    let corner = floor(where_);
-    let part = where_ - corner;
-    let i = vec2i(corner);
-    var uv = mix(chroma(i), chroma(i + vec2i(1, 0)), part.x);
-    if (part.y > 0.0) { uv = mix(uv, mix(chroma(i + vec2i(0, 1)), chroma(i + vec2i(1, 1)), part.x), part.y); }
-    uv = (uv - f.middle) / f.chromaRange;
+    let uv = (spread(p) - f.middle) / f.chromaRange;
     let r = y + uv.y * 2.0 * (1.0 - f.kr);
     let b = y + uv.x * 2.0 * (1.0 - f.kb);
     c = vec4f(r, (y - f.kr * r - f.kb * b) / (1.0 - f.kr - f.kb), b, 1.0);
@@ -819,6 +829,7 @@ fn chroma(at: vec2i) -> vec2f {
 const PACK: &str = "
 @group(0) @binding(1) var picture: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> words: array<u32>;
+fn luminance(c: vec3f) -> f32 { return dot(c, vec3f(f.kr, 1.0 - f.kr - f.kb, f.kb)); }
 // The code values (0..1) at a pixel, straight or premultiplied as asked (edges repeat).
 fn colour(at: vec2i) -> vec4f {
   let c = textureLoad(picture, clamp(at, vec2i(0), vec2i(f.size) - 1), 0);
@@ -832,7 +843,14 @@ fn colour(at: vec2i) -> vec4f {
   if (a <= 0.0) { return vec4f(0.0); }
   let code = encode(gamut(c.rgb / a));
   if (f.kind == 2.0) { return vec4f(select(code, code * a, f.premultiplied > 0.0), a); }
-  let kept = clamp(code, vec3f(0.0), vec3f(1.0));
+  var kept = clamp(code, vec3f(0.0), vec3f(1.0));
+  // Footage keeps colour for fewer pixels than brightness, so beside a hard edge the two make a red, green or blue below 0 or
+  // above 1. The planes hold that, so it goes back as it came. Not more than 0.2: a bright light would colour what is beside
+  // it. And nothing gets darker than black or brighter than white.
+  if (f.kind == 3.0) {
+    let y = luminance(code);
+    kept = mix(clamp(code, vec3f(-0.2), vec3f(1.2)), kept, max(smoothstep(1.0, 1.07, y), smoothstep(0.0, 0.07, -y)));
+  }
   return vec4f(select(kept, kept * a, f.premultiplied > 0.0), a);
 }
 // To a whole number. Dither: still, even noise of 0.4 of a step, so whole 8-bit values stay as they are (a 16-bit float
@@ -841,7 +859,6 @@ fn whole(v: f32, at: vec2i, plane: f32) -> u32 {
   let noise = fract(52.9829189 * fract(dot(vec2f(at) + plane * 17.0, vec2f(0.06711056, 0.00583715)))) - 0.5;
   return u32(max(floor(v + 0.5 + noise * 0.8 * f.dither), 0.0));
 }
-fn luminance(c: vec3f) -> f32 { return dot(c, vec3f(f.kr, 1.0 - f.kr - f.kb, f.kb)); }
 // Blue and red chroma (-0.5..0.5) of a chroma pixel: the pixels it stands for, weighted around its place.
 fn chroma(at: vec2i) -> vec2f {
   let p = at * vec2i(f.chroma);

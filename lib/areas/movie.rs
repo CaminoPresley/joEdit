@@ -1655,7 +1655,7 @@ fn writer_args(output: &str, count: i64, ctx: &Ctx) -> Vec<String> {
 
 // How a video's frames come out of ffmpeg, and what their numbers mean. Colours are worked out on the graphics chip,
 // from what the file says about itself (or what players take when it says nothing: Stream::matrix), not by ffmpeg.
-fn footage_format(stream: &Stream) -> Format {
+pub fn footage_format(stream: &Stream) -> Format {
     let kind = stream.pix_fmt.as_deref().unwrap_or("yuv420p");
     if ["rgb", "bgr", "gbr", "argb", "abgr", "pal8", "gray", "0rgb", "0bgr"].iter().any(|start| kind.starts_with(start)) {
         return Format::RGBA;
