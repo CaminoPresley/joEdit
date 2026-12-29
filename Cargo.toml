@@ -1,6 +1,6 @@
 # The development package: joEdit's tests (tests/) and the `joedit` program built from lib/ for them.
 # lib/ is the library itself (its own Cargo.toml and workspace); this package only depends on it.
-# Run the tests with: cargo test
+# Run the tests with: cargo test --release
 [package]
 name = "joedit-dev"
 version = "0.0.0"

@@ -17,6 +17,11 @@ pub static DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     dir
 });
 
+/// True on machines where finished H.264 has to come from Apple's media engine, asked without joEdit.
+pub fn has_media_engine() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && Command::new("sysctl").args(["-n", "kern.hv_vmm_present"]).output().is_ok_and(|o| o.stdout.starts_with(b"0"))
+}
+
 /// A file in the test folder.
 pub fn file(name: &str) -> String {
     DIR.join(name).to_string_lossy().into_owned()

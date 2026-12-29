@@ -8,6 +8,7 @@ mod common;
 
 use common::*;
 use joedit::areas::video;
+use joedit::core::shared::has_nvenc;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -922,10 +923,12 @@ fn footage_that_changes_size_keeps_every_frame() {
     // A second of red in full HD, one of green in a small size and one of blue in full HD, in one stream. An NVIDIA card's
     // decoder gave 50 red frames and no green one, without an error; ffmpeg's filters, started again, repeat some.
     let dir = folder("movie-changing-size", &[]);
+    // (Full HD is for that decoder only. Without a graphics card it takes minutes to draw.)
+    let big = if has_nvenc("h264") { "1920x1080" } else { "640x360" };
     for (codec, stream, middle) in [("libsvtav1", "obu", "320x240"), ("libsvtav1", "obu", "64x64"), ("libx265", "hevc", "320x240")] {
         let name = format!("{stream}-{middle}");
         let mut joined = Vec::new();
-        for (colour, size) in [("red", "1920x1080"), ("lime", middle), ("blue", "1920x1080")] {
+        for (colour, size) in [("red", big), ("lime", middle), ("blue", big)] {
             let part = at(&dir, "part.raw");
             run_ffmpeg(&[
                 "-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color={colour}:s={size}:r=25:d=1"), "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
@@ -959,6 +962,9 @@ fn footage_that_changes_size_keeps_every_frame() {
 
 #[test]
 fn footage_looks_the_same_whichever_chip_encodes_it() {
+    if !has_media_engine() && !has_nvenc("h264") {
+        return skip("no video hardware: there is only one way");
+    }
     // Full HD HEVC: 8 bits, and 10 bits as phones record HDR.
     let dir = folder("movie-decoders", &[]);
     for (name, pixels, tags) in [("sdr", "yuv420p", ["bt709", "bt709", "bt709"]), ("hdr", "yuv420p10le", ["bt2020nc", "bt2020", "arib-std-b67"])] {

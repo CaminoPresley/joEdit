@@ -120,11 +120,6 @@ fn written_by_x264(path: &str) -> bool {
     fs::read(path).unwrap().windows(4).any(|part| part == b"x264")
 }
 
-// True on machines where finished H.264 has to come from Apple's media engine, asked without joEdit.
-fn has_media_engine() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64")) && Command::new("sysctl").args(["-n", "kern.hv_vmm_present"]).output().is_ok_and(|o| o.stdout.starts_with(b"0"))
-}
-
 const TAGGED: &[&str] = &["-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"];
 
 // A video whose picture changes size inside the stream: 25 frames each of these colors and sizes.
@@ -377,7 +372,11 @@ fn test_clip(name: &str, size: &str, seconds: u32) -> String {
 
 #[test]
 fn when_the_video_hardware_fails_the_processor_does_the_work() {
-    let (input, bigger) = (big_video(), bigger_video());
+    // A computer without video hardware (GitHub's) has only one way to go: once, and with the smaller video.
+    let hardware = has_media_engine() || has_nvenc("h264");
+    let input = big_video();
+    let (bigger, bigger_frames) = if hardware { (bigger_video(), 180) } else { (input.clone(), 90) };
+    let ways: &[&str] = if hardware { &["", "start hardware", "middle hardware", "silent hardware", "hardware"] } else { &["hardware"] };
     paint(&file("red.png"), 1280, 720, |_, _| [255, 0, 0, 255]);
     let clear = file("clear.webm");
     run_ffmpeg(&[
@@ -395,7 +394,7 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         bad.cli_with(how, &args.iter().map(String::as_str).collect::<Vec<_>>(), &[&[("ASKED", asked.as_str())], more].concat())
     };
     let animate = |output: &str| strings!["picture", "animate", file("red.png"), output, "--duration", "4", "--fps", "30", "--width", "1280", "--height", "720"];
-    for how in ["", "start hardware", "middle hardware", "silent hardware", "hardware"] {
+    for &how in ways {
         let name = how.replace(' ', "-");
         // long: NVIDIA's encoder takes it too, not only Apple's.
         let check = |what: &str, args: &[String], output: &str, frames: usize, long: bool| {
@@ -411,7 +410,7 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         // One ffmpeg command, also over the file itself; and frames handed over one by one.
         let (edited, animated) = (file(&format!("edited{name}.mp4")), file(&format!("animated{name}.mp4")));
         let flip = |input: &str| strings!["video", "flip", input, edited, "--direction", "horizontal"];
-        check("flip of a bigger video", &flip(&bigger), &edited, 180, true);
+        check("flip of a bigger video", &flip(&bigger), &edited, bigger_frames, true);
         check("flip", &flip(&input), &edited, 90, false);
         check("flip in place", &flip(&edited), &edited, 90, false);
         // See-through VP9 is read by a decoder of its own, which is named before the input like the encoder after it.
@@ -427,7 +426,7 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         check("animate", &animate(&animated), &animated, 120, true);
         if has_gpu() {
             let blurred = file(&format!("blurred{name}.mp4"));
-            check("fx apply", &strings!["fx", "apply", bigger, blurred, "--effect", "blur"], &blurred, 180, true);
+            check("fx apply", &strings!["fx", "apply", bigger, blurred, "--effect", "blur"], &blurred, bigger_frames, true);
             check("stabilize", &strings!["video", "stabilize", shaky, blurred], &blurred, 30, false);
             if has_model("objects") {
                 check("reframe --follow", &strings!["video", "reframe", input, blurred, "--aspect", "16:9", "--follow"], &blurred, 90, false);
@@ -572,7 +571,7 @@ fn every_kind_of_picture_goes_to_the_encoder_that_is_best_for_it() {
     }
     let (short, long) = (big_video(), bigger_video());
     let (apple, nvidia) = (has_media_engine(), has_nvenc("h264"));
-    for (input, args, hardware) in [
+    let kinds = [
         // Apple's media engine takes all but strong grain and short videos with grain, NVIDIA's encoder all but short videos without grain.
         (&long, ["fx", "apply", "--effect", "bloom"], apple || nvidia),
         (&short, ["fx", "apply", "--effect", "bloom"], apple),
@@ -584,7 +583,10 @@ fn every_kind_of_picture_goes_to_the_encoder_that_is_best_for_it() {
         (&short, ["video", "effects", "--grain", "0.4"], nvidia),
         (&long, ["video", "effects", "--grain", "0.4"], apple || nvidia),
         (&long, ["video", "effects", "--vignette", "0.3"], apple || nvidia),
-    ] {
+    ];
+    // Without video hardware every one goes to x264: the short bloom and grain are enough to see it.
+    let kinds = kinds.into_iter().enumerate().filter(|(n, _)| apple || nvidia || [1, 3].contains(n)).map(|(_, kind)| kind);
+    for (input, args, hardware) in kinds {
         let output = file("grainy.mp4");
         ok(&[args[0], args[1], input, &output, args[2], args[3]]);
         assert_eq!(written_by_x264(&output), !hardware, "{args:?} on {input}");
