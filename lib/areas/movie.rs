@@ -547,34 +547,6 @@ fn clip_streams(path: &str) -> Result<Probe> {
     once(&KNOWN, path, || probe(path))
 }
 
-// The filter that turns or mirrors a clip's pictures as its file asks ("" when they are upright): what ffmpeg does by
-// itself, but before every other filter, and that goes wrong when the pictures change size on their way.
-fn turning(path: &str, stream: &Stream) -> Result<String> {
-    static KNOWN: Known<String> = LazyLock::new(Default::default);
-    if !stream.turned {
-        return Ok(String::new());
-    }
-    once(&KNOWN, path, || {
-        let asked = run("ffprobe", &strings!["-v", "error", "-select_streams", stream.index, "-show_entries", "stream_side_data=displaymatrix", "-of", "json", path])?;
-        let asked: Value = serde_json::from_str(&asked)?;
-        let sides = asked["streams"][0]["side_data_list"].as_array().cloned().unwrap_or_default();
-        let matrix = sides.iter().find_map(|side| side["displaymatrix"].as_str()).unwrap_or("");
-        // Three lines like "00000000:  0  -65536  0": where a step to the right goes (a across, b down), and a step down (c, d).
-        let numbers: Vec<f64> = matrix.split_whitespace().filter(|word| !word.ends_with(':')).map(js_number).collect();
-        let [a, b, _, c, d, ..] = numbers[..] else { return Ok(String::new()) };
-        Ok(match (a == 0.0 && d == 0.0, b == 0.0 && c == 0.0) {
-            (true, _) => format!("transpose={}", match (b < 0.0, c < 0.0) {
-                (true, false) => "cclock",
-                (false, true) => "clock",
-                (true, true) => "clock_flip",
-                (false, false) => "cclock_flip",
-            }),
-            (_, true) => [(a, "hflip"), (d, "vflip")].iter().filter(|(step, _)| *step < 0.0).map(|(_, flip)| *flip).collect::<Vec<_>>().join(","),
-            _ => format!("rotate={}", round_to(b.atan2(a), 6)),
-        })
-    })
-}
-
 // What a clip holds, and how long it is.
 fn clip_info(path: &str) -> Result<video::VideoInfo> {
     static KNOWN: Known<video::VideoInfo> = LazyLock::new(Default::default);
@@ -1912,11 +1884,9 @@ impl Footage {
         let (seek, times) = reading_from(play.from, late, file_start);
         let mut args = strings!["-hide_banner", "-loglevel", "error"];
         let mut filters = Vec::new();
-        let stored = if stream.rotation.abs() % 180 == 90 { (stream.height, stream.width) } else { (stream.width, stream.height) };
-        if let Some(same_size) = same_size(&Stream { turned: false, width: stored.0, height: stored.1, ..stream.clone() }) {
-            args.extend(strings!["-reinit_filter", "0", "-noautorotate"]);
-            filters.push(same_size);
-            filters.extend(Some(turning(play.file, stream)?).filter(|turn| !turn.is_empty()));
+        if let Some((before, steady)) = steady_size(stream) {
+            args.extend(before);
+            filters.push(steady);
         }
         if !times.is_empty() {
             filters.push(format!("setpts={times}"));
