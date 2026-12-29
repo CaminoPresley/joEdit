@@ -841,3 +841,25 @@ fn right_to_left_captions_end_at_the_left() {
     let (_, last, others, _) = colored("1.3", "rtl-last.png");
     assert!(last < others, "the last word is not at the left");
 }
+
+#[test]
+fn outlined_letters_show_no_inner_parts_and_gradients_stay_on_the_canvas() {
+    // The t of Inter is made of overlapping parts: its outline must not show where they meet. A gradient from
+    // 100 to 300 px is half way at 200 px, wherever the text starts.
+    fs::write(
+        file("ink.mjs"),
+        r##"export default function draw(ctx, t, info) {
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, info.width, info.height);
+  ctx.font = "900 200px Inter"; ctx.lineWidth = 2; ctx.strokeStyle = "#fff"; ctx.strokeText("t", 100, 180);
+  const g = ctx.createLinearGradient(100, 0, 300, 0); g.addColorStop(0, "#000"); g.addColorStop(1, "#f00");
+  ctx.fillStyle = g; ctx.font = "900 100px Inter"; ctx.fillText("\u2588\u2588\u2588", 100, 330);
+}"##,
+    )
+    .unwrap();
+    ok(&["graphics", "canvas", &file("ink.mjs"), &file("ink.png"), "--width", "400", "--height", "400"]);
+    // Along the middle of the t's crossbar: only its left and right ends are drawn, not the stem crossing it.
+    let bar = rgba(&file("ink.png"), Some("120x1+95+82"));
+    let lines = bar.chunks(4).map(|p| p[0] > 100).collect::<Vec<_>>().windows(2).filter(|pair| !pair[0] && pair[1]).count();
+    assert_eq!(lines, 2, "lines across the crossbar of the t");
+    near(f64::from(rgba(&file("ink.png"), Some("1x1+200+300"))[0]), 128.0, 6.0);
+}

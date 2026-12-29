@@ -2144,14 +2144,22 @@ impl Canvas2D {
 
     // ----- Text -----
 
-    // A line of text in the current font and typography.
-    fn line(&self, text: &str) -> Rc<Line> {
+    // A line of text in the current font and typography. merged: for drawing its outline. Letters of variable fonts are
+    // made of parts that overlap, and an outline would show the parts inside the letter.
+    fn line(&self, text: &str, merged: bool) -> Rc<Line> {
         let look = &self.state.text;
         let lines = &mut self.library.borrow_mut().lines;
         if lines.len() > TEXTS_KEPT {
             lines.clear();
         }
-        lines.entry(format!("{look:?} {text}")).or_insert_with(|| Rc::new(Line::new(text, look))).clone()
+        let set = || {
+            let mut line = Line::new(text, look);
+            if merged && let Some(whole) = line.letters.outlines.simplify() {
+                line.letters.outlines = whole;
+            }
+            Rc::new(line)
+        };
+        lines.entry(format!("{merged} {look:?} {text}")).or_insert_with(set).clone()
     }
 
     // The left edge and baseline of text drawn at (0, 0) with the current textAlign, direction and textBaseline.
@@ -2184,7 +2192,7 @@ impl Canvas2D {
         if !x.is_finite() || !y.is_finite() || max_width.is_nan() || max_width <= 0.0 {
             return;
         }
-        let line = self.line(&text.replace(['\n', '\r', '\t', '\u{c}'], " "));
+        let line = self.line(&text.replace(['\n', '\r', '\t', '\u{c}'], " "), stroke);
         let (dx, dy) = self.text_offset(&line);
         let squeeze = if f64::from(line.width) > max_width { (max_width / f64::from(line.width)) as f32 } else { 1.0 };
         let paint = if stroke { self.stroke_paint() } else { self.fill_paint() };
@@ -2209,7 +2217,7 @@ impl Canvas2D {
     // emHeight ascent/descent, and the alphabetic, hanging and ideographic baselines (from the textBaseline).
     // The width has the letter and word spacing in it, like the drawn text.
     fn measure_text(&self, text: &str) -> Vec<f64> {
-        let line = self.line(text);
+        let line = self.line(text, false);
         let (width, ascent, descent) = (line.width, line.ascent, line.descent);
         let (dx, dy) = self.text_offset(&line);
         let ink = line.letters.bounds();
