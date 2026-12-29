@@ -13,6 +13,7 @@ use joedit::areas::music::{self, Score};
 use joedit::areas::sound;
 use serde_json::{Value, json};
 use std::fs;
+use std::path::{Path, PathBuf};
 
 fn has_instruments() -> bool {
     let packs = ok_json(&["packs"]);
@@ -880,6 +881,80 @@ fn a_song_has_exactly_the_length_asked_for_and_an_ending() {
     let (how, silent, _) = ended("stops", 15.0, 0.0);
     assert_eq!(how, "by itself");
     near(silent, 5.0, 0.1);
+}
+
+// A home with a stand-in song pack, or None (the test is skipped) when uv is missing.
+fn song_home(name: &str) -> Option<PathBuf> {
+    let home = fake_home(name);
+    if !joedit::core::shared::has_program("uv") || fake_song_pack(&home).is_none() {
+        skip("uv could not make a Python environment");
+        return None;
+    }
+    Some(home)
+}
+
+// Run a music command there. Answers its answer and what the pack was asked.
+fn song_in(home: &Path, args: &[&str]) -> (Value, Vec<String>) {
+    let _ = fs::remove_file(home.join("asked.txt"));
+    let run = cli_in(home, home, args, &[("JOEDIT_WORKER_IDLE", "5")]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    let asked = fs::read_to_string(home.join("asked.txt")).unwrap();
+    (serde_json::from_str(run.stdout.trim()).unwrap(), asked.lines().map(String::from).collect())
+}
+
+#[test]
+fn silence_before_the_cut_is_heard_whatever_comes_after_it() {
+    let Some(home) = song_home("song-hidden-silence") else { return };
+    // Silent from 7 to 11.5 s, then sound again after the cut at 10 s: that hid the silence.
+    let ask = |more: &[&str]| song_in(&home, &[&["music", "song", "out.wav", "--prompt", "1: 0-7 11.5-13", "--duration", "10", "--seed", "1"], more].concat());
+    // The second, longer try plays all through (the stand-in does from 14 s on).
+    let (answer, asked) = ask(&["--bpm", "14"]);
+    assert_eq!(asked, ["song seed 1 duration 13 start 0 end 0", "song seed 1 duration 21 start 0 end 0"]);
+    assert!(answer["ending"].as_str().unwrap().starts_with("faded out") && answer.get("warnings").is_none(), "{answer}");
+    // The second try is silent too: said in the answer.
+    let (answer, asked) = ask(&[]);
+    assert_eq!(asked.len(), 2);
+    assert!(answer["warnings"].to_string().contains("The music is over at 7"), "{answer}");
+    near(answer["duration"].as_f64().unwrap(), 10.0, 0.001);
+}
+
+#[test]
+fn only_the_take_that_is_kept_warns_of_its_silence() {
+    let Some(home) = song_home("song-takes-silence") else { return };
+    // Take 1 is silent from 4 s on, both times; take 2 plays all through.
+    let (answer, _) = song_in(&home, &["music", "song", "out.wav", "--prompt", "1: 0-4", "--duration", "10", "--seed", "1", "--takes", "2"]);
+    assert_eq!(answer["kept"], 2, "{answer}");
+    assert!(answer.get("warnings").is_none(), "{answer}");
+    assert!(answer["takes"][0]["music"].to_string().contains("The music is over at 4"), "{answer}");
+    // Both are silent: one warning, of the one that is kept.
+    let (answer, _) = song_in(&home, &["music", "song", "out.wav", "--prompt", "1: 0-4,2: 0-6", "--duration", "10", "--seed", "1", "--takes", "2"]);
+    let warnings = answer["warnings"].as_array().unwrap();
+    let kept = if answer["kept"] == 1 { "over at 4" } else { "over at 6" };
+    assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().contains(kept), "{answer}");
+}
+
+#[test]
+fn the_end_of_a_recording_over_ten_minutes_can_be_made_again() {
+    let Some(home) = song_home("song-long-repaint") else { return };
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=330:duration=605", &home.join("long.wav").to_string_lossy()]);
+    // The limit for new songs cut the end that was asked for: 602 to 600 s.
+    let (answer, asked) = song_in(&home, &["music", "repaint", "long.wav", "out.wav", "--start", "602", "--end", "605", "--prompt", "x", "--seed", "1"]);
+    assert_eq!(asked, ["repaint seed 1 duration 605 start 602 end 620"]);
+    near(answer["duration"].as_f64().unwrap(), 605.0, 0.001);
+    // The model can't play one that long again: said before it tries.
+    let produce = cli_in(&home, &home, &["music", "produce", "long.wav", "out.wav", "--prompt", "x"], &[]);
+    assert!(produce.code != 0 && produce.stderr.contains("at most 600 s"), "{}", produce.stderr);
+}
+
+#[test]
+fn a_movie_that_asks_for_a_longer_song_than_there_are_repeats_it() {
+    let Some(home) = song_home("song-long-movie") else { return };
+    let movie = json!({ "size": "64x64", "scenes": [{ "color": "#000000", "duration": 610 }], "music": { "song": { "prompt": "x", "duration": 700, "seed": 1 }, "fadeOut": 0 } });
+    fs::write(home.join("movie.json"), movie.to_string()).unwrap();
+    let (_, asked) = song_in(&home, &["movie", "render", "movie.json", "out.wav"]);
+    assert_eq!(asked, ["song seed 1 duration 595 start 0 end 0"]);
+    let sound = sound::decode(&home.join("out.wav").to_string_lossy(), 606.0, Some(609.0)).unwrap();
+    assert!(sound[0].iter().any(|v| v.abs() > 0.05), "the film is silent after its song");
 }
 
 #[test]

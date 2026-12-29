@@ -206,6 +206,17 @@ def light_handler():
     return LightHandler()
 
 
+def drop_model(models):
+    """Free the music model's memory."""
+    import gc
+    import torch
+
+    models["model"] = models["dit"].model = models["dit"].mlx_decoder = None
+    gc.collect()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
 def use_model(models, name):
     """Load this music model (one at a time: switching swaps it, the language model stays)."""
     if models["model"] == name:
@@ -214,24 +225,14 @@ def use_model(models, name):
         raise SystemExit(f'The "{name}" song model is not installed. Run: joedit install song --extra {name}')
     # Free the model in use first (ACE-Step only does this on NVIDIA), so two never share the memory.
     if models["model"]:
-        import gc
-        import torch
-        dit = models["dit"]
-        dit.model = None
-        dit.mlx_decoder = None
-        models["model"] = None
-        gc.collect()
-        if torch.backends.mps.is_available():
-            torch.mps.empty_cache()
+        drop_model(models)
     status, ok = models["dit"].initialize_service(
         project_root=home, config_path=MODELS[name], device="auto",
         offload_to_cpu=models["offload"], offload_dit_to_cpu=models["offload_dit"],
     )
+    if not ok:  # what did load must not stay; the next request loads its own model
+        drop_model(models)
     if not ok and "out of memory" in status:
-        # The worker stays usable: the next request loads its own model.
-        models["dit"].model = None
-        import gc
-        gc.collect()
         raise SystemExit(f'The "{name}" song model does not fit in this computer\'s free memory '
                          "(xl needs about 10 GB for itself). "
                          "Use --model turbo or sft, or close other programs.")

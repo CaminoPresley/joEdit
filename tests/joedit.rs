@@ -1187,6 +1187,23 @@ print("loaded", len(loads))
         "loaded 1",
     ];
     assert_eq!(said.lines().collect::<Vec<_>>(), expected, "{said}");
+    // A model that did not start leaves nothing in the memory, on a Mac its MLX part neither.
+    let script = r#"import types
+from unittest.mock import MagicMock
+sys.modules["torch"] = MagicMock()
+run.CHECKPOINTS = HOME
+os.makedirs(os.path.join(HOME, run.MODELS["turbo"]), exist_ok=True)
+def start(**_):
+    dit.model, dit.mlx_decoder = "loaded", "loaded"
+    return "it broke", False
+dit = types.SimpleNamespace(initialize_service=start)
+try:
+    run.use_model({"model": None, "dit": dit, "offload": False, "offload_dit": False}, "turbo")
+except SystemExit as error:
+    print(error, dit.model, dit.mlx_decoder)
+"#;
+    let Some(said) = pack_helpers("song", &format!("HOME = {}\n{script}", quoted(&home))) else { return };
+    assert_eq!(said.trim(), "ACE-Step music model turbo failed to load: it broke None None");
     // The videogen pack with a file that is no picture.
     let script = r#"import types
 from unittest.mock import MagicMock

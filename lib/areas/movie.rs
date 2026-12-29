@@ -3629,7 +3629,7 @@ fn make_music(spec: &MusicSpec, ctx: &Ctx) -> Result<Backing> {
     }
     let Some(song) = &spec.song else { bail!("music: give exactly one of \"score\", \"song\" or \"file\".") };
     let file = ctx.cache_file(&format!("song-{}.wav", fingerprint(json_text(song))));
-    let options = music::SongOptions { lyrics: song.lyrics.clone(), duration: song.duration, seed: song.seed, bpm: song.bpm, ..Default::default() };
+    let options = music::SongOptions { lyrics: song.lyrics.clone(), duration: song.duration.map(music::film_song), seed: song.seed, bpm: song.bpm, ..Default::default() };
     make_once(&file, ctx, |file| music::song(file, &song.prompt, &options))?;
     Ok(Backing { file, beats: None })
 }
@@ -3855,11 +3855,13 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
                 // Between the words, music at 0.8 would be louder than a voice.
                 let voiced = movie.voiceover.is_some() || tracks.iter().any(|track| track.role.as_deref() == Some("voice"));
                 if let (Some(backing), Some(m)) = (&backing, &movie.music) {
+                    // A song asked longer than songs get is repeated.
+                    let short = m.song.as_ref().and_then(|song| song.duration).is_some_and(|seconds| seconds > music::LONGEST_SONG);
                     tracks.push(Track {
                         file: backing.file.clone(),
                         volume: Some(m.volume.unwrap_or(if voiced && !ctx.as_given { 0.4 } else { 0.8 })),
                         duck: Some(m.duck.unwrap_or(!ctx.as_given)),
-                        repeat: m.repeat,
+                        repeat: m.repeat.or(short.then_some(true)),
                         fade_in: m.fade_in,
                         fade_out: Some(m.fade_out.unwrap_or(2.0)),
                         ..Track::default()
