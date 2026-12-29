@@ -524,8 +524,9 @@ pub fn frame(input: &str, output: &str, time: f64) -> Result<()> {
     if time < 0.0 || time > duration + 0.001 {
         bail!("--time {time} is outside the video (0 to {}s).", round(duration));
     }
-    // JPEG wants full-range colours; PNG and the rest take the picture as it is.
-    let filters = if has_extension(output, &["jpg", "jpeg"]) { "scale=out_range=pc,format=yuvj420p" } else { "" };
+    // JPEG wants full-range colours; for PNG and the rest they are computed exactly, like read_frames does (ffmpeg's quick
+    // way is up to 5 steps of 255 off on Intel and AMD processors).
+    let filters = if has_extension(output, &["jpg", "jpeg"]) { "scale=out_range=pc,format=yuvj420p" } else { "scale=flags=bicublin+accurate_rnd+full_chroma_int" };
     let chain = picture_chain(&source, filters, output);
     let _ = fs::remove_file(output); // so a missing frame is noticed below
     let frame_length = 1.0 / if source.fps > 0.0 { source.fps } else { 30.0 };
