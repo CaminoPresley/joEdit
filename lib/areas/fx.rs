@@ -1986,7 +1986,7 @@ pub fn prepare_transition(name: &str, set: &IndexMap<String, String>) -> Result<
     let code = UNIFORM.replace_all(&transition.glsl, "");
     let in_light = IN_LIGHT.contains(&name) || OWN_TRANSITIONS.iter().any(|own| own.name == name && name != "glitch");
     let cell = CELLS.iter().find(|(cells, _)| *cells == name).map(|(_, wide)| *wide);
-    let detail = cell.map_or("0.0".to_string(), |wide| format!("log2(max({wide} * 0.6, 1.0))"));
+    let detail = cell.map_or("0.0".to_string(), |wide| format!("log2(max({wide} * 0.3, 1.0))"));
     let head = format!("#define SEEN {}\n#define SEEN_DETAIL {detail}{TRANSITION_HEADER}", if in_light { "" } else { "toStraight" });
     let answer = if in_light { "return c;" } else { "c.a = clamp(c.a, 0.0, 1.0); return vec4(toLight(max(c.rgb, 0.0)) * c.a, c.a);" };
     let shade = if EDGED.contains(&name) {
