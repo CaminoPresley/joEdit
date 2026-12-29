@@ -3278,7 +3278,7 @@ fn mux(picture: Option<&str>, sound: &str, output: &str, length: f64, ceiling: O
     args.extend(match extension(output).as_str() {
         "wav" => strings!["-c:a", "pcm_s16le"],
         "mp3" => strings!["-c:a", "libmp3lame", "-b:a", bitrate],
-        _ => aac(sound::RATE, "stereo", ctx.kbps),
+        _ => aac(ctx.kbps),
     });
     if picture.is_some() && matches!(ctx.codec, Codec::Hevc | Codec::Hevc10) && has_extension(output, &["mp4", "m4v", "mov"]) {
         args.extend(strings!["-tag:v", "hvc1"]);

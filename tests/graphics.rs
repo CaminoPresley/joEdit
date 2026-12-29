@@ -542,6 +542,30 @@ fn a_drawing_that_never_finishes_is_stopped_with_its_line() {
 }
 
 #[test]
+fn surround_sound_keeps_its_treble() {
+    // A 9 kHz tone in eight channels of noise: with the bits of a stereo sound it is lost.
+    let (sound, output) = (file("surround.wav"), file("surround.mp4"));
+    let channels: Vec<String> = (0..8).map(|c| format!("0.05*sin(2*PI*{}*t)+0.05*sin(2*PI*9000*t)+0.1*random({c})", 200 + 100 * c)).collect();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc={}:s=48000:c=7.1:d=2", channels.join("|")), &sound]);
+    let level = |path: &str| {
+        let output = std::process::Command::new(joedit::core::shared::FFMPEG.as_str())
+            .args(["-hide_banner", "-i", path, "-vn", "-af", "pan=mono|c0=c0,bandpass=f=9000:w=50:t=h,volumedetect", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        regex::Regex::new(r"mean_volume: (\S+)").unwrap().captures(&said).unwrap()[1].parse::<f64>().unwrap()
+    };
+    fs::write(file("plain.mjs"), "export default function draw(ctx, t, info) { ctx.fillRect(0, 0, info.width, info.height); }").unwrap();
+    let size = ["--duration", "2", "--fps", "10", "--width", "320", "--height", "120", "--audio", &sound];
+    ok(&[&["graphics", "canvas", &file("plain.mjs"), &output][..], &size].concat());
+    assert!((level(&output) - level(&sound)).abs() < 2.0, "canvas: {} against {}", level(&output), level(&sound));
+    if has_chrome() {
+        ok(&[&["graphics", "render", &page(), &output][..], &size].concat());
+        assert!((level(&output) - level(&sound)).abs() < 2.0, "render: {} against {}", level(&output), level(&sound));
+    }
+}
+
+#[test]
 fn canvas_audio_takes_short_sounds_without_a_beat() {
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=1", &file("beep.wav")]);
     fs::write(

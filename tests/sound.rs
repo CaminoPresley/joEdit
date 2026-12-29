@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use joedit::areas::sound;
-use joedit::core::shared::{AI_MODELS, FFMPEG, FFPROBE, LICENCE_CONDITIONS, aac, check_licence, probe};
+use joedit::core::shared::{AI_MODELS, FFMPEG, FFPROBE, LICENCE_CONDITIONS, aac, aac_kbps, check_licence, probe};
 use std::fs;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -1537,6 +1537,86 @@ fn half_a_sound_never_replaces_a_whole_one() {
 
 #[test]
 #[cfg(unix)]
+fn not_even_a_short_sound_loses_its_end() {
+    // FFmpeg that stops a moment early: while it reads a sound for joEdit, and when it does the whole edit.
+    let reads = |seconds: &str| with_ffmpeg(&format!("reads-{seconds}"), &format!("case \"$*\" in *'-f f32le -') exec \"{}\" -t {seconds} \"$@\" ;; esac", *FFMPEG));
+    let edits = |seconds: &str| {
+        let script = "case \"$*\" in *'-i -'*|*'-f f32le -') ;; *) last=\"${@: -1}\"; set -- \"${@:1:$#-1}\" -t SECONDS \"$last\" ;; esac";
+        with_ffmpeg(&format!("edits-{seconds}"), &script.replace("SECONDS", seconds))
+    };
+    let longer: &[&[&str]] = &[&["volume", "--factor", "1.2"], &["speed", "--factor", "1.5"], &["pitch", "--semitones", "2"]];
+    let whole: &[&[&str]] = &[&["convert"], &["volume", "--factor", "0.5"], &["reverse"], &["fade", "--in", "0.01"], &["loop", "--times", "2"]];
+    let cases = [("0.09", reads("0.005"), longer), ("0.09", reads("0.08"), longer), ("0.09", edits("0.005"), whole), ("0.09", edits("0.08"), whole), ("1", edits("0.1"), whole), ("1", edits("0.99"), whole)];
+    for (seconds, home, commands) in cases {
+        for ending in ["wav", "flac", "mp3", "ogg", "m4a"] {
+            let sound = file(&format!("short.{ending}"));
+            run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("sine=sample_rate=48000:duration={seconds}"), &sound]);
+            let before = fs::read(&sound).unwrap();
+            for edit in commands {
+                let args = [&["sound", edit[0], &sound, &sound][..], &edit[1..]].concat();
+                let run = Command::new(env!("CARGO_BIN_EXE_joedit")).args(&args).env("JOEDIT_HOME", &home).output().unwrap();
+                let said = String::from_utf8_lossy(&run.stderr);
+                assert!(!run.status.success() && said.contains("Nothing was changed"), "{args:?} with {home}: {said}");
+                assert!(fs::read(&sound).unwrap() == before, "{args:?} with {home} changed the file");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_part_of_a_sound_is_whole_and_in_place() {
+    // FFmpeg's own jump arrives a block late in some of these files.
+    let input = file("whole-sweep.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*(200+300*t)*t):s=48000:c=stereo:d=5", &input]);
+    for (ending, codec) in [("wav", "pcm_s16le"), ("flac", "flac"), ("mkv", "aac"), ("m4a", "aac"), ("wma", "wmav2"), ("mp3", "libmp3lame")] {
+        let sound = file(&format!("sweep.{ending}"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-i", &input, "-c:a", codec, &sound]);
+        let wanted = track(&sound).1.remove(0);
+        for (from, to) in [(0.0313, 0.777), (3.1, 4.2)] {
+            let output = file("part.wav");
+            let plan = file("part.json");
+            fs::write(&plan, serde_json::json!([{ "file": sound, "from": from, "to": to }]).to_string()).unwrap();
+            for args in [vec!["sound", "trim", &sound, &output, "--start", &from.to_string(), "--end", &to.to_string()], vec!["sound", "timeline", &plan, &output]] {
+                ok(&args);
+                let made = track(&output).1.remove(0);
+                assert!((made.len() as f64 - (to - from) * 48000.0).abs() <= 48.0, "{args:?}: {} samples", made.len());
+                if ending == "wma" && from > 2.0 {
+                    continue; // (its clock is a block or two off)
+                }
+                // (The first and the last moment fade on a timeline.) Files may round their times to 1 ms.
+                let begin = (from * 48000.0) as usize;
+                let part = &made[960..made.len() - 960];
+                let off = (0..=96).map(|shift| part.iter().zip(&wanted[begin + 960 + shift - 48..]).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>()).fold(f64::MAX, f64::min);
+                assert!(off < 0.05 * part.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>(), "{args:?}: {off}");
+            }
+        }
+    }
+    // Again and again, nothing is lost where it starts over.
+    for (ending, codec) in [("flac", "flac"), ("m4a", "aac"), ("ogg", "libvorbis"), ("webm", "libopus"), ("mkv", "libvorbis")] {
+        let sound = file(&format!("again.{ending}"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-i", &input, "-t", "1.024", "-c:a", codec, &sound]);
+        ok(&["sound", "loop", &sound, &file("again.wav"), "--times", "4"]);
+        assert_eq!(track(&file("again.wav")).1[0].len(), 4 * 49152, "{ending}");
+    }
+    // Videos too, where a sound can start after the picture and rounds its times; and many of them in a row.
+    for (ending, video, codec) in [("mkv", "libx264", "libvorbis"), ("webm", "libvpx-vp9", "libopus"), ("ts", "libx264", "aac"), ("mp4", "libx264", "aac")] {
+        let clip = file(&format!("clip.{ending}"));
+        let picture = ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=25:d=1", "-itsoffset", "0.2", "-t", "1.1", "-i", &input];
+        run_ffmpeg(&[&picture[..], &["-c:v", video, "-pix_fmt", "yuv420p", "-c:a", codec, &clip]].concat());
+        ok(&["sound", "loop", &clip, &file("clips.mp4"), "--times", "4"]);
+        ok(&["sound", "loop", &clip, &file("clips.wav"), "--times", "4"]);
+        ok(&[&["sound", "concat"][..], &[clip.as_str(); 12], &[&file("clips.wav")]].concat());
+        ok(&["sound", "mix", &clip, &input, &file("clips.wav")]);
+    }
+    // A FLAC so short that it is one block.
+    let short = file("one-block.flac");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &input, "-af", "atrim=end_sample=1234", &short]);
+    ok(&["sound", "trim", &short, &file("part.wav"), "--start", "0.005", "--end", "0.02"]);
+    assert_eq!(track(&file("part.wav")).1[0].len(), 720);
+}
+
+#[test]
+#[cfg(unix)]
 fn a_sound_that_cannot_be_read_fails_once() {
     // A file that does not say how long it is, and an FFmpeg that fails every time.
     let live = file("fails.mkv");
@@ -1598,11 +1678,75 @@ fn joined_sounds_keep_the_silence_before_a_late_one() {
 }
 
 #[test]
-fn aac_is_whole_at_every_bitrate_and_layout() {
-    // (Apple's encoder writes a broken file over 320 kbit/s.)
+fn aac_is_whole_in_every_file_layout_and_rate() {
+    for rate in [22050u32, 44100, 48000, 96000] {
+        for (layout, count) in [("mono", 1), ("stereo", 2), ("5.1", 6), ("7.1", 8)] {
+            // Every speaker plays its own tone and a high one (the bass speaker, the fourth, only a low one): 48 of AAC's
+            // blocks of 1024 samples, and then a little more.
+            let tone = |c: usize| if c == 3 { "0.1*sin(2*PI*60*t)".to_string() } else { format!("0.1*sin(2*PI*{}*t)+0.1*sin(2*PI*9000*t)", tone_of(c)) };
+            let tones: Vec<String> = (0..count).map(tone).collect();
+            for frames in [48 * 1024, 48 * 1024 + 300usize] {
+                let input = file("grid.wav");
+                let source = format!("aevalsrc={}:s={rate}:c={layout}:d=3,atrim=end_sample={frames}", tones.join("|"));
+                run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source, "-c:a", "pcm_s24le", &input]);
+                let wanted = track(&input).1;
+                for ending in ["aac", "m4a", "mp4", "mov", "mkv"] {
+                    let (output, what) = (file(&format!("grid.{ending}")), format!("{ending}, {layout}, {rate} Hz, {frames} samples"));
+                    if ending == "mkv" {
+                        let codec = aac(aac_kbps(count as u32));
+                        run_ffmpeg(&[&["-loglevel", "error", "-y", "-i", &input][..], &codec.iter().map(String::as_str).collect::<Vec<_>>(), &[&output]].concat());
+                    } else {
+                        ok(&["sound", "convert", &input, &output]);
+                    }
+                    let decoded = Command::new(FFMPEG.as_str()).args(["-v", "error", "-i", &output, "-f", "null", "-"]).output().unwrap();
+                    assert!(decoded.stderr.is_empty(), "{what}: {}", String::from_utf8_lossy(&decoded.stderr));
+                    let (made_rate, made) = track(&output);
+                    assert_eq!((made_rate, made.len()), (rate, wanted.len()), "{what}");
+                    // A bare .aac cannot say that its first block comes before the sound. (The last block is always whole.)
+                    let early = if ending == "aac" { 1024 } else { 0 };
+                    assert_eq!(made[0].len(), (early + frames).next_multiple_of(1024), "{what}");
+                    // In its place to the sample, treble and all: one sample away, the high tone alone differs by more.
+                    for (c, (made, wanted)) in made.iter().zip(&wanted).enumerate() {
+                        let power = |sound: &mut dyn Iterator<Item = f32>| sound.map(|v| f64::from(v).powi(2)).sum::<f64>();
+                        let off = power(&mut made[early..].iter().zip(wanted).map(|(a, b)| a - b)) / power(&mut wanted.iter().copied());
+                        assert!(off < 0.04, "{what}, channel {c}: {off}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn aac_has_more_bits_for_more_channels() {
+    // At least what joEdit 4.0 gave, which was FFmpeg's own choice in one place: 341 for 5.1 and 469 for 7.1.
+    assert_eq!([0, 1, 2].map(aac_kbps), [192.0; 3]);
+    assert!(aac_kbps(6) >= 341.0 && aac_kbps(8) >= 469.0);
+}
+
+#[test]
+fn an_m4a_loops_without_a_gap() {
+    // 1.024 s of a tone that ends where it begins.
+    let input = file("loop.wav");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*375*t):s=48000:c=stereo:d=2,atrim=end_sample=49152", &input]);
+    ok(&["sound", "convert", &input, &file("loop.m4a")]);
+    let plan = file("loop.json");
+    fs::write(&plan, serde_json::json!([{ "file": file("loop.m4a"), "loop": true }, { "file": file("loop.m4a"), "at": 7, "volume": 0 }]).to_string()).unwrap();
+    ok(&["sound", "timeline", &plan, &file("looped.wav")]);
+    let made = &track(&file("looped.wav")).1[0];
+    // The same all the way: every 0.01 s, against the tone that never stops.
+    let whole = strength(&made[48000..96000], 48000, 375.0);
+    for start in (48000..336_000).step_by(480) {
+        near(strength(&made[start..start + 640], 48000, 375.0) / whole, 1.0, 0.05);
+    }
+    near(strength(&made[48000..336_000], 48000, 375.0) / whole, 1.0, 0.02);
+}
+
+#[test]
+fn aac_is_whole_at_every_bitrate() {
     let (input, output) = (tones("bitrates.wav", 48000, "stereo", 2, 48000), file("bitrates.m4a"));
-    for (rate, layout, kbps) in [(48000, "stereo", 32.0), (48000, "stereo", 192.0), (48000, "stereo", 320.0), (48000, "stereo", 512.0), (0, "", 192.0)] {
-        let codec = aac(rate, layout, kbps);
+    for kbps in [32.0, 192.0, 320.0, 512.0] {
+        let codec = aac(kbps);
         let mut args = vec!["-loglevel", "error", "-y", "-i", &input];
         args.extend(codec.iter().map(String::as_str));
         args.push(&output);
@@ -1611,6 +1755,27 @@ fn aac_is_whole_at_every_bitrate_and_layout() {
         for (c, channel) in channels.iter().enumerate() {
             near(strength(&channel[9600..38400], 48000, tone_of(c)), 0.1, 0.01);
         }
+    }
+}
+
+#[test]
+fn pitch_takes_long_and_very_short_sounds() {
+    // FFmpeg plays a sound at a whole number of samples a second, which adds up in half an hour.
+    for (rate, seconds, semitones) in [("8000", 1800, "-4"), ("16000", 3600, "-9")] {
+        let (input, output) = (file("long.wav"), file("long-lower.wav"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("sine=sample_rate={rate}:duration={seconds}"), &input]);
+        ok(&["sound", "pitch", &input, &output, "--semitones", semitones]);
+        assert_eq!(probe(&output).unwrap().duration(), f64::from(seconds));
+    }
+    for frames in [7, 23] {
+        let input = tones("few.wav", 48000, "stereo", 2, frames);
+        ok(&["sound", "pitch", &input, &file("few-higher.wav"), "--semitones", "3"]);
+        assert_eq!(track(&file("few-higher.wav")).1[0].len(), frames);
+        // (denoise measures at 16 kHz, where so little sound becomes nothing.)
+        let input = tones("few-slow.wav", 22050, "stereo", 2, frames);
+        ok(&["sound", "denoise", &input, &file("few-clean.wav")]);
+        let clean = track(&file("few-clean.wav")).1;
+        assert!(clean[0].len() == frames && clean[0].iter().any(|v| v.abs() > 0.001), "{clean:?}");
     }
 }
 

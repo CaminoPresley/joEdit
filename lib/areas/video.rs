@@ -37,6 +37,8 @@ pub struct VideoInfo {
     pub pix_fmt: String,
     pub audio_codec: String, // e.g. "aac" ("" when there is no sound)
     #[serde(skip)]
+    pub channels: u32, // of its sound (0: there is none)
+    #[serde(skip)]
     pub picture_duration: f64, // how long the picture lasts (the sound can be longer); 0 when unknown
 }
 
@@ -71,6 +73,7 @@ pub fn info(input: &str) -> Result<VideoInfo> {
         codec: video.map(|v| v.codec_name.clone()).unwrap_or_default(),
         pix_fmt: video.and_then(|v| v.pix_fmt.clone()).unwrap_or_default(),
         audio_codec: data.audio().map(|a| a.codec_name.clone()).unwrap_or_default(),
+        channels: data.audio().and_then(|a| a.channels).unwrap_or(0),
         picture_duration: video.and_then(|v| v.duration).unwrap_or(0.0),
         rate,
     })
@@ -163,7 +166,7 @@ fn sound_args(source: &VideoInfo, output: &str, filtered: bool) -> Vec<String> {
     } else {
         has_extension(output, &["mp4", "m4v", "mov"]) && ["aac", "mp3", "ac3", "eac3", "alac"].contains(&codec)
     };
-    if !filtered && copies { strings!["-c:a", "copy"] } else { audio_encoder(output) }
+    if !filtered && copies { strings!["-c:a", "copy"] } else { audio_encoder(output, source.channels) }
 }
 
 // The first sound track of input 0 for an output that can carry sound (shared's takes_audio); none (-an) for a
@@ -401,7 +404,7 @@ pub fn speed(input: &str, output: &str, factor: f64) -> Result<()> {
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, true));
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, picture_end(input).unwrap_or(0.0) / factor)
 }
 
 /// The sound filter for playing at `speed` (1 = normal; "" then): atempo, which takes 0.5 and up per step, so slower
@@ -448,7 +451,7 @@ pub fn add_audio(input: &str, audio: &str, output: &str) -> Result<()> {
     }
     let mut args = strings!["-i", input, "-i", audio, "-map", "0:v:0", "-map", "1:a:0"];
     args.extend(copy_or_encode(&source, output));
-    let sound = VideoInfo { has_audio: true, audio_codec: info(audio)?.audio_codec, ..source };
+    let sound = info(audio)?;
     args.extend(sound_args(&sound, output, false));
     args.extend(strings!["-shortest", output]);
     ffmpeg(&args)
@@ -502,10 +505,13 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
     }
     args.extend(encoder_args(output));
     if with_audio {
-        args.extend(sound_args(&VideoInfo { has_audio: true, ..infos[0].clone() }, output, true));
+        args.extend(sound_args(&VideoInfo { has_audio: true, channels: 2, ..infos[0].clone() }, output, true));
     }
     args.push(output.to_string());
-    ffmpeg(&args)
+    // (A clip's sound can go on after its picture, also the last one's.)
+    let last = infos.len() - 1;
+    let before: f64 = infos[..last].iter().map(|clip| clip.duration).sum();
+    ffmpeg_lasting(&args, before + picture_end(&inputs[last]).unwrap_or(0.0))
 }
 
 // The details of a file that must have a picture (a clear error for a sound file).
@@ -621,7 +627,7 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
         args.extend(encoder_args(output));
         args.extend(sound_args(&VideoInfo { audio_codec: "pcm_s16le".into(), ..source.clone() }, output, true));
         args.push(output.to_string());
-        ffmpeg(&args)
+        ffmpeg_lasting(&args, picture_end(input).unwrap_or(0.0))
     })
 }
 
@@ -1571,7 +1577,8 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
             }
         }
         args.push(output.to_string());
-        ffmpeg(&args)
+        let end = if has_picture { picture_end(input).unwrap_or(0.0) } else { 0.0 };
+        ffmpeg_lasting(&args, ranges.iter().map(|[from, to]| (to.min(end) - from).max(0.0)).sum())
     })?;
     Ok((probe(output)?.duration(), ranges))
 }
@@ -2395,7 +2402,7 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
         let mut finish = strings!["-i", clip];
         if options.sound {
             finish.extend(strings!["-i", sound, "-map", "0:v:0", "-map", "1:a:0", "-af", "apad", "-shortest"]);
-            finish.extend(audio_encoder(output));
+            finish.extend(audio_encoder(output, channels_of(&sound)));
         }
         if style == "none" || (rendered_width == w && rendered_height == h) {
             finish.extend(strings!["-c:v", "copy"]);

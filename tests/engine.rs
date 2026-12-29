@@ -325,6 +325,51 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
 }
 
 #[test]
+fn hardware_that_stops_asking_for_frames_loses_none() {
+    // Video without a sound, with one that ends before the picture, and with one that ends after it.
+    let bad = BadFfmpeg::new("quiet-hardware", &[]);
+    let output = file("asked-for.mp4");
+    for (sound, seconds) in [("none", 0.0), ("short", 0.16), ("long", 4.0)] {
+        // (Its codec is not one that sound edits copy, and .mkv does not say how long the picture is.)
+        let (clip, wide) = (file(&format!("sound-{sound}.mov")), file(&format!("sound-{sound}.mkv")));
+        let tone = format!("sine=d={seconds}");
+        for (file, codec) in [(&clip, "mpeg4"), (&wide, "libx264")] {
+            let mut args = vec!["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=720x400:r=25:d=2.4"];
+            if seconds > 0.0 {
+                args.extend(["-f", "lavfi", "-i", &tone]);
+            }
+            args.extend(["-c:v", codec, "-pix_fmt", "yuv420p", "-c:a", "aac", file]);
+            run_ffmpeg(&args);
+        }
+        let mut commands: Vec<(Vec<&str>, usize)> = vec![
+            (vec!["video", "flip", &wide, &output, "--direction", "horizontal"], 60),
+            (vec!["video", "flip", &clip, &output, "--direction", "horizontal"], 60),
+            (vec!["video", "trim", &clip, &output, "--start", "0.4", "--end", "2"], 40),
+            (vec!["video", "speed", &wide, &output, "--factor", "0.5"], 120),
+            (vec!["video", "reverse", &clip, &output], 60),
+            (vec!["video", "overlay", &clip, &wide, &output, "--width", "0.3"], 60),
+        ];
+        if seconds > 0.0 {
+            commands.push((vec!["sound", "volume", &clip, &output, "--factor", "1.2"], 60));
+            commands.push((vec!["sound", "volume", &clip, &output, "--factor", "0.5"], 60));
+            commands.push((vec!["sound", "eq", &clip, &output, "--bass", "2"], 60));
+        }
+        if sound != "long" {
+            commands.push((vec!["video", "concat", &clip, &wide, &output], 120));
+        }
+        for (args, frames) in commands {
+            let _ = fs::remove_file(&output);
+            let run = bad.cli("quiet hardware", &args);
+            assert_eq!(run.code, 0, "{args:?}: {}", run.stderr);
+            assert_eq!(frame_count(&output), frames, "{args:?}");
+            // And hardware that works is believed, whatever the sound is.
+            ok(&args);
+            assert_eq!(written_by_x264(&output), !has_media_engine(), "{args:?}");
+        }
+    }
+}
+
+#[test]
 fn a_file_with_fewer_frames_than_were_written_is_an_error() {
     // An encoder on the processor that ends early and says all is well: nothing takes the old file's place.
     let bad = BadFfmpeg::new("bad-processor", &[]);
