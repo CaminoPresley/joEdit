@@ -1555,3 +1555,44 @@ fn takes_keeps_every_take_to_choose_from() {
     }
     assert!(fs::metadata(file("takes.wav")).is_ok() && result["choose"].as_str().unwrap().contains("listen"));
 }
+
+#[test]
+fn a_harder_note_is_brighter_not_only_louder() {
+    if !has_instruments() {
+        return skip("instruments asset missing");
+    }
+    // The sounds' own answer to velocity was not read: a soft trumpet was a loud one turned down.
+    let notes = json!([["A4", 0, 2, 40], ["A4", 4, 2, 120]]);
+    write_json("touch.json", &json!({ "tempo": 120, "feel": "exact", "master": false, "space": false, "tracks": [{ "instrument": "trumpet", "notes": notes }, { "instrument": "pluck", "notes": notes }] }));
+    ok(&["music", "compose", &file("touch.json"), &file("touch.wav"), "--stems", &file("touch-stems")]);
+    for stem in ["1-trumpet", "2-pluck"] {
+        let sound = sound::decode(&file(&format!("touch-stems/{stem}.wav")), 0.0, None).unwrap().remove(0);
+        // Loudness, and how fast the wave moves for its size (more top end moves faster), of the quarter second at `from`.
+        let hear = |from: usize| -> (f64, f64) {
+            let note = &sound[from * 48000..from * 48000 + 12000];
+            let power: f64 = note.iter().map(|&x| f64::from(x).powi(2)).sum();
+            let moves: f64 = note.windows(2).map(|w| f64::from(w[1] - w[0]).powi(2)).sum();
+            (10.0 * power.log10(), (moves / power).sqrt())
+        };
+        let (soft, hard) = (hear(0), hear(2));
+        assert!(hard.0 > soft.0 + 6.0, "{stem}: {soft:?} {hard:?}");
+        assert!(hard.1 > soft.1 * 1.1, "{stem}: {soft:?} {hard:?}");
+    }
+}
+
+#[test]
+fn drum_machine_sounds_ring_out_instead_of_being_cut() {
+    fs::create_dir_all(&*DIR).unwrap();
+    // The 909 kick stopped at -17 dB and the 808 at -20 dB: a click at the end of every kick.
+    let samples = [TestSample { data: sine_pcm(22050), vorbis: false, frames: 22050, looped: Some((1000, 21000)), keys: (0, 127) }];
+    fs::write(file("ring-tone.sf2"), test_soundfont(&samples)).unwrap();
+    for kit in ["synth", "synth808"] {
+        write_json("ring.json", &json!({ "tempo": 60, "bars": 1, "feel": "exact", "sounds": file("ring-tone.sf2"), "master": false, "space": false, "drums": { "kit": kit, "pattern": { "kick": "x..............." } } }));
+        ok(&["music", "compose", &file("ring.json"), &file("ring.wav"), "--stems", &file(&format!("ring-{kit}"))]);
+        let kick = sound::decode(&file(&format!("ring-{kit}/drums.wav")), 0.0, None).unwrap().remove(0);
+        let last = kick.iter().rposition(|&x| x != 0.0).unwrap();
+        let level = |part: &[f32]| part.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let end = 20.0 * (level(&kick[last.saturating_sub(960)..=last]) / level(&kick)).log10();
+        assert!(end < -45.0, "{kit}: the kick stops at {end:.1} dB");
+    }
+}
