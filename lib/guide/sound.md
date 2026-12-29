@@ -65,7 +65,7 @@ Mix by the voice, then set the whole to **-14 LUFS with peaks under -1 dB** (onl
 | the ending has no weight | take everything out for 0.4 s before it |
 
 ## Every sound command
-These also read the sound of video files. Long files are worked on a little at a time: an hour needs no more memory than a minute (`reverse` and `design` hold the whole sound). `fx` needs free disk space while it runs, 1.4 GB for each hour of sound; a mix needs up to 0.5 GB for its sounds and, when it has reverb or could go over the top, 1.4 GB more for each hour. Everything else needs none.
+These also read the sound of video files. Long files are worked on a little at a time: an hour needs no more memory than a minute (`reverse` and `design` hold the whole sound). `fx` needs free disk space while it runs, 1.4 GB for each hour of sound; a mix needs up to 1 GB for its sounds and, when it has reverb or could go over the top, 1.4 GB more for each hour. Everything else needs none.
 ```
 info <in>                                   → duration, sampleRate, channels, codec
 trim <in> <out> --start S --end S

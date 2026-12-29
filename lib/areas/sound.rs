@@ -3147,10 +3147,10 @@ impl Drop for Raw {
 }
 
 // Sounds up to this long (seconds) are kept in memory, as long as they fit in KEEP_ALL samples together (50 MB); longer ones
-// on the disk, up to DISK_ALL (500 MB: 22 minutes).
+// on the disk, up to DISK_ALL (1 GB: 43 minutes).
 const KEEP: usize = 20;
 const KEEP_ALL: usize = 12_500_000;
-const DISK_ALL: usize = 125_000_000;
+const DISK_ALL: usize = 250_000_000;
 
 // Decode a part and listen to it. raw: the file for a sound that is too long for memory. room: the samples that still fit
 // in memory, and on the disk.
@@ -3530,7 +3530,7 @@ impl Mixer {
             }
         }
         let echo = clips.iter().any(|clip| clip.reverb.is_some());
-        let want = Want { beds, voices: beds && options.duck.is_none(), peaks: !echo, bits: exact };
+        let want = Want { beds, voices: beds && options.duck.is_none(), peaks: !echo, bits: false };
         let (next, room) = (AtomicUsize::new(0), [AtomicUsize::new(KEEP_ALL), AtomicUsize::new(DISK_ALL)]);
         let listened = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|scope| {
@@ -3539,6 +3539,8 @@ impl Mixer {
                     loop {
                         let n = next.fetch_add(1, SeqCst);
                         let Some(part) = parts.get(n) else { break };
+                        // (One look at a file is enough, however many clips play it.)
+                        let want = Want { bits: exact && parts[..n].iter().all(|before| before.file != part.file), ..want };
                         let heard = hear(part, want, file_in(folder, &format!("sound-{n}.raw")), &room);
                         listened.lock().unwrap_or_else(|e| e.into_inner()).push((n, heard));
                     }
