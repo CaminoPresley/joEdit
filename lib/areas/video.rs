@@ -118,6 +118,12 @@ fn first_filters(source: &VideoInfo) -> String {
     format!("{hdr}{steady}{flat}")
 }
 
+// The same for a command that starts ffmpeg itself, on this file: shared's front_filter first (it has the HDR part).
+fn all_first_filters(input: &str, source: &VideoInfo) -> Result<String> {
+    let front = probe(input)?.video().and_then(front_filter).map_or_else(String::new, |filter| format!("{filter},"));
+    Ok(format!("{front}{}", first_filters(&VideoInfo { hdr: false, ..source.clone() })))
+}
+
 // True when an edit keeps a see-through picture see-through: in a .mov (ProRes 4444), a .webm (VP9 with alpha) or a .png.
 fn stays_see_through(source: &VideoInfo, output: &str) -> bool {
     source.alpha && has_extension(output, &["mov", "webm", "png"])
@@ -264,9 +270,14 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
     // From the key frame before the start on: what lies before it has times below 0, and is dropped here.
     let picture = format!("{},{}", fps_on_screen(edit_fps(&source)), picture_chain(&VideoInfo { vfr: false, ..source.clone() }, "", output));
     // Up to where the picture begins there is nothing to jump over: a jump would land on the first picture, and lose the sound
-    // before it. (Nor can an .avi be asked for its start, and raw H.264 has no times to jump by.)
-    let begins = probe(input)?.video().and_then(|picture| picture.start_time).unwrap_or(f64::INFINITY);
-    let mut args = if start <= begins { strings!["-itsoffset", -start] } else { strings!["-noaccurate_seek", "-ss", start] };
+    // before it. (Nor can an .avi be asked for its start.) Raw H.264 has no times to jump by, or to move: its frames get them
+    // when they are decoded.
+    let begins = probe(input)?.video().and_then(|picture| picture.start_time);
+    let (mut args, picture) = match begins {
+        None => (vec![], format!("setpts=PTS-STARTPTS-{start}/TB,{picture}")),
+        Some(begins) if start <= begins => (strings!["-itsoffset", -start], picture),
+        Some(_) => (strings!["-noaccurate_seek", "-ss", start], picture),
+    };
     args.extend(strings!["-i", input, "-t", length, "-map", "0:v:0", "-vf", picture]);
     args.extend(sound_map(output));
     if source.has_audio && takes_audio(output) {
@@ -335,6 +346,7 @@ impl std::error::Error for PartFailed {}
 
 fn parts_together(source: &VideoInfo, [input, output]: [&str; 2], filters: &str, rate: &str, frames: f64, before: f64, (parts, workers): (usize, usize)) -> Result<()> {
     let (fps, own) = (fraction(rate), fraction(&source.rate));
+    let first = all_first_filters(input, source)?;
     // The first frame of a part (0 = the first part; after the last one: the end).
     let first_frame = |part: usize| (frames * part as f64 / parts as f64).round();
     with_temp_dir(|folder| {
@@ -345,10 +357,10 @@ fn parts_together(source: &VideoInfo, [input, output]: [&str; 2], filters: &str,
             let start = (read - 0.5).max(0.0) / own;
             let (from, to) = ((first_frame(part) - 0.5).max(0.0) / fps, (first_frame(part + 1) - 0.5) / fps);
             let rate = &source.rate;
-            let chain = format!("setpts=round(round((T+{start})*{rate})/({rate}*TB)),{}{filters},settb=AVTB,trim=start={from}:end={to},crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", first_filters(source));
+            let chain = format!("setpts=round(round((T+{start})*{rate})/({rate}*TB)),{first}{filters},settb=AVTB,trim=start={from}:end={to},crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p");
             let file = file_in(folder, &format!("{part}.h264"));
-            let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
-            args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-ss", start, "-i", input, "-map", "0:v:0", "-vf", chain, "-fps_mode", "passthrough"]);
+            let mut args = counted_ffmpeg();
+            args.extend(strings!["-threads", "2", "-ss", start, "-i", input, "-map", "0:v:0", "-vf", chain, "-fps_mode", "passthrough"]);
             args.extend(strings!["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "2", "-f", "h264", file]);
             let said = run("ffmpeg", &args).map_err(|_| PartFailed)?;
             check_encoded(&args, true, &said, "", (first_frame(part + 1) - first_frame(part)) as u64).map_err(|_| PartFailed)?;
@@ -384,10 +396,10 @@ fn parts_together(source: &VideoInfo, [input, output]: [&str; 2], filters: &str,
 // Run ffmpeg on a picture that comes through a pipe (its input "-"): `feed` writes it there and answers how many frames it
 // is. Fails unless every one of them is in the result.
 fn encode_from_pipe(args: &[String], feed: impl FnOnce(fs::File) -> Result<u64>) -> Result<()> {
-    let args = bt709(&[&strings!["-hide_banner", "-loglevel", "error", "-y"], args].concat());
+    let args = best_encoder(bt709(&[&counted_ffmpeg(), args].concat()));
     let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
     let mut command = Process::new(FFMPEG.as_str());
-    command.args(COUNT_FRAMES).args(&args).stdout(stdout).stderr(stderr);
+    command.args(&args).stdout(stdout).stderr(stderr);
     let (mut encoder, pipe) = spawn_with_frames(command, true)?;
     let fed = feed(pipe);
     let stopped = |error: &Error| error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe);
@@ -883,10 +895,10 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
     let (raw, bits) = if see_through { ("yuva444p10le", 64) } else { ("yuv420p", 12) };
     let bytes = (u64::from(width) * u64::from(height) * bits / 8) as usize; // of one frame
     let together = (REVERSE_BYTES / bytes as u64).clamp(8, 1000);
-    let first_filters = first_filters(&VideoInfo { vfr: false, alpha: source.alpha && !see_through, ..source.clone() });
     with_temp_dir(|folder| {
         let sounds = source.has_audio && takes_audio(output);
         let timed = with_times(input, &held, folder)?;
+        let front = all_first_filters(&timed, &VideoInfo { vfr: false, alpha: source.alpha && !see_through, ..source.clone() })?;
         let frames = ((held.picture * fps - 0.05).ceil() as u64).max(1);
         // How often the next picture is shown again: the last one for as long as the sound goes on after it.
         let mut again = if sounds { ((held.sound - held.picture) * fps).round().max(0.0) as u64 } else { 0 };
@@ -894,7 +906,7 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
             let first = piece * together;
             let count = together.min(frames - first);
             let filters = format!(
-                "{},{first_filters}crop={width}:{height}:0:0,scale=out_color_matrix=bt709:out_range=tv,format={raw},trim=end_frame={count},reverse",
+                "{},{front}crop={width}:{height}:0:0,scale=out_color_matrix=bt709:out_range=tv,format={raw},trim=end_frame={count},reverse",
                 fps_on_screen(fps)
             );
             let mut args = strings!["-hide_banner", "-loglevel", "error"];
@@ -1469,13 +1481,12 @@ fn jolt(before: &Grey, after: &Grey) -> [f32; 2] {
 }
 
 // How a picture without points to follow (dark, blurred, hardly any detail) moved as a whole: the shift, in pixels, that
-// makes it most like the next one (from the smallest copy to the biggest). And how unlike they still are then, in their
-// smallest copies: 0 = the same, about 1 = another picture.
+// makes it most like the next one (found in the middle copies: thin lines are lost in the smallest). And how unlike they
+// still are then: 0 = the same, about 1 = another picture.
 fn whole_move(before: &[Grey], after: &[Grey]) -> ([f32; 2], f32) {
-    let smallest = before.len() - 1;
-    let mut moved = jolt(&before[smallest], &after[smallest]);
+    let mut moved = jolt(&before[1], &after[1]);
     let mut unlike = 1.0;
-    for level in (0..before.len()).rev() {
+    for level in [1, 0] {
         let (from, to) = (&before[level], &after[level]);
         let step = if level == 0 { 2 } else { 1 };
         let light = |x: usize, y: usize| from.light[y * from.width + x];
@@ -1511,10 +1522,8 @@ fn whole_move(before: &[Grey], after: &[Grey]) -> ([f32; 2], f32) {
             moved = [moved[0] + (yy * bx - xy * by) / whole, moved[1] + (xx * by - xy * bx) / whole];
         }
         moved = best.1;
-        if level == smallest {
+        if level == 1 {
             unlike = best.0 / contrast.max(0.004); // (less contrast than this is noise)
-        }
-        if level > 0 {
             moved = moved.map(|v| v * 2.0);
         }
     }
@@ -2220,7 +2229,7 @@ pub fn effects(input: &str, output: &str, chosen: &Effects) -> Result<()> {
 // Every frame of a video (or one picture) through a look.
 fn run_look(input: &str, output: &str, look: &Look, letterbox: Option<f64>) -> Result<()> {
     let painter = look.prepare(1.0)?;
-    fx::on_every_frame(input, output, None, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
+    fx::on_every_frame(input, output, None, look.grain > 0.0, |picture, number, _| letterboxed(painter.draw(&picture, number)?, letterbox))?;
     Ok(())
 }
 
@@ -3642,7 +3651,7 @@ fn frames_by_ai(
                     fs::create_dir(folder)?;
                 }
                 let [small, big] = &folders;
-                let first = first_filters(&VideoInfo { vfr: false, ..source.clone() });
+                let first = first_filters(&VideoInfo { vfr: false, hdr: source.hdr && held.timed, ..source.clone() }); // (the copy is SDR)
                 let filters = format!("{},{first}trim=end_frame={}", fps_on_screen(rate), part.reads);
                 let mut read = if frame > 0 { strings!["-noaccurate_seek", "-ss", frame as f64 / rate] } else { vec![] };
                 read.extend(strings!["-i", timed, "-map", "0:v:0", "-vf", filters, file_in(Path::new(small), "%08d.png")]);
