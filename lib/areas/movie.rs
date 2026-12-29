@@ -609,16 +609,16 @@ fn pictures_in(file: &str, stream: &str, between: Option<[f64; 2]>) -> Result<Ve
 }
 
 // The pictures of a video joEdit made, which must hold every frame at its time: an encoder can end well without having
-// written them all.
-fn made_whole(file: &str, count: i64, fps: f64) -> Result<Vec<Pictured>> {
+// written them all. by: who made it, for the error (run_command starts again in software when that is NVIDIA's encoder).
+fn made_whole(file: &str, count: i64, fps: f64, by: &str) -> Result<Vec<Pictured>> {
     let pictures = pictures_in(file, "v:0", None)?;
     if pictures.len() as i64 != count {
-        bail!("The encoder wrote {} of {count} frames. Render again; if it happens again, run: {CLI} doctor", pictures.len());
+        bail!("{by} wrote {} of {count} frames. Render again; if it happens again, run: {CLI} doctor", pictures.len());
     }
     let mut times: Vec<f64> = pictures.iter().map(|picture| picture.time).collect();
     times.sort_by(f64::total_cmp);
     if let Some(n) = (0..times.len()).find(|n| ((times[*n] - times[0]) * fps - *n as f64).abs() > 0.25) {
-        bail!("The encoder wrote frame {} of {count} frames at {}s instead of {}s.", n + 1, num(round(times[n] - times[0])), num(round(n as f64 / fps)));
+        bail!("{by} wrote frame {} of {count} frames at {}s instead of {}s.", n + 1, num(round(times[n] - times[0])), num(round(n as f64 / fps)));
     }
     Ok(pictures)
 }
@@ -670,8 +670,8 @@ fn card_of(file: &str) -> String {
 }
 
 // Put a video into the cache, once it is known to be whole. Its card comes last: without one that fits, it is not cached.
-fn keep(made: &str, file: &str, count: i64, fps: f64) -> Result<()> {
-    made_whole(made, count, fps)?;
+fn keep(made: &str, file: &str, count: i64, ctx: &Ctx) -> Result<()> {
+    made_whole(made, count, ctx.fps, &encoder(false, ctx)[1])?;
     let sha256 = sha256_of(Path::new(made))?;
     move_file(made, file)?;
     write_json_file(card_of(file), &Kept { sha256, seen: None })
@@ -1378,6 +1378,7 @@ struct Ctx {
     shutter: f64,          // how long the shutter is open, as a part of a frame (motion blur of moving layers)
     codec: Codec,
     quality: Option<f64>, // the finished picture's CRF (default: the codec's own)
+    nvenc: bool,          // NVIDIA's encoder makes the picture
     as_given: bool,       // "master": "none": the mix is not made -14 LUFS or limited
     kbps: f64,            // the finished sound's bitrate (AAC, MP3)
     making: Vec<Mutex<()>>, // one for each scene: what it needs made first (a page, a depth map) is made once
@@ -1385,6 +1386,11 @@ struct Ctx {
 
 fn is_footage(scene: &Scene) -> bool {
     scene.video.is_some() || scene.image.is_some()
+}
+
+// Do these frames of the film show any?
+fn has_footage(movie: &Movie, frames: &std::ops::Range<i64>, plan: &Plan) -> bool {
+    plan.scenes(frames).iter().any(|n| is_footage(&movie.scenes[*n]))
 }
 
 // A look from the movie file, with its LUT's path made absolute.
@@ -1437,13 +1443,16 @@ impl Codec {
         })
     }
 
-    // How frames are handed to the encoder.
-    fn packing(self) -> Packing {
-        match self {
-            Codec::H264 | Codec::Hevc => Packing::Yuv420p,
-            Codec::Hevc10 => Packing::Yuv420p10,
-            Codec::ProRes => Packing::Yuv422p10,
-        }
+    // Does NVIDIA's encoder make it? Not a draft (x264 "ultrafast" starts sooner), nor a --quality it has no step for: 0
+    // (lossless), 51, and numbers that are not whole.
+    fn on_nvenc(self, options: &RenderOptions, width: u32, height: u32) -> bool {
+        let name = match self {
+            Codec::H264 => "h264",
+            Codec::Hevc | Codec::Hevc10 => "hevc",
+            Codec::ProRes => return false,
+        };
+        let step = options.quality.is_none_or(|quality| quality.fract() == 0.0 && (1.0..=50.0).contains(&quality));
+        !options.draft && step && nvenc_takes(name, width, height) && has_nvenc(name)
     }
 
     // The file a part and the finished picture are kept in.
@@ -1452,18 +1461,39 @@ impl Codec {
     }
 }
 
+// How frames are handed to the encoder.
+fn packing(ctx: &Ctx) -> Packing {
+    match ctx.codec {
+        Codec::H264 | Codec::Hevc => Packing::Yuv420p,
+        Codec::Hevc10 if ctx.nvenc => Packing::P010,
+        Codec::Hevc10 => Packing::Yuv420p10,
+        Codec::ProRes => Packing::Yuv422p10,
+    }
+}
+
 // The encoder's settings. Every part starts with a whole frame and stands on its own, so parts can be joined as they are.
-// H.264 is x264 "faster" without splitting moving blocks (-partitions): measured on four films, that takes 9 to 14% less
-// of the processor for files 1 to 3% bigger, at the same quality.
+// H.264 is x264 "faster". For footage it does not split moving blocks (-partitions): measured on films of clips, that takes
+// 10 to 16% less of the processor for files 1% bigger, at the same quality. Drawn scenes would lose by it and save nothing.
 // HEVC is x265 "fast" at CRF 22, tagged hvc1 so Apple's players open it. ProRes is 422 HQ, for finishing in another
-// program.
-fn encoder(ctx: &Ctx) -> Vec<String> {
-    let format = ctx.codec.packing().ffmpeg();
+// program. On an NVIDIA card its own encoder makes H.264 and HEVC (see shared's nvenc).
+// footage: are there clips or pictures in the part?
+fn encoder(footage: bool, ctx: &Ctx) -> Vec<String> {
+    let format = packing(ctx).ffmpeg();
     let crf = |normal: &str, draft: &str| if ctx.draft { draft.to_string() } else { ctx.quality.map_or_else(|| normal.to_string(), num) };
     match ctx.codec {
+        Codec::H264 if ctx.nvenc => {
+            let mut args = nvenc("h264", ctx.quality.unwrap_or(js_number(FINAL_CRF)));
+            args.extend(strings!["-pix_fmt", format]);
+            args
+        }
+        Codec::Hevc | Codec::Hevc10 if ctx.nvenc => {
+            let mut args = nvenc("hevc", ctx.quality.unwrap_or(22.0));
+            args.extend(strings!["-pix_fmt", format, "-tag:v", "hvc1"]);
+            args
+        }
         Codec::H264 => {
             let mut args = strings!["-c:v", "libx264", "-preset", if ctx.draft { "ultrafast" } else { FINAL_PRESET }, "-crf", crf(FINAL_CRF, "28"), "-pix_fmt", format];
-            if !ctx.draft {
+            if footage && !ctx.draft {
                 args.extend(strings!["-partitions", "i8x8,i4x4"]);
             }
             args
@@ -1639,37 +1669,41 @@ fn part_key(movie: &Movie, frames: &std::ops::Range<i64>, plan: &Plan, captions:
     let said = if said.iter().all(|shown| shown.as_array().is_some_and(Vec::is_empty)) { Value::Null } else { json!({ "captions": movie.captions, "shown": said }) };
     let recipe = json!({
         "render": render_key(ctx), "frames": frames.end - frames.start, "scenes": scenes, "letterbox": ctx.effects.frame(),
-        "layers": layers, "fx": effects, "captions": said, "encoder": encoder(ctx),
+        "layers": layers, "fx": effects, "captions": said, "encoder": encoder(has_footage(movie, frames, plan), ctx),
     });
     Ok(fingerprint(json_text(&recipe)))
 }
 
 // ---------- Frames through ffmpeg, on threads of their own ----------
 
-// A running ffmpeg with a pipe for frames, and its messages (in a file, not a pipe, so nothing ever waits for it
-// to be closed). Both ends know how many frames there are, so neither waits for a pipe to close either.
+// A running ffmpeg with a pipe for frames, its messages, and what it says about the frames it wrote (both in files, not
+// pipes, so nothing ever waits for them to be closed). Both ends know how many frames there are, so neither waits for a
+// pipe to close either.
 struct Running {
     child: Child,
     messages: Messages,
+    said: Option<Messages>, // when frames go into it
 }
 
 impl Running {
     // Start ffmpeg; feed: frames go into it (else they come out of it).
-    fn start(args: &[String], cwd: Option<&str>, feed: bool) -> Result<Running> {
+    fn start(args: &[String], cwd: Option<&str>, feed: bool) -> Result<(Running, std::fs::File)> {
         let (messages, stderr) = Messages::new()?;
         let mut command = std::process::Command::new(FFMPEG.as_str());
-        command.args(reading_alpha(args)).stderr(stderr);
+        let mut said = None;
         if feed {
-            command.stdin(Stdio::piped()).stdout(Stdio::null());
+            let (file, stdout) = Messages::new()?;
+            command.args(COUNT_FRAMES).stdout(stdout);
+            said = Some(file);
         } else {
-            command.stdin(Stdio::null()).stdout(Stdio::piped());
+            command.stdin(Stdio::null());
         }
+        command.args(reading_alpha(args)).stderr(stderr);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        // Started with shared's spawn_safely (one at a time), so no other program inherits this pipe and keeps it open.
-        let child = spawn_safely(&mut command).with_context(|| format!("Could not start ffmpeg. Run: {CLI} doctor"))?;
-        Ok(Running { child, messages })
+        let (child, pipe) = spawn_with_frames(command, feed).with_context(|| format!("Could not start ffmpeg. Run: {CLI} doctor"))?;
+        Ok((Running { child, messages, said }, pipe))
     }
 
     // Wait for ffmpeg to end; its messages say what went wrong.
@@ -1692,14 +1726,13 @@ impl Running {
 // ffmpeg's messages. Buffers that come back through `spare` are filled again (no new memory per frame). The last frame
 // goes on when ffmpeg has ended well.
 fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, frames: &mpsc::SyncSender<Result<Vec<u8>>>, spare: &mpsc::Receiver<Vec<u8>>) -> Result<(i64, String)> {
-    let mut running = Running::start(args, cwd, false)?;
-    let mut stdout = running.child.stdout.take().context("ffmpeg gave no frames")?;
+    let (running, stdout) = Running::start(args, cwd, false)?;
     let mut last: Option<Vec<u8>> = None;
     let mut came = 0;
     while came < count {
         let mut buffer = spare.try_recv().unwrap_or_else(|_| Vec::with_capacity(bytes));
         buffer.clear();
-        stdout.by_ref().take(bytes as u64).read_to_end(&mut buffer)?;
+        (&stdout).take(bytes as u64).read_to_end(&mut buffer)?;
         if buffer.is_empty() {
             break;
         }
@@ -1722,41 +1755,40 @@ fn read_source(args: &[String], cwd: Option<&str>, bytes: usize, count: i64, fra
     Ok((came, messages.trim().to_string()))
 }
 
-// Encode `count` frames as they arrive; each buffer goes back through `spare` once written.
+// Encode `count` frames as they arrive, and see that all of them are in the file; each buffer goes back through `spare`
+// once written.
 fn write_frames(args: &[String], count: i64, frames: mpsc::Receiver<Vec<u8>>, spare: mpsc::Sender<Vec<u8>>) -> Result<()> {
-    let mut running = Running::start(args, None, true)?;
-    let mut stdin = running.child.stdin.take().context("ffmpeg takes no frames")?;
+    let (mut running, mut stdin) = Running::start(args, None, true)?;
     let mut written = 0;
+    let mut stopped = false;
     for buffer in frames.iter() {
         if stdin.write_all(&buffer).is_err() {
-            drop(stdin);
-            bail!("ffmpeg failed: it stopped after {written} of {count} frames. {}", running.finish()?.trim());
+            stopped = true; // the encoder stopped: its messages say why
+            break;
         }
         written += 1;
         let _ = spare.send(buffer);
     }
     drop(stdin);
-    if written < count {
+    if written < count && !stopped {
         running.stop(); // drawing them failed: the half-made file is not wanted
         bail!("The picture stopped after {written} of {count} frames.");
     }
-    // An encoder can stop early, say why and still end as if all went well (`keep` counts what is in the file).
-    let messages = running.finish()?;
-    if !messages.trim().is_empty() {
-        bail!("ffmpeg failed: {}", messages.trim());
-    }
-    Ok(())
+    let succeeded = running.child.wait()?.success();
+    let said = running.said.as_ref().map(Messages::read).unwrap_or_default();
+    check_encoded(args, succeeded, &said, &running.messages.read(), count as u64)
 }
 
-// ffmpeg's arguments to encode `count` composed frames from its input pipe. cores: how many processor cores it may
-// count on. (Left alone, x264 starts 1.5 threads for each core of the machine, and holds a frame or more for each.)
-fn writer_args(output: &str, count: i64, cores: usize, ctx: &Ctx) -> Vec<String> {
-    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", ctx.codec.packing().ffmpeg()];
+// ffmpeg's arguments to encode `count` composed frames from its input pipe. footage: see `encoder`. cores: how many
+// processor cores it may count on, when other parts are made too. (Left alone, x264 starts 1.5 threads for each core of the
+// machine, and holds a frame or more for each.)
+fn writer_args(output: &str, count: i64, footage: bool, cores: Option<usize>, ctx: &Ctx) -> Vec<String> {
+    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", packing(ctx).ffmpeg()];
     args.extend(strings!["-s", format!("{}x{}", ctx.width, ctx.height), "-r", num(ctx.fps), "-color_range", "tv"]);
     args.extend(strings!["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-i", "-"]);
     let mut rest = strings!["-an"];
-    rest.extend(encoder(ctx));
-    if ctx.codec == Codec::H264 {
+    rest.extend(encoder(footage, ctx));
+    if let Some(cores) = cores.filter(|_| ctx.codec == Codec::H264 && !ctx.nvenc) {
         rest.extend(strings!["-threads", (cores * 3 / 2).clamp(2, 16)]);
     }
     // Lengths in the file are exact: in ffmpeg's milliseconds, the parts of a film with many would drift.
@@ -1922,13 +1954,15 @@ impl Footage {
         let (file, stream, from, reads, speed, fps) = (play.file.to_string(), stream.index.to_string(), play.from, play.reads, play.speed, ctx.fps);
         threads.spawn(move || {
             // The scene's last frame before the clip is over: the last picture it has in the seconds it plays begins there or
-            // earlier. (Played faster, that picture can be over before a frame would show it.)
-            let last_frame = || -> Result<i64> {
+            // earlier. (Played faster, that picture can be over before a frame would show it.) without: so many pictures at
+            // the end do not count.
+            let last_frame = |without: usize| -> Result<i64> {
                 // (ffmpeg takes a picture that starts a little late in some files, MPEG-TS for one, as their start.)
                 let start = (file_start + from).max(if late > from { 0.0 } else { stream_start });
-                let pictures = pictures_in(&file, &stream, Some([round_to(start.max(0.0), 4), round_to(start + reads + 1.0, 4)]))?;
+                let mut pictures = pictures_in(&file, &stream, Some([round_to(start.max(0.0), 4), round_to(start + reads + 1.0, 4)]))?;
+                pictures.sort_by(|a, b| b.time.total_cmp(&a.time));
                 let shown = |time: f64| ((time / speed - 0.001) * fps - 0.01).ceil() as i64; // as fps_on_screen counts
-                let last = pictures.iter().filter(|picture| picture.time - start < reads - 0.0005).max_by(|a, b| a.time.total_cmp(&b.time));
+                let last = pictures.iter().filter(|picture| picture.time - start < reads - 0.0005).nth(without);
                 Ok(last.map_or(0, |last| match last.time - start {
                     begins if last.long > 0.0 => shown(begins).min(shown(begins + last.long) - 1),
                     begins => shown(begins),
@@ -1936,7 +1970,7 @@ impl Footage {
             };
             let read = || -> Result<()> {
                 // A clip that is over before `skip` still has a last frame to hold.
-                let first = if skip > 0 { skip.min(last_frame()?) } else { 0 };
+                let first = if skip > 0 { skip.min(last_frame(0)?) } else { 0 };
                 if first > 0 {
                     filters.push(format!("trim=start_frame={first}"));
                 }
@@ -1951,9 +1985,10 @@ impl Footage {
                     return Ok(());
                 }
                 // Fewer is right when the clip is over (its last frame is held then). It is wrong when the file has more,
-                // and when it is cut off: ffmpeg says so, and the file was meant to be longer.
+                // and when it is cut off: ffmpeg says so, and the file was meant to be longer. (One damaged picture at the very
+                // end, which ffmpeg tells about too, is no reason to refuse a clip: the one before it is held.)
                 let seconds = |frames: i64| frames as f64 / fps * speed;
-                let (read, mut wanted) = (seconds(first + came), seconds(last_frame()? + 1));
+                let (read, mut wanted) = (seconds(first + came), seconds(last_frame(usize::from(!messages.is_empty()))? + 1));
                 if !messages.is_empty() && read + 0.25 < stated.min(reads) {
                     wanted = wanted.max(stated.min(reads));
                 }
@@ -2396,6 +2431,7 @@ impl Drawer {
                 on_screen: true,
                 width: Some(frame_width as u32),
                 height: Some(frame_height as u32),
+                whole: true,
                 ..Default::default()
             };
             drawer.natural = (frame_width, frame_height);
@@ -2790,7 +2826,7 @@ fn render_part(movie: &Movie, n: usize, plan: &Plan, words: &CaptionWords, write
     std::thread::scope(|threads| {
         let encoder = threads.spawn(move || write_frames(writer, count, to_encode, spare_out));
         let drawn = (|| -> Result<()> {
-            let mut reader = Reader::new(ctx.width, ctx.height, &Format::video(ctx.codec.packing(), Colour::VIDEO), ahead)?;
+            let mut reader = Reader::new(ctx.width, ctx.height, &Format::video(packing(ctx), Colour::VIDEO), ahead)?;
             let film_length = plan.total as f64 / ctx.fps;
             let mut stages: HashMap<usize, Stage> = HashMap::new();
             let mut crossings: HashMap<usize, Crossing> = HashMap::new();
@@ -2912,10 +2948,12 @@ fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &Cap
                     // Encoded under a temporary name first, so an interrupted render leaves no broken file in the cache.
                     let partial = ctx.temp_file(&format!("part-{n}.{}", ctx.codec.extension()));
                     // The last ones have more of the processor to themselves.
-                    let share = cores / at_once.min(wanted.len() - turn);
-                    let frames = plan.part(*n).count() as i64;
-                    let writer = writer_args(&partial, frames, share, ctx);
-                    let made = render_part(movie, *n, plan, words, &writer, ahead, ctx).and_then(|()| keep(&partial, file, frames, ctx.fps));
+                    let share = (wanted.len() > 1).then(|| cores / at_once.min(wanted.len() - turn));
+                    let frames = plan.part(*n);
+                    let footage = has_footage(movie, &frames, plan);
+                    let frames = frames.count() as i64;
+                    let writer = writer_args(&partial, frames, footage, share, ctx);
+                    let made = render_part(movie, *n, plan, words, &writer, ahead, ctx).and_then(|()| keep(&partial, file, frames, ctx));
                     if let Err(error) = made {
                         // The first scene that failed is the one to tell about.
                         let mut trouble = trouble.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2936,15 +2974,18 @@ fn render_parts(movie: &Movie, plan: &Plan, keys: &[Option<String>], words: &Cap
     Ok((files.into_iter().flatten().collect(), cached))
 }
 
-// The parts one after another in one file, copied as they are.
-fn join_parts(files: &[String], output: &str, ctx: &Ctx) -> Result<()> {
+// The parts one after another in one file, copied as they are: `frames` frames together.
+fn join_parts(files: &[String], output: &str, frames: i64, ctx: &Ctx) -> Result<()> {
     if let [only] = files {
         fs::copy(only, output)?;
         return Ok(());
     }
     let list = ctx.temp_file("parts.txt");
     fs::write(&list, files.iter().map(|file| concat_line(file)).collect::<Vec<_>>().join("\n"))?;
-    ffmpeg(&strings!["-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output])
+    let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
+    args.extend(strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-map", "0:v", "-c", "copy", output]);
+    let said = run("ffmpeg", &args)?;
+    check_encoded(&args, true, &said, "", frames as u64)
 }
 
 // ---------- Joining, sound and finishing ----------
@@ -3497,7 +3538,7 @@ fn finish_film(picture: &str, sound: &str, output: &str, count: i64, ctx: &Ctx) 
             }
             Ok(card.seen.unwrap_or_default())
         });
-        let made = mux(picture, sound, output, count as f64 / ctx.fps, ctx).and_then(|()| made_whole(output, count, ctx.fps));
+        let made = mux(picture, sound, output, count as f64 / ctx.fps, ctx).and_then(|()| made_whole(output, count, ctx.fps, "ffmpeg"));
         if made.is_err() {
             let _ = fs::remove_file(output); // half a film is none
         }
@@ -3678,6 +3719,7 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
             shutter: movie.motion_blur.unwrap_or(0.5),
             codec,
             quality: options.quality,
+            nvenc: !sound_only && codec.on_nvenc(options, width, height),
             as_given: movie.master.as_deref() == Some("none"),
             kbps: options.audio_bitrate.unwrap_or(192.0),
             making: movie.scenes.iter().map(|_| Mutex::new(())).collect(),
@@ -3782,8 +3824,8 @@ pub fn render_movie(file: &str, output: &str, options: &RenderOptions) -> Result
                 let (parts, cached) = render_parts(movie, &plan, &keys, &words, ctx)?;
                 job_progress("movie: finishing the picture");
                 let partial = ctx.temp_file(&format!("picture.{}", codec.extension()));
-                join_parts(&parts, &partial, ctx)?;
-                keep(&partial, &picture_file, plan.total, fps)?;
+                join_parts(&parts, &partial, plan.total, ctx)?;
+                keep(&partial, &picture_file, plan.total, ctx)?;
                 Ok(cached)
             })();
             let sounds = sounds.join().unwrap_or_else(|_| Err(anyhow!("Making the sound failed.")));

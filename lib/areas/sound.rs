@@ -76,6 +76,7 @@ pub fn decode(input: &str, from: f64, to: Option<f64>) -> Result<Channels> {
     if !status.success() {
         bail!("ffmpeg failed: {}", messages.read().trim());
     }
+    note_damage(&args, &messages.read());
     Ok(vec![left, right])
 }
 
