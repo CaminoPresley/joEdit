@@ -524,8 +524,10 @@ pub fn frame(input: &str, output: &str, time: f64) -> Result<()> {
     if time < 0.0 || time > duration + 0.001 {
         bail!("--time {time} is outside the video (0 to {}s).", round(duration));
     }
-    // JPEG wants full-range colours; PNG and the rest take the picture as it is.
-    let filters = if has_extension(output, &["jpg", "jpeg"]) { "scale=out_range=pc,format=yuvj420p" } else { "" };
+    // JPEG wants full-range colours; for PNG and the rest they are computed exactly, like read_frames does (ffmpeg's quick
+    // way is up to 5 steps of 255 off on Intel and AMD processors). Not with bicublin: from 10-bit 4:2:0 to the 16-bit
+    // PNG it leads to, ffmpeg makes wrong colours with it.
+    let filters = if has_extension(output, &["jpg", "jpeg"]) { "scale=out_range=pc,format=yuvj420p" } else { "scale=flags=bicubic+accurate_rnd+full_chroma_int" };
     let chain = picture_chain(&source, filters, output);
     let _ = fs::remove_file(output); // so a missing frame is noticed below
     let frame_length = 1.0 / if source.fps > 0.0 { source.fps } else { 30.0 };
@@ -535,7 +537,12 @@ pub fn frame(input: &str, output: &str, time: f64) -> Result<()> {
         // The last frame: decode the last second and keep overwriting the picture, so the final one stays.
         ffmpeg(&strings!["-ss", (end - 1.0).max(0.0), "-i", input, "-map", "0:v:0", "-vf", chain, "-update", "1", output])?;
     } else {
-        ffmpeg(&strings!["-ss", time, "-i", input, "-map", "0:v:0", "-vf", chain, "-frames:v", "1", "-update", "1", output])?;
+        let mut args = strings!["-ss", time, "-i", input, "-map", "0:v:0", "-vf", chain, "-frames:v", "1", "-update", "1"];
+        if has_extension(output, &["png"]) {
+            args.extend(strings!["-compression_level", "1"]); // the command takes half the time, the file is 20% bigger
+        }
+        args.push(output.to_string());
+        ffmpeg(&args)?;
     }
     if fs::metadata(output).map(|m| m.len()).unwrap_or(0) == 0 {
         bail!("There is no frame at --time {time} (the picture ends earlier). Try a smaller --time.");
@@ -2365,6 +2372,7 @@ pub fn generate(output: &str, options: &GenerateVideo) -> Result<Answer> {
             make_sound(&sound, sound_words, seconds, options.seed)?;
         }
         let result = run_pack("videogen", &args)?;
+        result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).for_each(warn);
         let number = |name: &str| result[name].as_f64().unwrap_or(0.0);
         let (rendered_width, rendered_height, fps) = (number("width"), number("height"), number("fps"));
         let mut clip = file_in(folder, "raw.mp4");

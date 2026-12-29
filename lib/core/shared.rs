@@ -1766,14 +1766,20 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     if let Some(f) = on_screen {
         filters.push(fps_on_screen(f));
     }
-    // HDR video is tone-mapped to SDR first, like every joEdit output (see bt709), and colors a video does not explain are
-    // read like players do.
-    let front = front_filter(video);
-    if options.graph.is_none() {
-        filters.extend(front.clone());
-    }
     if let Some(f) = options.fps.filter(|_| on_screen.is_none()) {
         filters.push(format!("fps={f}"));
+    }
+    // HDR video is tone-mapped to SDR, like every joEdit output (see bt709), and colors a video does not explain are read
+    // like players do: before the frames are shrunk, since small lights and leaves get darker when HDR light is averaged.
+    // Only 4K read at half its size or smaller is halved first, with all its colour: a third of the time, looks the same.
+    let front = front_filter(video);
+    let far_smaller = video.width * video.height > 1920 * 1200 && width * 2 <= video.width && height * 2 <= video.height;
+    if options.graph.is_none() {
+        if video.is_hdr() && far_smaller {
+            filters.push(format!("scale=iw/2:ih/2:flags=bicubic+accurate_rnd,format=yuv444p10,{}", HDR_TO_SDR.replace("yuv420p", "yuv444p")));
+        } else {
+            filters.extend(front.clone());
+        }
     }
     filters.push(scale);
     filters.push(if options.yuv { "format=yuv420p" } else { "format=rgba" }.to_string());
@@ -3640,6 +3646,29 @@ pub fn kill_tree(pid: u32) -> bool {
     end_tree(pid, true)
 }
 
+/// A running program: its id, its parent's, and when it started (seconds).
+pub struct Program {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub started: u64,
+}
+
+/// This program and all it started, parents first. Windows keeps a parent's id after the parent has ended, and gives the
+/// id to another program soon: one that started before its "parent" is a stranger's.
+pub fn with_descendants(root: u32, programs: &[Program]) -> Vec<u32> {
+    let started = |id: u32| programs.iter().find(|p| p.id == id).map_or(0, |p| p.started);
+    let mut tree = vec![root];
+    let mut at = 0;
+    while at < tree.len() {
+        let (parent, since) = (tree[at], started(tree[at]));
+        let children = programs.iter().filter(|p| p.parent == Some(parent) && p.started >= since && !tree.contains(&p.id));
+        let children: Vec<u32> = children.map(|p| p.id).collect();
+        tree.extend(children);
+        at += 1;
+    }
+    tree
+}
+
 // with_root: false leaves the program itself running (it is this one, about to stop).
 fn end_tree(pid: u32, with_root: bool) -> bool {
     if pid == 0 {
@@ -3652,13 +3681,9 @@ fn end_tree(pid: u32, with_root: bool) -> bool {
         return false;
     }
     // The program and its descendants (Linux lists a program's threads too: those are the program itself).
-    let mut tree = vec![root];
-    let mut at = 0;
-    while at < tree.len() {
-        let parent = tree[at];
-        tree.extend(system.processes().iter().filter(|(_, p)| p.parent() == Some(parent) && p.thread_kind().is_none()).map(|(child, _)| *child));
-        at += 1;
-    }
+    let programs = system.processes().iter().filter(|(_, p)| p.thread_kind().is_none());
+    let programs: Vec<Program> = programs.map(|(id, p)| Program { id: id.as_u32(), parent: p.parent().map(|q| q.as_u32()), started: p.start_time() }).collect();
+    let tree: Vec<sysinfo::Pid> = with_descendants(pid, &programs).into_iter().map(sysinfo::Pid::from_u32).collect();
     // Pack workers (and the uv that started them) are spared, with everything below them.
     let workers = worker_pids();
     let spared = |p: &sysinfo::Pid| {
@@ -4025,7 +4050,8 @@ pub fn install_pack(name: &str, extra: &str) -> Result<Answer> {
     let project = path_string(&folder);
     let script = path_string(folder.join("run.py"));
     // Progress is shown on stderr so the person waiting can see something is happening.
-    let steps: [Vec<String>; 2] = [strings!["sync", "--project", project], strings!["run", "--project", project, "--no-sync", "python", script, "--download"]];
+    // (Python's libraries are compiled here, 10 to 25 s: else the pack's first start does it, half a minute longer.)
+    let steps: [Vec<String>; 2] = [strings!["sync", "--project", project, "--compile-bytecode"], strings!["run", "--project", project, "--no-sync", "python", script, "--download"]];
     for step in steps {
         let mut uv = Process::new("uv");
         uv.args(&step).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
@@ -4632,7 +4658,8 @@ pub fn forget_models() {
 /// The model files that run on the GPU: the ones that measured faster there with the same output (M5 Pro, ONNX Runtime
 /// 1.31 with its WebGPU plug-in 0.5.0; milliseconds per run on the CPU and on the GPU), and on an RTX 4060. Not here,
 /// also measured: vision and sounds (about 1.4x, but slower than the CPU when the GPU is busy), faces (no faster), stems
-/// (1.3x, but it needs 8 GB) and cutout (the plug-in cannot run it).
+/// (1.3x, but it needs 8 GB) and cutout (the plug-in could not run the published file; with joEdit's own steps an RTX 4060 is
+/// no faster than its processor, and takes 14 s the first time).
 const GPU_MODELS: &[(&str, &str)] = &[
     ("depth", "onnx/model.onnx"),            // 127 → 59
     ("objects", "onnx/model.onnx"),          // 42 → 21
@@ -4650,7 +4677,7 @@ pub fn onnx_builder(environment: &ort::environment::Environment) -> Result<ort::
 }
 
 /// What an NVIDIA card runs on top of that (RTX 4060 beside a 6-core Ryzen 5; whole commands, seconds on the CPU and on
-/// the GPU). Text models, faces and cutout are slower there or cannot run.
+/// the GPU). Text models and faces are slower there.
 const NVIDIA_GPU_MODELS: &[(&str, &str)] = &[
     ("vision", "onnx/vision_model.onnx"),    // 100 pictures: 14.4 → 4.4
     ("sounds", "onnx/audio_model.onnx"),     // 4.0 → 3.8, with a third of the processor's work

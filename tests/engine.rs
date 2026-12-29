@@ -252,7 +252,9 @@ fn big_video() -> String {
     if !std::path::Path::new(&video).exists() {
         let made = file(&format!("big-{:?}.mp4", std::thread::current().id()));
         run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3", "-f", "lavfi", "-i", "sine=d=3", "-pix_fmt", "yuv420p", &made]);
-        fs::rename(&made, &video).unwrap();
+        // (Windows refuses when another test made it first and is reading it.)
+        let placed = fs::rename(&made, &video);
+        assert!(placed.is_ok() || std::path::Path::new(&video).exists(), "{placed:?}");
     }
     video
 }
@@ -870,11 +872,15 @@ fn hdr_video_is_tone_mapped_to_the_sdr_colors_everywhere() {
         let probed = probe(&hdr).unwrap();
         assert!(probed.video().unwrap().is_hdr(), "{transfer}");
         // Frames for effects and AI come back near the SDR colors (not grey and flat).
-        let frame = read_frames(&hdr, &FrameOptions { count: Some(1), ..Default::default() }).unwrap().next().unwrap().unwrap();
-        for (k, colour) in colours.iter().enumerate() {
-            let at = (32 * 256 + k * 64 + 32) * 4;
-            let got = &frame.pixels[at..at + 3];
-            assert!(got.iter().zip(colour).all(|(v, c)| (i32::from(*v) - i32::from(*c)).abs() <= 24), "{transfer} bar {k}: {colour:?} came back as {got:?}");
+        // Read small, they are shrunk before they are tone-mapped: the same colors.
+        for width in [256, 64] {
+            let frame = read_frames(&hdr, &FrameOptions { count: Some(1), width: Some(width), ..Default::default() }).unwrap().next().unwrap().unwrap();
+            for (k, colour) in colours.iter().enumerate() {
+                let bar = width as usize / 4;
+                let at = (bar / 2 * width as usize + k * bar + bar / 2) * 4;
+                let got = &frame.pixels[at..at + 3];
+                assert!(got.iter().zip(colour).all(|(v, c)| (i32::from(*v) - i32::from(*c)).abs() <= 24), "{transfer} bar {k}, {width} wide: {colour:?} came back as {got:?}");
+            }
         }
         // A plain edit writes SDR BT.709 8-bit 4:2:0, with all tags agreeing, and the same colors.
         let trimmed = file(&format!("hdr-{transfer}-trim.mp4"));
@@ -910,6 +916,30 @@ fn hdr_video_is_tone_mapped_to_the_sdr_colors_everywhere() {
             }
         }
     }
+}
+
+#[test]
+fn small_bright_detail_in_hdr_keeps_its_light_when_it_is_read_small() {
+    let pq = |name: &str, size: &str, light: &str| {
+        let video = file(name);
+        let source = format!("nullsrc=s={size},format=yuv420p10le,geq=lum='{light}':cb=512:cr=512,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv");
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &source, "-c:v", "ffv1", "-color_trc", "smpte2084", "-color_primaries", "bt2020", "-colorspace", "bt2020nc", &video]);
+        video
+    };
+    let brightness = |pixels: &[u8]| pixels.chunks(4).map(|p| f64::from(p[1])).sum::<f64>() / (pixels.len() / 4) as f64;
+    // One second of fine bright stripes, then one of plain grey, with the same average of what is stored.
+    let stripes = pq("pq-stripes.mkv", "1920x1080:r=8:d=2", "if(lt(N,8),64+448*mod(X,2),288)");
+    let read: Vec<_> = read_frames(&stripes, &FrameOptions { width: Some(320), ..Default::default() }).unwrap().map(|f| brightness(&f.unwrap().pixels)).collect();
+    assert!((read[0] - 95.0).abs() < 3.0 && (read[15] - 55.0).abs() < 3.0, "{read:?}");
+    let scenes = ok(&["look", "scenes", &stripes]);
+    assert!(scenes.contains("\"cuts\":[1]"), "the cut at 1 s is not found: {scenes}");
+    // 4K is halved before it is tone-mapped, which small lights in the dark survive.
+    let lights = pq("pq-lights.mkv", "3840x2160:r=1:d=1", "if(lt(mod(X,16),4)*lt(mod(Y,16),4),800,200)");
+    let small = read_frames(&lights, &FrameOptions { width: Some(480), count: Some(1), ..Default::default() }).unwrap().next().unwrap().unwrap();
+    let filters = format!("{HDR_TO_SDR},scale=480:270:flags=bicubic+accurate_rnd+full_chroma_int,format=rgba");
+    let right = Command::new(FFMPEG.as_str()).args(["-v", "error", "-i", &lights, "-frames:v", "1", "-vf", &filters, "-f", "rawvideo", "-"]).output().unwrap().stdout;
+    assert_eq!(small.pixels.len(), right.len());
+    assert!((brightness(&small.pixels) - brightness(&right)).abs() < 2.0, "{} instead of {}", brightness(&small.pixels), brightness(&right));
 }
 
 #[test]
