@@ -37,7 +37,7 @@ blur-faces <in> <out> [--every 0.2] [--strength 1] [--pad 0.3] [--min 0.6]   fol
 reframe <in> <out> --aspect 9:16|1:1|4:5|16:9 [--x 0..1] [--y 0..1] [--width 1080]   crop to a new shape; --x 0 = keep left, 1 = keep right
 reframe <in> <out> --aspect 9:16 --follow [--smooth 2] [--every 0.5] [--width 1080]   the crop follows the main subject as it moves
 pip <main> <small> <out> [--corner bottom-right] [--size 0.3]   picture-in-picture (sound from main)
-interpolate <in> <out> [--fps 60] [--method auto|ai|motion]   invents in-between frames: smoother motion (for slow motion, `speed --smooth`)
+interpolate <in> <out> [--fps 60] [--method auto|ai|motion]   invents in-between frames: smoother motion (for slow motion, see speed)
 upscale <in> <out> [--scale 2|3|4] [--width 1920] [--style photo|art|fast]   bigger, with AI-restored detail
 generate <out.mp4> --prompt "..." [--image first.png] [--end-image last.png] [--seconds 5] [--width 1280] [--height 720] [--seed N] [--model auto|wan-14b|wan-5b] [--sound] [--draft]
          [--upscale sharp|photo|art|fast|none] [--memory auto|full|gpu|offload|small]    AI video clip, from words or from a still
