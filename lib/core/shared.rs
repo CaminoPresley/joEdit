@@ -469,9 +469,9 @@ static NVENC_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// True when NVIDIA's encoder makes this codec ("h264" or "hevc") on this computer: its driver is there and has encoded
 /// a small test video (tried once, and remembered in .models/nvenc.json until the driver changes).
-/// JOEDIT_CPU_VIDEO=1 leaves all encoding and decoding to the processor.
+/// JOEDIT_VIDEO_CPU=1 leaves all encoding and decoding to the processor.
 pub fn has_nvenc(codec: &str) -> bool {
-    static CPU_ONLY: LazyLock<bool> = LazyLock::new(|| std::env::var("JOEDIT_CPU_VIDEO").is_ok_and(|v| !v.is_empty()));
+    static CPU_ONLY: LazyLock<bool> = LazyLock::new(|| std::env::var("JOEDIT_VIDEO_CPU").is_ok_and(|v| !v.is_empty()));
     static READY: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
     if *CPU_ONLY || NVENC_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return false;

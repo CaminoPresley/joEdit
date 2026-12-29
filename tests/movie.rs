@@ -842,7 +842,7 @@ fn every_frame_keeps_its_time_where_parts_join() {
     let movie = write(&dir, "times.json", &film);
     for (codec, on_processor) in [("h264", ""), ("h264", "1"), ("hevc", "")] {
         let output = at(&dir, &format!("times-{codec}{on_processor}.mp4"));
-        let run = cli_with(&["movie", "render", &movie, &output, "--codec", codec], &[("JOEDIT_CPU_VIDEO", on_processor)]);
+        let run = cli_with(&["movie", "render", &movie, &output, "--codec", codec], &[("JOEDIT_VIDEO_CPU", on_processor)]);
         assert_eq!(run.code, 0, "{}", run.stderr);
         let packets = std::process::Command::new(joedit::core::shared::FFPROBE.as_str()).args(["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts_time", "-of", "csv=p=0", &output]).output().unwrap();
         let mut times: Vec<f64> = String::from_utf8_lossy(&packets.stdout).lines().filter_map(|line| line.trim_end_matches(',').parse().ok()).collect();
@@ -866,7 +866,7 @@ fn footage_looks_the_same_whichever_chip_decodes_it() {
         let movie = write(&dir, &format!("{name}.json"), &json!({ "size": "640x360", "fps": 24, "scenes": [{ "video": format!("{name}.mp4") }] }));
         let made = ["", "1"].map(|on_processor| {
             let output = at(&dir, &format!("{name}-made{on_processor}.mp4"));
-            let run = cli_with(&["movie", "render", &movie, &output], &[("JOEDIT_CPU_VIDEO", on_processor)]);
+            let run = cli_with(&["movie", "render", &movie, &output], &[("JOEDIT_VIDEO_CPU", on_processor)]);
             assert_eq!(run.code, 0, "{}", run.stderr);
             output
         });
@@ -893,7 +893,7 @@ fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
     // The names joEdit 4.0 (CACHE_VERSION 11) gives this movie's cached parts and picture (a final and a draft), encoded
     // by the processor: a part made by NVIDIA's encoder has a name of its own.
     for args in [&["movie", "render", &movie, &at(&dir, "keys.mp4")][..], &["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]] {
-        let run = cli_with(args, &[("JOEDIT_CPU_VIDEO", "1")]);
+        let run = cli_with(args, &[("JOEDIT_VIDEO_CPU", "1")]);
         assert_eq!(run.code, 0, "{}", run.stderr);
     }
     for name in ["part-e72dc6fe48236163.mp4", "part-4680fbda5b016544.mp4", "picture-9f1f4f0e18d16337.mp4", "part-4af826e0debd878b.mp4", "part-79f577532c9795b3.mp4", "picture-49da23c1cbfc6432.mp4"] {
