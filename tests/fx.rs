@@ -362,8 +362,9 @@ fn likeness(source: &str, before: &str, made: &str, format: &str) -> [f64; 3] {
 
 #[test]
 fn an_effect_that_changes_nothing_gives_the_colours_back() {
-    // Cards that are hard on the colour of 4:2:0 frames, and footage-like noise, changed by nothing (--amount 0). The limits
-    // are what joEdit 4.0 made of the same clips, which gathered a colour from the same 2x2 pixels it had spread it over.
+    // Cards that are hard on the colour of 4:2:0 frames, and footage-like noise, changed by nothing (--amount 0). They
+    // have to come back like x264 alone gives them back on this computer: at most this many dB less in brightness and in the
+    // colours, which is nowhere more than joEdit 4.0 lost.
     let card = "testsrc2=s=640x360:r=24:d=1,format=gbrp";
     let lines = "color=black:s=640x360:r=24:d=1,format=gbrp,geq=r='if(lt(mod(X+Y,5),2),230,40)':g='if(lt(mod(X+Y,5),2),60,120)':b='if(lt(mod(X+Y,5),2),40,230)'";
     let ramps = "color=black:s=640x360:r=24:d=1,format=gbrp,geq=r='X*255/W':g='Y*255/H':b='255-X*255/W'";
@@ -374,23 +375,23 @@ fn an_effect_that_changes_nothing_gives_the_colours_back() {
     ok(&["graphics", "title", &words, "--text", "Red words on blue", "--subtitle", "and some smaller ones below them", "--color", "#FF3020", "--width", "640", "--height", "360", "--transparent"]);
     let text = format!("color=0x1040A0:s=640x360:r=24:d=1,format=gbrp[blue];movie='{}'[words];[blue][words]overlay=format=gbrp", words.replace('\\', "/").replace(':', "\\:"));
     let clips = [
-        ("card", card, "yuv420p", [44.7, 41.4, 42.1]),
-        ("card-10", card, "yuv420p10le", [42.9, 40.0, 39.2]),
-        ("lines", lines, "yuv420p", [46.6, 32.2, 28.6]),
-        ("lines-10", lines, "yuv420p10le", [40.6, 28.1, 25.3]),
-        ("text", &text, "yuv420p", [57.3, 52.4, 49.7]),
-        ("text-10", &text, "yuv420p10le", [41.1, 50.3, 47.3]),
-        ("ramps", ramps, "yuv420p", [52.7, 53.9, 53.9]),
-        ("ramps-10", ramps, "yuv420p10le", [43.9, 54.8, 54.1]),
-        ("stripes", stripes, "yuv420p", [46.6, 49.4, 50.9]),
-        ("plasma", plasma, "yuv420p", [39.7, 39.5, 39.4]),
-        ("plasma-10", plasma, "yuv420p10le", [38.6, 38.5, 38.4]),
-        ("card-444", card, "yuv444p10le", [48.0, 43.3, 41.3]),
-        ("lines-444", lines, "yuv444p10le", [45.9, 38.2, 35.6]),
-        ("lines-hdr", lines, "hdr", [49.0, 46.5, 46.2]),
+        ("card", card, "yuv420p", [5.0, 5.0]),
+        ("card-10", card, "yuv420p10le", [4.5, 4.5]),
+        ("lines", lines, "yuv420p", [0.5, 1.0]),
+        ("lines-10", lines, "yuv420p10le", [0.5, 1.0]),
+        ("text", &text, "yuv420p", [0.5, 1.0]),
+        ("text-10", &text, "yuv420p10le", [2.0, 1.0]),
+        ("ramps", ramps, "yuv420p", [0.5, 0.7]),
+        ("ramps-10", ramps, "yuv420p10le", [0.5, 1.0]),
+        ("stripes", stripes, "yuv420p", [0.5, 0.5]),
+        ("plasma", plasma, "yuv420p", [0.5, 1.0]),
+        ("plasma-10", plasma, "yuv420p10le", [0.5, 1.0]),
+        ("card-444", card, "yuv444p10le", [1.5, 1.0]),
+        ("lines-444", lines, "yuv444p10le", [0.9, 2.4]),
+        ("lines-hdr", lines, "hdr", [0.5, 1.0]),
     ];
     let mut worse = Vec::new();
-    for (name, source, format, least) in clips {
+    for (name, source, format, [brightness, colour]) in clips {
         let (clip, made, joined) = (file(&format!("same-{name}.{}", if format == "hdr" { "mp4" } else { "mkv" })), file(&format!("same-{name}-fx.mp4")), file(&format!("same-{name}-joined.mp4")));
         let (to_yuv, tags) = if format == "hdr" {
             ("scale=out_color_matrix=bt709:out_range=tv,format=yuv444p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt2020:t=smpte2084:m=bt2020nc:r=tv:npl=203,format=yuv420p10le".to_string(), ["bt2020nc", "bt2020", "smpte2084"])
@@ -404,13 +405,18 @@ fn an_effect_that_changes_nothing_gives_the_colours_back() {
         ]].concat());
         let before = if format == "hdr" { format!("{},", joedit::core::shared::HDR_TO_SDR) } else { "scale=flags=area+accurate_rnd,".to_string() };
         let seen = if format == "yuv420p10le" { format } else { "yuv420p" };
+        // (x264 for both, whatever video hardware there is.)
+        let plain = file(&format!("same-{name}-plain.mp4"));
+        let written = joedit::core::shared::video_encoder(&plain, false, false);
+        let written: Vec<&str> = written.iter().map(String::as_str).collect();
+        run_ffmpeg(&[&["-loglevel", "error", "-y", "-i", &clip, "-vf", &format!("{before}format=yuv420p")][..], &written, &["-x264-params", "colorprim=bt709:transfer=bt709", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", &plain]].concat());
+        let alone = likeness(&clip, &before, &plain, seen);
         let mut check = |what: &str, args: &[&str], made: &str| {
-            // (x264 everywhere, so the numbers are the same on every computer.)
             let run = cli_with(args, &[("JOEDIT_VIDEO_CPU", "1")]);
             assert_eq!(run.code, 0, "{name}: {}", run.stderr);
             let like = likeness(&clip, &before, made, seen);
-            if like.iter().zip(least).any(|(like, least)| *like < least - 0.5) {
-                worse.push(format!("{name}, {what}: {like:.1?} dB, not {least:?}"));
+            if like.iter().zip(alone).zip([brightness, colour, colour]).any(|((like, alone), loss)| *like < alone - loss) {
+                worse.push(format!("{name}, {what}: {like:.1?} dB, x264 alone {alone:.1?}"));
             }
         };
         if has_gpu() {
@@ -421,5 +427,36 @@ fn an_effect_that_changes_nothing_gives_the_colours_back() {
         // Frames that go out of a video and into another as RGBA.
         check("fx transition", &["fx", "transition", &clip, &clip, &joined, "--name", "fade", "--duration", "0.1"], &joined);
     }
-    assert!(worse.is_empty(), "less like the source than 4.0 made them:\n{}", worse.join("\n"));
+    assert!(worse.is_empty(), "less like the source than x264 alone makes them:\n{}", worse.join("\n"));
+}
+
+#[test]
+fn strong_colours_stay_what_they_are_when_a_video_is_edited_twice() {
+    if !has_gpu() {
+        return skip("no graphics chip");
+    }
+    // A look makes them stronger than RGB can hold. What it cannot hold is cut off, not kept in the file, where the next edit
+    // would bring it out again. (What joEdit 4.0 made of them: after the look as YUV, after both as RGB.)
+    let mean = |video: &str, format: &str| -> Vec<f64> {
+        let run = std::process::Command::new(joedit::core::shared::FFMPEG.as_str())
+            .args(["-v", "error", "-ss", "0.5", "-i", video, "-frames:v", "1", "-vf", &format!("scale=16:16:in_color_matrix=bt709:flags=area+accurate_rnd,format={format}"), "-f", "rawvideo", "-"]).output().unwrap();
+        run.stdout.chunks(256).map(|plane| plane.iter().map(|value| f64::from(*value)).sum::<f64>() / plane.len() as f64).collect()
+    };
+    for (name, look, both) in [
+        ("red", [68.0, 105.0, 237.0], [188.0, 4.0, 7.0]),
+        ("lime", [174.0, 47.0, 27.0], [2.0, 187.0, 6.0]),
+        ("blue", [37.0, 237.0, 117.0], [2.0, 3.0, 187.0]),
+        ("yellow", [220.0, 21.0, 138.0], [187.0, 188.0, 6.0]),
+    ] {
+        let [clip, hot, cold] = ["", "-hot", "-cold"].map(|step| file(&format!("strong-{name}{step}.mp4")));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color={name}:s=640x360:r=24:d=1,format=rgb24,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"),
+            "-c:v", "libx264", "-crf", "0", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", &clip]);
+        ok(&["video", "grade", &clip, &hot, "--look", "teal-orange"]);
+        ok(&["fx", "apply", &hot, &cold, "--effect", "grade", "--set", "exposure=-1"]);
+        for (step, got, expected) in [("the look", mean(&hot, "yuv444p"), look), ("both", mean(&cold, "gbrp"), both)] {
+            // (ffmpeg's RGB planes are green, blue, red.)
+            let got = if step == "both" { vec![got[2], got[0], got[1]] } else { got };
+            assert!(got.iter().zip(expected).all(|(got, expected)| (got - expected).abs() <= 3.0), "{name} after {step}: {got:.0?}, not {expected:?}");
+        }
+    }
 }

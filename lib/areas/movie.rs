@@ -495,7 +495,7 @@ const LAYER_KEYS: &[&str] = &[
 const KEY_VALUES: &[&str] = &["x", "y", "width", "scale", "rotate", "opacity", "amount"];
 const FX_KEYS: &[&str] = &["effect", "set", "amount", "lut", "keys"];
 const DEFAULT_DURATION: f64 = 3.0;
-const CACHE_VERSION: u32 = 12; // bump to throw away old cached parts after changing how films are drawn
+const CACHE_VERSION: u32 = 13; // bump to throw away old cached parts after changing how films are drawn
 
 // Flat moves (Ken Burns) and 2.5D moves that use the picture's depth.
 fn image_motions() -> Vec<String> {

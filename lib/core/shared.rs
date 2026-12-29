@@ -724,13 +724,16 @@ fn media_engine() -> Vec<String> {
 // against 1.4, 640 wide 1.9 against 1.8, 1280 wide 7.7 against 5.2).
 const MEDIA_ENGINE_FROM: u32 = 640;
 
-// From this much moving grain x264 is faster, in files half as big, as good as those of films here (13 s of 1080p full of
-// grain: 3.1 against 4.2 s, 170 against 310 MB, SSIM 0.970 against 0.985). Less is quicker here too (a film look:
-// 1.7 against 2.5 s, 108 against 68 MB, SSIM 0.985 against 0.976). It is the same for short clips.
+// With moving grain x264's files are half as big. Strong grain it also writes faster, as good as the films here (13 s of
+// 1080p full of grain: 3.1 against 4.2 s, SSIM 0.970 against 0.985). With less, the media engine wins from about 3 seconds
+// of 1080p on (13 s of a film look: 1.7 against 2.5 s, SSIM 0.985 against 0.976); before that it takes longer to start than
+// x264 does for the whole video (2 s of 640x360: 0.49 against 0.93 MB, and x264 is done first).
 const MEDIA_ENGINE_GRAIN: f64 = 0.5;
+const MEDIA_ENGINE_GRAIN_FROM: f64 = 150e6; // pixels of all frames together
 
 fn media_engine_takes(picture: &ToEncode) -> bool {
-    !picture.drawn && picture.grain < MEDIA_ENGINE_GRAIN && within(picture.width, MEDIA_ENGINE_FROM, 4096) && within(picture.height, 2, 4096)
+    let grain = picture.grain == 0.0 || picture.grain < MEDIA_ENGINE_GRAIN && picture.pixels >= MEDIA_ENGINE_GRAIN_FROM;
+    grain && !picture.drawn && within(picture.width, MEDIA_ENGINE_FROM, 4096) && within(picture.height, 2, 4096)
 }
 
 // ----- NVIDIA's encoder (NVENC)

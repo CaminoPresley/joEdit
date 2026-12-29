@@ -261,9 +261,9 @@ fn big_video() -> String {
     VIDEO.clone()
 }
 
-// 120 frames, big and long enough for NVIDIA's encoder too.
+// 180 frames, big and long enough for every video hardware, with grain or without.
 fn bigger_video() -> String {
-    static VIDEO: LazyLock<String> = LazyLock::new(|| test_clip("bigger.mp4", "1280x720", 4));
+    static VIDEO: LazyLock<String> = LazyLock::new(|| test_clip("bigger.mp4", "1280x720", 6));
     VIDEO.clone()
 }
 
@@ -305,7 +305,7 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         // One ffmpeg command, also over the file itself; and frames handed over one by one.
         let (edited, animated) = (file(&format!("edited{name}.mp4")), file(&format!("animated{name}.mp4")));
         let flip = |input: &str| strings!["video", "flip", input, edited, "--direction", "horizontal"];
-        check("flip of a bigger video", &flip(&bigger), &edited, 120, true);
+        check("flip of a bigger video", &flip(&bigger), &edited, 180, true);
         check("flip", &flip(&input), &edited, 90, false);
         check("flip in place", &flip(&edited), &edited, 90, false);
         // See-through VP9 is read by a decoder of its own, which is named before the input like the encoder after it.
@@ -316,7 +316,7 @@ fn when_the_video_hardware_fails_the_processor_does_the_work() {
         check("animate", &animate(&animated), &animated, 120, true);
         if has_gpu() {
             let blurred = file(&format!("blurred{name}.mp4"));
-            check("fx apply", &strings!["fx", "apply", bigger, blurred, "--effect", "blur"], &blurred, 120, true);
+            check("fx apply", &strings!["fx", "apply", bigger, blurred, "--effect", "blur"], &blurred, 180, true);
         }
         // In the background too.
         let later = file(&format!("background{name}.mp4"));
@@ -396,14 +396,16 @@ fn every_kind_of_picture_goes_to_the_encoder_that_is_best_for_it() {
     let (short, long) = (big_video(), bigger_video());
     let (apple, nvidia) = (has_media_engine(), has_nvenc("h264"));
     for (input, args, hardware) in [
-        // Apple's media engine takes all but strong grain, NVIDIA's encoder all but short videos without grain.
+        // Apple's media engine takes all but strong grain and short videos with grain, NVIDIA's encoder all but short videos without grain.
         (&long, ["fx", "apply", "--effect", "bloom"], apple || nvidia),
         (&short, ["fx", "apply", "--effect", "bloom"], apple),
         (&long, ["fx", "apply", "--effect", "bloom,grain"], nvidia),
         (&short, ["fx", "apply", "--effect", "grain"], nvidia),
-        (&short, ["fx", "apply", "--effect", "film"], apple || nvidia),
+        (&short, ["fx", "apply", "--effect", "film"], nvidia),
+        (&long, ["fx", "apply", "--effect", "film"], apple || nvidia),
         (&long, ["video", "effects", "--grain", "0.8"], nvidia),
-        (&short, ["video", "effects", "--grain", "0.3"], apple || nvidia),
+        (&short, ["video", "effects", "--grain", "0.4"], nvidia),
+        (&long, ["video", "effects", "--grain", "0.4"], apple || nvidia),
         (&long, ["video", "effects", "--vignette", "0.3"], apple || nvidia),
     ] {
         let output = file("grainy.mp4");
@@ -436,6 +438,8 @@ fn colors_a_video_does_not_explain_are_read_like_players_read_them() {
         near_color("video frame", &rgba(&made("still.png"), Some("1x1+20+20"))[..3]);
         ok(&["video", "frame", &video, &made("still.jpg"), "--time", "0.5"]);
         near_color("video frame .jpg", &image::open(made("still.jpg")).unwrap().to_rgb8().get_pixel(20, 20).0);
+        ok(&["video", "gif", &video, &made("moving.gif"), "--width", "320"]);
+        near_color("video gif", &frame(&made("moving.gif")));
         ok(&["video", "flip", &video, &made("flip.mp4"), "--direction", "horizontal"]);
         near_color("video flip", &frame(&made("flip.mp4")));
         ok(&["video", "reverse", &video, &made("reverse.mp4")]);

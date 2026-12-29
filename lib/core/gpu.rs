@@ -835,6 +835,29 @@ const PACK: &str = "
 @group(0) @binding(1) var picture: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read_write> words: array<u32>;
 fn luminance(c: vec3f) -> f32 { return dot(c, vec3f(f.kr, 1.0 - f.kr - f.kb, f.kb)); }
+fn codeOf(c: vec4f) -> vec3f { return encode(gamut(c.rgb / clamp(c.a, 1e-6, 1.0))); }
+// Footage keeps one colour for a block of pixels, so where their brightness differs the two make a red, green or
+// blue below 0 or above 1. The planes hold that, so there (1; elsewhere 0) it goes back as it came. Only where the block as a whole is a
+// real colour: a flat one that an effect made too strong is cut off, or it would come out brighter with every edit. And
+// nothing gets darker than black or brighter than white (y: how bright the pixel is), or a lamp would colour what is beside it.
+fn beside(at: vec2i, y: f32) -> vec3f {
+  // (Colour that is not taken evenly comes from the pixels around the block too.)
+  let reach = select(0, 1, f.chroma.x > 1.0 && f.even == 0.0);
+  let wide = vec2i(f.chroma) + 2 * reach;
+  let corner = clamp(at, vec2i(0), vec2i(f.size) - 1) / vec2i(f.chroma) * vec2i(f.chroma) - reach;
+  var mean = vec3f(0.0);
+  var low = vec3f(1000.0);
+  var high = vec3f(-1000.0);
+  for (var n = 0; n < wide.x * wide.y; n++) {
+    let code = codeOf(textureLoad(picture, clamp(corner + vec2i(n % wide.x, n / wide.x), vec2i(0), vec2i(f.size) - 1), 0));
+    mean += code / f32(wide.x * wide.y);
+    low = min(low, code);
+    high = max(high, code);
+  }
+  let real = 1.0 - smoothstep(vec3f(0.0), vec3f(0.05), abs(mean - clamp(mean, vec3f(0.0), vec3f(1.0))));
+  let apart = high - low;
+  return real * smoothstep(0.15, 0.3, max(apart.r, max(apart.g, apart.b))) * (1.0 - max(smoothstep(1.0, 1.07, y), smoothstep(0.0, 0.07, -y)));
+}
 // The code values (0..1) at a pixel, straight or premultiplied as asked (edges repeat).
 fn colour(at: vec2i) -> vec4f {
   let c = textureLoad(picture, clamp(at, vec2i(0), vec2i(f.size) - 1), 0);
@@ -846,16 +869,10 @@ fn colour(at: vec2i) -> vec4f {
     return clamp(light, vec4f(0.0), vec4f(1.0));
   }
   if (a <= 0.0) { return vec4f(0.0); }
-  let code = encode(gamut(c.rgb / a));
+  let code = codeOf(c);
   if (f.kind == 2.0) { return vec4f(select(code, code * a, f.premultiplied > 0.0), a); }
   var kept = clamp(code, vec3f(0.0), vec3f(1.0));
-  // Footage keeps colour for fewer pixels than brightness, so beside a hard edge the two make a red, green or blue below 0 or
-  // above 1. The planes hold that, so it goes back as it came. Not more than 0.2: a bright light would colour what is beside
-  // it. And nothing gets darker than black or brighter than white.
-  if (f.kind == 3.0) {
-    let y = luminance(code);
-    kept = mix(clamp(code, vec3f(-0.2), vec3f(1.2)), kept, max(smoothstep(1.0, 1.07, y), smoothstep(0.0, 0.07, -y)));
-  }
+  if (f.kind == 3.0 && any(kept != code)) { kept = mix(kept, clamp(code, vec3f(-0.2), vec3f(1.2)), beside(at, luminance(code))); }
   return vec4f(select(kept, kept * a, f.premultiplied > 0.0), a);
 }
 // To a whole number. Dither: still, even noise of 0.4 of a step, so whole 8-bit values stay as they are (a 16-bit float

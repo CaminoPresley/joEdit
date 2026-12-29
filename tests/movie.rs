@@ -949,14 +949,14 @@ fn a_movie_keeps_its_cache_file_names_and_a_typed_movie_passes_validate() {
         ],
     });
     let movie = write(&dir, "keys.json", &film);
-    // The names CACHE_VERSION 12 gives this movie's cached parts and picture (a final and a draft), encoded
+    // The names CACHE_VERSION 13 gives this movie's cached parts and picture (a final and a draft), encoded
     // by the processor: a part made by NVIDIA's encoder has a name of its own.
     for args in [&["movie", "render", &movie, &at(&dir, "keys.mp4")][..], &["movie", "render", &movie, &at(&dir, "draft.mp4"), "--draft"]] {
         let run = cli_with(args, &[("JOEDIT_VIDEO_CPU", "1")]);
         assert_eq!(run.code, 0, "{}", run.stderr);
     }
-    for name in ["part-b88f32e821dc3446.mp4", "part-51cb236c1e292294.mp4", "picture-9fbe23124f20bddf.mp4", "part-ff679f42e2fe796f.mp4", "part-8c2c6e27b0e01071.mp4", "picture-cb827df2a870e312.mp4"] {
-        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 12");
+    for name in ["part-28eaa02a0950d499.mp4", "part-16608c8aa0eedd2f.mp4", "picture-bde1202fc011cebc.mp4", "part-7dbab0a68e72a556.mp4", "part-7366d35887e3c45d.mp4", "picture-fd951c44353100a7.mp4"] {
+        assert!(Path::new(&at(&dir, &format!(".joedit-cache/{name}"))).exists(), "no {name}: the cache keys changed since CACHE_VERSION 13");
     }
     // A movie written from the Rust types reads back as valid (fields not given are left out, not null).
     use joedit::areas::movie::{Movie, Scene, validate};

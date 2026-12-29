@@ -735,7 +735,7 @@ pub fn gif(input: &str, output: &str, fps: f64, width: f64) -> Result<()> {
     if fps <= 0.0 || width < 2.0 {
         bail!("--fps must be more than 0 and --width at least 2.");
     }
-    let base = format!("{}fps={fps},scale={width}:-1:flags=lanczos{EXACT_COLOURS}", first_filters(&source));
+    let base = format!("[0:v]{}fps={fps},scale={width}:-1:flags=lanczos{EXACT_COLOURS}", first_filters(&source));
     // Build a color palette first so the GIF looks good.
     let filter = format!("{base},split[a][b];[a]palettegen[p];[b][p]paletteuse");
     ffmpeg(&strings!["-i", input, "-filter_complex", filter, "-an", output])
