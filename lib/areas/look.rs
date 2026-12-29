@@ -2018,6 +2018,7 @@ fn json_indent1(value: &impl Serialize) -> String {
 // One thing's way through a video, while it is being followed.
 struct Trail {
     points: Vec<TrackPoint>,
+    sure: usize,      // how many of its points there are up to the last one the model was sure of
     colors: Vec<f32>, // what it looks like: how much of each of 64 colors
 }
 
@@ -2099,7 +2100,7 @@ pub fn track(input: &str, output: &str, what: &str, options: &TrackOptions) -> R
     check_what(&kinds)?;
     // 1. Things in every checked frame, joined into paths: each box goes on with the path it fits best. A thing the
     //    model is less sure of (half hidden, blurred by its own speed) can go on with a path, but not start one.
-    let sure = options.min.unwrap_or(if what == "face" { 0.6 } else { 0.5 });
+    let sure = options.min.unwrap_or(if what == "face" { 0.6 } else { THING });
     let mut paths: Vec<Trail> = Vec::new();
     for frame in sample_frames(input, every)? {
         let (frame, scale) = frame?;
@@ -2124,9 +2125,12 @@ pub fn track(input: &str, output: &str, what: &str, options: &TrackOptions) -> R
             match goes_on.get(&t) {
                 Some(p) => {
                     paths[*p].points.push(point);
-                    paths[*p].colors.iter_mut().zip(colors).for_each(|(old, new)| *old += 0.2 * (new - *old));
+                    if thing.score >= sure {
+                        paths[*p].sure = paths[*p].points.len();
+                        paths[*p].colors.iter_mut().zip(colors).for_each(|(old, new)| *old += 0.2 * (new - *old));
+                    }
                 }
-                None if thing.score >= sure => paths.push(Trail { points: vec![point], colors }),
+                None if thing.score >= sure => paths.push(Trail { points: vec![point], sure: 1, colors }),
                 None => {}
             }
         }
@@ -2137,17 +2141,26 @@ pub fn track(input: &str, output: &str, what: &str, options: &TrackOptions) -> R
     let size = |p: &Trail| p.points.iter().map(|q| q.width * q.height).sum::<f64>() / p.points.len() as f64;
     paths.sort_by(|a, b| b.points.len().cmp(&a.points.len()).then(size(b).total_cmp(&size(a))));
     // It may have been hidden for a moment: a path that starts soon after it ends (or ends before it starts), looks the
-    // same and is about as big is the same thing.
+    // same and is about as big is the same thing. What a path ends with that the model was not sure of does not count:
+    // it may be what the thing went behind. When it comes out, one check can see it twice, once with what hid it: then
+    // one path ends with a box around the box the other starts with.
     let mut main = paths.remove(0);
     while let Some(n) = paths.iter().position(|path| {
         let (a, b) = if path.points[0].time > main.points[0].time { (&main, path) } else { (path, &main) };
-        let (last, next) = (a.points[a.points.len() - 1], b.points[0]);
+        let (last, next) = (a.points[a.sure - 1], b.points[0]);
         let away = (next.x + next.width / 2.0 - last.x - last.width / 2.0).hypot(next.y + next.height / 2.0 - last.y - last.height / 2.0);
         let gap = next.time - last.time;
-        gap > 0.0 && gap <= 3.0 && a.alike(&b.colors) > 0.6 && (size(b) / size(a)).ln().abs() < 0.7 && away < 1.5 * last.width.hypot(last.height)
+        let twice = gap == 0.0 && a.points[0].time < next.time && covered(&point_thing(&last, ""), &point_thing(&next, "")) > 0.8;
+        (twice || (gap > 0.0 && gap <= 3.0)) && a.alike(&b.colors) > 0.6 && (size(b) / size(a)).ln().abs() < 0.7 && away < 1.5 * last.width.hypot(last.height)
     }) {
-        main.points.extend(paths.remove(n).points);
-        main.points.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let mut next = paths.remove(n);
+        if next.points[0].time < main.points[0].time {
+            std::mem::swap(&mut main, &mut next);
+        }
+        main.points.truncate(main.sure);
+        main.points.retain(|p| p.time < next.points[0].time);
+        main.sure = main.points.len() + next.sure;
+        main.points.extend(next.points);
     }
     let main = &main.points;
     let others = paths.len();

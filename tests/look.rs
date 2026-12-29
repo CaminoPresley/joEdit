@@ -823,6 +823,23 @@ fn objects_and_track_follow_a_thing_moving_through_a_video() {
 }
 
 #[test]
+fn track_goes_on_with_a_thing_that_comes_back_while_something_else_looks_a_bit_like_it() {
+    if !has_model("objects") || !Path::new(ZEBRA).exists() {
+        return skip("objects model or macOS sample photo missing");
+    }
+    // A zebra that leaves a faint shadow of itself behind (the model is less sure of it) and comes back on the right,
+    // in green light at first, while the shadow is still there.
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=25:d=4", "-i", ZEBRA,
+        "-filter_complex", "[1]scale=220:220,format=rgba,split=4[a][b][c][d];[b]colorchannelmixer=aa=0.03[shadow];[c]colorchannelmixer=rr=0.3:bb=0.3[green];\
+         [0][a]overlay=20:70:enable='lt(t,0.9)'[1a];[1a][shadow]overlay=20:70:enable='between(t,0.9,1.6)'[2a];\
+         [2a][green]overlay=300:70:enable='between(t,1.4,1.6)'[3a];[3a][d]overlay=300:70:enable='gt(t,1.6)',format=yuv420p", &file("zebra-back.mp4"),
+    ]);
+    let result = ok_json(&["look", "track", &file("zebra-back.mp4"), &file("zebra-back.json"), "--what", "zebra", "--every", "0.25", "--min", "0.9"]);
+    assert!(result["start"] == 0 && result["others"] == 0 && result["coverage"].as_f64().unwrap() > 0.9, "{result}");
+}
+
+#[test]
 fn what_is_seen_ends_with_the_film() {
     if !has_model("objects") || !Path::new(ZEBRA).exists() {
         return skip("objects model or macOS sample photo missing");
