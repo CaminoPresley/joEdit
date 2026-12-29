@@ -8,7 +8,7 @@
 use crate::areas::voice::{TalkOptions, talk};
 use crate::areas::graphics::CaptionPicture;
 use crate::areas::{fx, graphics, listen, look, sound};
-use crate::core::gpu::{self, Format, Layer, Picture, Place, Reader, Shader};
+use crate::core::gpu::{self, Colour, Format, Layer, Packing, Picture, Place, Reader, Shader};
 use crate::core::shared::*;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -41,6 +41,8 @@ pub struct VideoInfo {
     pub audio_codec: String, // e.g. "aac" ("" when there is no sound)
     #[serde(skip)]
     pub alpha: bool, // see-through
+    #[serde(skip)]
+    pub plain_yuv: bool, // the graphics chip can take its frames as they are
     #[serde(skip)]
     pub picture_duration: f64, // how long the picture lasts (the sound can be longer); 0 when unknown
 }
@@ -146,6 +148,7 @@ pub fn info(input: &str) -> Result<VideoInfo> {
         vfr: video.is_some_and(Stream::is_vfr),
         hdr: video.is_some_and(Stream::is_hdr),
         alpha: video.is_some_and(Stream::has_alpha),
+        plain_yuv: video.is_some_and(Stream::is_plain_yuv),
         codec: video.map(|v| v.codec_name.clone()).unwrap_or_default(),
         pix_fmt: video.and_then(|v| v.pix_fmt.clone()).unwrap_or_default(),
         audio_codec: data.audio().map(|a| a.codec_name.clone()).unwrap_or_default(),
@@ -842,7 +845,8 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
     let fps = edit_fps(&source);
     let (width, height) = (f64::from(source.width & !1), f64::from(source.height & !1));
     let calm = 0.8 * 14f64.powf(strength); // seconds: movement quicker than this is shake
-    let moves = camera_moves(input, &source, fps, None)?;
+    let (held, moves) = rayon::join(|| held_whole(input, &source), || camera_moves(input, &source, fps, None));
+    let (held, moves) = (held?, moves?);
     let mut answer = Stabilized { shake: 0.0, zoom: 0.0, shots: 0 };
     let mut frames: Vec<Steadied> = Vec::with_capacity(moves.len());
     for shot in moves.chunk_by(|_, next| next.is_some()) {
@@ -858,14 +862,57 @@ pub fn stabilize(input: &str, output: &str, strength: f64, zoom: Option<f64>) ->
         return Ok(answer);
     }
     let shader = steady_shader()?;
-    fx::on_every_frame(input, output, None, |picture, number, _| {
-        let Some(steady) = frames.get(number as usize).or(frames.last()).filter(|s| **s != Steadied::default()) else { return Ok(picture) };
-        let (sin, cos) = steady.turn.sin_cos();
-        let shift = steady.shift.map(|v| v as f32);
-        let numbers: [(&str, &[f32]); 3] = [("shift", &shift), ("turn", &[cos as f32, sin as f32]), ("size", &[((1.0 + steady.zoom) * (1.0 + steady.grow)) as f32])];
-        shader.draw(picture.width, picture.height, &[&picture], &numbers)
+    let size = [(source.width & !1).max(2), (source.height & !1).max(2)];
+    move_frames([input, output], (&source, &held), size, FrameOptions { width: Some(size[0]), height: Some(size[1]), ..Default::default() }, |number| {
+        let steady = frames.get(number).or(frames.last()).copied().filter(|steady| *steady != Steadied::default())?;
+        let shader = &shader;
+        Some(move |picture: Picture| {
+            let (sin, cos) = steady.turn.sin_cos();
+            let shift = steady.shift.map(|v| v as f32);
+            let numbers: [(&str, &[f32]); 3] = [("shift", &shift), ("turn", &[cos as f32, sin as f32]), ("size", &[((1.0 + steady.zoom) * (1.0 + steady.grow)) as f32])];
+            shader.draw(picture.width, picture.height, &[&picture], &numbers)
+        })
     })?;
     Ok(answer)
+}
+
+// Writes a video whose frames the graphics chip moves. size: of the new frames. read: how to read the old ones. place: how a
+// frame (by its number) is drawn, None for one that stays as it is. Frames that hold BT.709 yuv go to the chip and to the
+// encoder as they are: nothing is converted, and one that stays is not touched at all.
+fn move_frames<D: Fn(Picture) -> Result<Picture>>([input, output]: [&str; 2], (source, held): (&VideoInfo, &Held), [width, height]: [u32; 2], read: FrameOptions, place: impl Fn(usize) -> Option<D>) -> Result<()> {
+    let transparent = stays_see_through(source, output);
+    let yuv = !transparent && !has_extension(output, &["gif"]) && source.plain_yuv;
+    let format = if yuv { Format::video(Packing::Yuv420p, Colour::VIDEO) } else { Format::RGBA };
+    let fps = edit_fps(source);
+    let audio = source.has_audio.then(|| input.to_string());
+    let audio_copy = sound_args(source, output, false).iter().any(|arg| arg == "copy");
+    let mut writer = write_video(output, &VideoOptions { width, height, fps, audio, audio_copy, transparent, yuv, ..Default::default() })?.behind(3);
+    let mut readback = Reader::new(width, height, &format, 3)?;
+    let mut frames = read_frames(input, &FrameOptions { fps: Some(fps), on_screen: true, yuv, ..read })?.ahead(3);
+    let mut number = 0;
+    while let Some(frame) = frames.next().transpose()? {
+        if let Some(draw) = place(number) {
+            let picture = draw(Picture::from_frame(&frame.pixels, frame.width, frame.height, &format)?)?;
+            frames.recycle(frame.pixels);
+            if let Some(pixels) = readback.read(&picture)? {
+                writer.write(pixels)?;
+                readback.recycle(writer.spare(0));
+            }
+        } else {
+            while let Some(pixels) = readback.last()? {
+                writer.write(pixels)?;
+            }
+            writer.write(frame.pixels)?;
+        }
+        number += 1;
+    }
+    while let Some(pixels) = readback.last()? {
+        writer.write(pixels)?;
+    }
+    if number as f64 / fps + (2.0 / fps).max(0.25) < held.picture && !held.complaint.is_empty() {
+        bail!("Only {} of the {} seconds of \"{input}\" can be read.", round(number as f64 / fps), round(held.picture));
+    }
+    writer.finish()
 }
 
 // A frame moved by `shift` (pixels) and `turn` around its middle, `size` times bigger; mirrored past its edges. Drawn on
@@ -2687,8 +2734,11 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
         let (width, height) = made.video().map(|v| (v.width, v.height)).unwrap_or_default();
         answer(json!({ "width": width, "height": height, "samples": path.len(), "found": found, "cached": cached, "path": path }))
     };
+    // While the subject is found, the graphics chip starts and the file is looked through.
+    let (follow, (held, chip)) = rayon::join(|| follow_path(input, aspect, &options), || (held_whole(input, &source), gpu::gpu().is_ok()));
+    let (held, follow) = (held?, follow?);
     // Without a graphics chip, ffmpeg's crop: it moves in steps of 2 pixels.
-    if gpu::gpu().is_err() || has_extension(output, &["gif"]) {
+    if !chip || has_extension(output, &["gif"]) {
         return with_temp_dir(|folder| {
             let folder = path_string(folder);
             let follow = follow_filter(input, aspect, &folder, &options)?;
@@ -2704,17 +2754,12 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
             answer_for(follow.path, follow.found, follow.cached)
         });
     }
-    let follow = follow_path(input, aspect, &options)?;
     let (across, down) = (follow.width as u32, follow.height as u32);
     let (made_width, made_height) = match width {
         Some(width) => (even(width), even(f64::from(even(width)) / parse_aspect(aspect)?)),
         None => (across, down),
     };
-    let fps = edit_fps(&source);
     let shader = steady_shader()?;
-    let audio = source.has_audio.then(|| input.to_string());
-    let mut writer = write_video(output, &VideoOptions { width: made_width, height: made_height, fps, audio, transparent: stays_see_through(&source, output), ..Default::default() })?.behind(3);
-    let mut readback = Reader::new(made_width, made_height, &Format::RGBA, 3)?;
     // Only the part of the frame that the crop comes to is read (and a few pixels more, for the ones between).
     let reach = |axis: usize, crop: f64, whole: u32| {
         let first = follow.frames.iter().map(|at| at[axis]).fold(f64::INFINITY, f64::min);
@@ -2723,27 +2768,16 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
         (first, ((last / 2.0).ceil() * 2.0 + 4.0).min(f64::from(whole & !1)) - first)
     };
     let ((left, wide), (top, high)) = (reach(0, follow.width, source.width), reach(1, follow.height, source.height));
-    let part = FrameOptions { fps: Some(fps), on_screen: true, width: Some(wide as u32), height: Some(high as u32), graph: Some(format!("[0:v:0]crop={wide}:{high}:{left}:{top}[pre]")), ..Default::default() };
-    let mut frames = read_frames(input, &part)?.ahead(3);
-    let mut places = follow.frames.iter().chain(std::iter::repeat(&follow.frames[follow.frames.len() - 1]));
-    while let Some(frame) = frames.next().transpose()? {
-        let picture = Picture::from_frame(&frame.pixels, frame.width, frame.height, &Format::RGBA)?;
-        let [x, y] = places.next().copied().unwrap_or_default();
+    let part = FrameOptions { width: Some(wide as u32), height: Some(high as u32), graph: Some(format!("[0:v:0]crop={wide}:{high}:{left}:{top}[pre]")), ..Default::default() };
+    move_frames([input, output], (&source, &held), [made_width, made_height], part, |number| {
+        let [x, y] = follow.frames[number.min(follow.frames.len() - 1)];
         let shift = [(wide - follow.width) / 2.0 - (x - left), (high - follow.height) / 2.0 - (y - top)].map(|v| v as f32);
-        let mut cropped = shader.draw(across, down, &[&picture], &[("shift", &shift), ("turn", &[1.0, 0.0]), ("size", &[1.0])])?;
-        if (made_width, made_height) != (across, down) {
-            cropped = cropped.resized(made_width, made_height)?;
-        }
-        frames.recycle(frame.pixels);
-        if let Some(pixels) = readback.read(&cropped)? {
-            writer.write(pixels)?;
-            readback.recycle(writer.spare(0));
-        }
-    }
-    while let Some(pixels) = readback.last()? {
-        writer.write(pixels)?;
-    }
-    writer.finish()?;
+        let shader = &shader;
+        Some(move |picture: Picture| {
+            let cropped = shader.draw(across, down, &[&picture], &[("shift", &shift), ("turn", &[1.0, 0.0]), ("size", &[1.0])])?;
+            if (made_width, made_height) == (across, down) { Ok(cropped) } else { cropped.resized(made_width, made_height) }
+        })
+    })?;
     answer_for(follow.path, follow.found, follow.cached)
 }
 
@@ -2820,23 +2854,33 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
                 let start = run[0];
                 let span = run[run.len() - 1] - start + every / 2.0;
                 let filter = format!("fps=1/{every}:round=near,scale=640:-2");
-                ffmpeg(&strings!["-ss", start, "-t", span, "-i", input, "-map", "0:v:0", "-vf", filter, "-q:v", "3", file_in(folder, "%05d.jpg")])?;
-                let mut frames: Vec<String> = fs::read_dir(folder)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-                frames.retain(|name| name.ends_with(".jpg"));
-                frames.sort();
-                for (n, name) in frames.iter().enumerate() {
-                    looked += 1;
-                    job_progress(&format!("finding the subject: {looked} of {total} looks"));
-                    let centre = subject_centre(&file_in(folder, name), previous, missed)?;
-                    if centre.is_some() {
-                        (previous, missed) = (centre, 0);
-                    } else {
-                        missed += 1;
+                let args = strings!["-ss", start, "-t", span, "-i", input, "-map", "0:v:0", "-vf", filter, "-q:v", "3", file_in(folder, "%05d.jpg")];
+                std::thread::scope(|scope| -> Result<()> {
+                    let making = scope.spawn(|| ffmpeg(&args));
+                    let [mut picture, mut next] = [1, 2].map(|n| folder.join(format!("{n:05}.jpg")));
+                    for n in 0.. {
+                        // A picture is whole when the one after it is begun.
+                        while !next.exists() && !making.is_finished() {
+                            sleep_ms(2);
+                        }
+                        if !picture.exists() {
+                            break;
+                        }
+                        looked += 1;
+                        job_progress(&format!("finding the subject: {looked} of {total} looks"));
+                        let centre = subject_centre(&path_string(&picture), previous, missed)?;
+                        if centre.is_some() {
+                            (previous, missed) = (centre, 0);
+                        } else {
+                            missed += 1;
+                        }
+                        // null = no subject here
+                        let value = centre.map(|[x, y]| json!([round_to(x, 4), round_to(y, 4)])).unwrap_or(Value::Null);
+                        saved.insert(round_to(start + f64::from(n) * every, 3).to_string(), value);
+                        picture = std::mem::replace(&mut next, folder.join(format!("{:05}.jpg", n + 3)));
                     }
-                    // null = no subject here
-                    let value = centre.map(|[x, y]| json!([round_to(x, 4), round_to(y, 4)])).unwrap_or(Value::Null);
-                    saved.insert(round_to(start + n as f64 * every, 3).to_string(), value);
-                }
+                    making.join().map_err(|_| anyhow!("The frames could not be read."))?
+                })?;
                 Ok(())
             })?;
         }

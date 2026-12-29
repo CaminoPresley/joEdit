@@ -10,6 +10,37 @@ use serde_json::json;
 use std::fs;
 use std::path::Path;
 
+// When a white picture comes on, and when a tone begins, in seconds: what someone sees and hears at each place.
+fn flashes_and_beeps(path: &str) -> (Vec<f64>, Vec<f64>) {
+    let begins = |on: Vec<bool>, step: f64| -> Vec<f64> { (0..on.len()).filter(|&n| on[n] && (n == 0 || !on[n - 1])).map(|n| n as f64 * step).collect() };
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let raw = file(&format!("seen-{}.raw", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", path, "-map", "0:v:0", "-vf", "fps=100:start_time=0,scale=8:8,format=gray", "-f", "rawvideo", &raw]);
+    let seen = fs::read(&raw).unwrap().chunks(64).map(|frame| frame[36] > 180).collect();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", path, "-map", "0:a:0", "-af", "aresample=48000:async=1:first_pts=0", "-ac", "1", "-f", "s16le", &raw]);
+    let loud = |samples: &[u8]| samples.chunks_exact(2).any(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs() > 8000);
+    let heard = fs::read(&raw).unwrap().chunks(960).map(loud).collect();
+    (begins(seen, 0.01), begins(heard, 0.01))
+}
+
+fn all_near(found: &[f64], expected: &[f64], tolerance: f64, what: &str) {
+    assert!(found.len() == expected.len() && found.iter().zip(expected).all(|(a, b)| (a - b).abs() <= tolerance), "{what}: {found:?}, not {expected:?}");
+}
+
+// Makes a video that is black and silent but for a flash and a beep of 0.2 s at each of these moments.
+fn flashing(path: &str, picture: f64, sound: f64, rate: &str, moments: &[f64]) {
+    let on = |t: &str| moments.iter().map(|at| format!("between({t},{at},{})", at + 0.199)).collect::<Vec<_>>().join("+");
+    let light = format!("color=black:size=160x120:rate={rate}:duration={picture},format=gray,geq=lum='if({},235,16)'", on("T"));
+    let tone = format!("aevalsrc='0.5*sin(6283*t)*min(1,{})':s=48000:d={sound}", on("t"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &light, "-f", "lavfi", "-i", &tone, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", path]);
+}
+
+// The first part of a file: a download or a copy that stopped.
+fn cut_off(path: &str, part: f64, output: &str) {
+    let whole = fs::read(path).unwrap();
+    fs::write(output, &whole[..(whole.len() as f64 * part) as usize]).unwrap();
+}
+
 // The details of a video made by a test.
 fn info(path: &str) -> video::VideoInfo {
     video::info(path).unwrap_or_else(|e| panic!("{path}: {e}"))
@@ -180,19 +211,138 @@ fn fade_reverse_stabilize() {
 
 #[test]
 fn reverse_of_a_long_video_goes_piece_by_piece() {
-    // Longer than what is decoded at once (see REVERSE_BYTES), with a last piece of a few frames.
+    // 1,200 frames, more than are decoded at once (1,000), with a flash and a beep on both sides of the joint (33.33 s).
     setup();
-    run_ffmpeg(&[
-        "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30", "-f", "lavfi", "-i", "sine=frequency=440",
-        "-t", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("long.mp4"),
-    ]);
+    let moments = [2.0, 32.8, 33.2, 33.6, 38.0];
+    flashing(&file("long.mp4"), 40.0, 40.0, "30", &moments);
     ok(&["video", "reverse", &file("long.mp4"), &file("long-back.mp4")]);
-    let made = info(&file("long-back.mp4"));
-    near(made.duration, 12.0, 0.2);
-    assert!(made.has_audio);
-    frame_at(&file("long.mp4"), 11.95, &file("long-end.png"));
-    frame_at(&file("long-back.mp4"), 0.0, &file("long-back-start.png"));
-    assert!(region_diff(&file("long-end.png"), &file("long-back-start.png"), "160x120+0+0") < 0.05);
+    near(info(&file("long-back.mp4")).duration, 40.0, 0.05);
+    let expected: Vec<f64> = moments.iter().rev().map(|at| 40.0 - at - 0.2).collect();
+    let (seen, heard) = flashes_and_beeps(&file("long-back.mp4"));
+    all_near(&seen, &expected, 0.04, "flashes");
+    all_near(&heard, &expected, 0.04, "beeps");
+    let told = joedit::core::shared::run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_space,color_transfer,color_primaries", "-of", "csv=p=0", &file("long-back.mp4")]).unwrap();
+    assert_eq!(told.trim(), "bt709,bt709,bt709");
+}
+
+#[test]
+fn reverse_shows_the_last_picture_while_the_sound_goes_on_after_it() {
+    setup();
+    for (picture, sound) in [(1.0, 42.0), (11.0, 20.0)] {
+        flashing(&file("sound-on.mp4"), picture, sound, "25", &[0.4]);
+        ok(&["video", "reverse", &file("sound-on.mp4"), &file("sound-on-back.mp4")]);
+        near(info(&file("sound-on-back.mp4")).duration, sound, 0.05);
+        let (seen, heard) = flashes_and_beeps(&file("sound-on-back.mp4"));
+        all_near(&seen, &[sound - 0.6], 0.05, "flash");
+        all_near(&heard, &[sound - 0.6], 0.05, "beep");
+    }
+}
+
+#[test]
+fn a_cut_off_file_is_refused_and_stays_as_it_was() {
+    setup();
+    let made = ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-t", "4", "-pix_fmt", "yuv420p"];
+    run_ffmpeg(&[&made[..], &["-c:v", "libx264", "-movflags", "+faststart", &file("four.mp4")]].concat());
+    run_ffmpeg(&[&made[..], &["-c:v", "libx264", &file("four.mkv")]].concat());
+    for kind in ["mp4", "mkv"] {
+        let cut = file(&format!("cut.{kind}"));
+        cut_off(&file(&format!("four.{kind}")), 0.63, &cut);
+        let before = fs::read(&cut).unwrap();
+        let mut edits = vec![vec!["video", "reverse", &cut, &cut], vec!["video", "concat", &cut, &cut, &cut]];
+        if has_asset("interpolator") {
+            edits.push(vec!["video", "interpolate", &cut, &cut, "--fps", "50", "--method", "ai"]);
+        }
+        for edit in edits {
+            let run = cli(&edit);
+            assert!(run.code == 1 && run.stderr.contains("cut off"), "{edit:?}: {} {}", run.stdout, run.stderr);
+            assert!(fs::read(&cut).unwrap() == before, "{edit:?} changed the file");
+        }
+    }
+}
+
+#[test]
+fn files_that_do_not_say_when_their_pictures_are_shown_are_reversed_and_joined() {
+    // An .avi of H.264 with B-frames gives no times; an .mkv may count them from somewhere else.
+    setup();
+    flashing(&file("times.mp4"), 2.0, 2.0, "25", &[0.4]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("times.mp4"), "-an", "-c:v", "libx264", "-bf", "2", &file("times.avi")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &file("times.mp4"), "-an", "-c", "copy", &file("times.ts")]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-copyts", "-i", &file("times.ts"), "-c", "copy", &file("times.mkv")]);
+    let frames = |path: &str| joedit::core::shared::run_bytes("ffmpeg", &["-loglevel", "error", "-i", path, "-vf", "scale=8:8,format=gray", "-f", "rawvideo", "-"]).unwrap().chunks(64).map(|f| f[36] > 180).collect::<Vec<_>>();
+    let there: Vec<bool> = frames(&file("times.mp4"));
+    let back: Vec<bool> = there.iter().rev().copied().collect();
+    for kind in ["avi", "mkv"] {
+        let input = file(&format!("times.{kind}"));
+        ok(&["video", "reverse", &input, &file("times-back.mp4")]);
+        assert_eq!(frames(&file("times-back.mp4")), back, "{kind} reversed");
+        ok(&["video", "concat", &input, &input, &file("times-twice.mp4")]);
+        assert_eq!(frames(&file("times-twice.mp4")), [&there[..], &there[..]].concat(), "{kind} joined");
+    }
+}
+
+#[test]
+fn concat_keeps_a_sound_that_goes_on_after_its_picture_and_clips_of_other_rates_in_step() {
+    setup();
+    // The beep is heard after the picture has ended.
+    let late = "aevalsrc='0.5*sin(6283*t)*between(t,1.1,1.4)':s=48000:d=1.5";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=black:size=160x120:rate=25:duration=1", "-f", "lavfi", "-i", late, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("tail.mp4")]);
+    ok(&["video", "concat", &file("tail.mp4"), &file("tail.mp4"), &file("tails.mp4")]);
+    all_near(&flashes_and_beeps(&file("tails.mp4")).1, &[1.1, 2.6], 0.03, "beeps");
+    // One picture at 10 a second, then six times a dark clip and a bright one with a tone, each three pictures at 12 a second.
+    for (name, light, tone, rate, length) in [("one", "gray", "0", "10", "0.1"), ("dark", "black", "0", "12", "0.25"), ("bright", "white", "0.5*sin(6283*t)", "12", "0.25")] {
+        let (light, tone) = (format!("color={light}:size=160x120:rate={rate}"), format!("aevalsrc={tone}:s=48000"));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &light, "-f", "lavfi", "-i", &tone, "-t", length, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", &file(&format!("{name}.mov"))]);
+    }
+    let (one, dark, bright, joined) = (file("one.mov"), file("dark.mov"), file("bright.mov"), file("rates.mp4"));
+    let mut edit = vec!["video", "concat", one.as_str()];
+    edit.extend([dark.as_str(), bright.as_str()].repeat(6));
+    edit.push(&joined);
+    ok(&edit);
+    let expected: Vec<f64> = (0..6).map(|n| 0.35 + 0.5 * f64::from(n)).collect();
+    let (seen, heard) = flashes_and_beeps(&joined);
+    all_near(&heard, &expected, 0.02, "tones");
+    all_near(&seen, &expected, 0.06, "pictures"); // (within half a frame, of 0.1 s)
+}
+
+#[test]
+fn slow_motion_keeps_a_late_sound_and_the_first_picture_in_their_places() {
+    setup();
+    // A sound track that begins at 0.5 s, and one that begins with the picture (AAC, with its run-up).
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=1", "-itsoffset", "0.5", "-f", "lavfi", "-i", "sine=frequency=1000:duration=0.5", "-af", "volume=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &file("late-sound.mp4")]);
+    for factor in [0.5, 0.1] {
+        ok(&["video", "speed", &file("late-sound.mp4"), &file("late-slow.mp4"), "--factor", &factor.to_string()]);
+        near(flashes_and_beeps(&file("late-slow.mp4")).1[0], 0.5 / factor, 0.3);
+    }
+    flashing(&file("slow-in.mp4"), 1.0, 1.0, "25", &[0.4]);
+    ok(&["video", "speed", &file("slow-in.mp4"), &file("slow-out.mp4"), "--factor", "0.25", "--smooth"]);
+    let first = joedit::core::shared::run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_entries", "frame=pts_time", "-of", "csv=p=0", &file("slow-out.mp4")]).unwrap();
+    near(first.trim().trim_end_matches(',').parse().unwrap(), 0.0, 0.001);
+    let (seen, heard) = flashes_and_beeps(&file("slow-out.mp4"));
+    all_near(&seen, &[1.6], 0.1, "flash");
+    all_near(&heard, &[1.6], 0.1, "beep");
+}
+
+// An interpolator (macOS and Linux: it is a shell script) that copies the first picture, and spoils the thirtieth.
+#[cfg(unix)]
+#[test]
+fn a_picture_that_cannot_be_used_stops_the_ai_edit() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    setup();
+    flashing(&file("small-in.mp4"), 1.0, 1.0, "20", &[0.4]);
+    for (name, spoil) in [("gone", "rm \"$o/00000030.png\"; mkdir \"$o/00000030.png\""), ("broken", "head -c 60 \"$i/00000001.png\" > \"$o/00000030.png\"")] {
+        let home = fake_home(&format!("ai-{name}"));
+        symlink(lib().join("libs"), home.join("libs")).unwrap();
+        let program = home.join(".assets").join("interpolator").join("rife-ncnn-vulkan");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        let script = format!("#!/bin/sh\nwhile [ $# -gt 1 ]; do case $1 in -i) i=$2;; -o) o=$2;; -n) n=$2;; esac; shift; done\nk=1; while [ $k -le $n ]; do cp \"$i/00000001.png\" \"$o/$(printf %08d $k).png\"; k=$((k+1)); done\n{spoil}\n");
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let input = file("small-ai.mp4");
+        fs::copy(file("small-in.mp4"), &input).unwrap();
+        let run = cli_in(&home, &home, &["video", "interpolate", &input, &input, "--fps", "40", "--method", "ai"], &[]);
+        assert_eq!(run.code, 1, "{name}: {} {}", run.stdout, run.stderr);
+        assert!(fs::read(&input).unwrap() == fs::read(file("small-in.mp4")).unwrap(), "{name}: the video was replaced");
+    }
 }
 
 #[test]
@@ -252,6 +402,13 @@ fn clips_made_alike_are_joined_without_encoding() {
     let made = info(&file("parts.mp4"));
     assert!(made.has_audio);
     near(made.duration, 2.5, 0.05);
+    // What is seen and heard stays together from clip to clip.
+    flashing(&file("beat.mp4"), 1.0, 1.0, "25", &[0.4]);
+    let beat = file("beat.mp4");
+    ok(&["video", "concat", &beat, &beat, &beat, &beat, &file("beats.mp4")]);
+    let (seen, heard) = flashes_and_beeps(&file("beats.mp4"));
+    all_near(&seen, &[0.4, 1.4, 2.4, 3.4], 0.011, "flashes");
+    all_near(&heard, &[0.4, 1.4, 2.4, 3.4], 0.02, "beeps");
     // An old codec that an .mp4 cannot hold is encoded.
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-t", "1", "-c:v", "libtheora", &file("old.mkv")]);
     ok(&["video", "concat", &file("old.mkv"), &file("old.mkv"), &file("old-twice.mkv")]);
@@ -575,6 +732,12 @@ fn interpolate_with_ai_keeps_the_length_and_the_sound() {
     assert_eq!(made.fps, 48.0);
     near(made.duration, info(&file("in.mp4")).duration, 0.1);
     assert!(made.has_audio);
+    // A frame rate that changes adds no frame.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30", "-vf", "select='not(mod(n,3))+lt(n,10)'", "-t", "1.3", "-fps_mode", "vfr", "-c:v", "libx264", "-bf", "0", "-pix_fmt", "yuv420p", &file("changing.mp4")]);
+    let length = joedit::core::shared::run("ffprobe", &["-v", "error", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", &file("changing.mp4")]).unwrap();
+    let length = length.lines().map(|line| line.split(',').filter_map(|n| n.parse::<f64>().ok()).sum()).fold(0.0, f64::max);
+    ok(&["video", "interpolate", &file("changing.mp4"), &file("changing-ai.mp4"), "--fps", "60", "--method", "ai"]);
+    near(info(&file("changing-ai.mp4")).duration, length, 0.009);
 }
 
 #[test]

@@ -1309,6 +1309,8 @@ pub struct VideoOptions {
     pub fps: f64,
     pub audio: Option<String>,
     pub audio_end: Option<f64>,
+    /// The sound is taken over as it is (only for a codec that the output can hold).
+    pub audio_copy: bool,
     pub transparent: bool,
     pub draft: bool,
     /// The frames come as yuv420p in BT.709 (width * height * 3 / 2 bytes, both even), which the graphics chip makes
@@ -1335,7 +1337,7 @@ pub fn write_video(output: &str, options: &VideoOptions) -> Result<VideoWriter> 
         }
         // Only the first sound track (iPhones add a second, spatial one that other tools can't play).
         rest.extend(strings!["-i", audio, "-map", "0:v", "-map", "1:a:0?"]);
-        rest.extend(audio_encoder(output));
+        rest.extend(if options.audio_copy { strings!["-c:a", "copy"] } else { audio_encoder(output) });
     }
     rest.extend(video_encoder(output, options.transparent, options.draft));
     rest.push(output.to_string());
