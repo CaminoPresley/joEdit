@@ -676,7 +676,7 @@ struct FrameWriter {
     jpeg: bool,        // the pictures are JPEG and go to ffmpeg as they are
     see_through: bool, // the video keeps transparency
     spread: bool,      // its clear pixels carry the colors beside them (GIF has none to carry)
-    last: Vec<u8>,     // the last frame, as written
+    last: Vec<u8>,     // the last frame, which waits here for the next one: it may be shown again
 }
 
 impl FrameWriter {
@@ -689,39 +689,35 @@ impl FrameWriter {
     // A frame as a picture file's bytes (Chrome's screenshot).
     fn write_picture(&mut self, picture: Vec<u8>) -> Result<()> {
         if self.jpeg {
+            self.hand_over()?;
             self.last = picture;
-            return self.write_again();
+            return Ok(());
         }
         let image = Image::from_encoded(skia_safe::Data::new_copy(&picture)).context("Could not read Chrome's screenshot.")?;
-        let info = self.layout(image.dimensions());
+        let info = self.next_frame(image.dimensions())?;
         if !image.read_pixels(&info, &mut self.last, info.min_row_bytes(), (0, 0), skia_safe::image::CachingHint::Disallow) {
             bail!("Could not read Chrome's screenshot.");
         }
-        self.write_new(info.width() as usize)
-    }
-
-    // How a frame's pixels are written: RGBA. A video that keeps no transparency gets the picture as it looks over
-    // black, which is what premultiplied pixels are.
-    fn layout(&mut self, size: skia_safe::ISize) -> skia_safe::ImageInfo {
-        self.last.resize(size.width as usize * size.height as usize * 4, 0);
-        let alpha = if self.see_through { skia_safe::AlphaType::Unpremul } else { skia_safe::AlphaType::Premul };
-        skia_safe::ImageInfo::new(size, skia_safe::ColorType::RGBA8888, alpha, None)
+        self.spread_colors(info.width());
+        Ok(())
     }
 
     // A frame as a Skia canvas's pixels.
     fn write_canvas(&mut self, surface: &mut Surface) -> Result<()> {
-        let info = self.layout(skia_safe::ISize::new(surface.width(), surface.height()));
+        let info = self.next_frame(skia_safe::ISize::new(surface.width(), surface.height()))?;
         if !surface.read_pixels(&info, &mut self.last, info.min_row_bytes(), (0, 0)) {
             bail!("Could not read the drawing.");
         }
-        self.write_new(info.width() as usize)
+        self.spread_colors(info.width());
+        Ok(())
     }
 
-    fn write_new(&mut self, width: usize) -> Result<()> {
-        if self.spread {
-            spread_colors(&mut self.last, width);
-        }
-        self.write_again()
+    // A frame as RGBA pixels, not premultiplied.
+    fn write_pixels(&mut self, pixels: Vec<u8>, width: u32) -> Result<()> {
+        self.hand_over()?;
+        self.last = pixels;
+        self.spread_colors(width as i32);
+        Ok(())
     }
 
     // The same frame once more.
@@ -731,8 +727,30 @@ impl FrameWriter {
         self.writer.write(pixels)
     }
 
-    fn finish(self) -> Result<()> {
+    fn finish(mut self) -> Result<()> {
+        self.hand_over()?;
         self.writer.finish()
+    }
+
+    // Give the last frame to the encoder.
+    fn hand_over(&mut self) -> Result<()> {
+        let last = std::mem::take(&mut self.last);
+        if last.is_empty() { Ok(()) } else { self.writer.write(last) }
+    }
+
+    // Make room for a new frame's pixels in `last`, and say how they are written: RGBA. A video that keeps no
+    // transparency gets the picture as it looks over black, which is what premultiplied pixels are.
+    fn next_frame(&mut self, size: skia_safe::ISize) -> Result<skia_safe::ImageInfo> {
+        self.hand_over()?;
+        self.last = self.writer.spare(size.width as usize * size.height as usize * 4);
+        let alpha = if self.see_through { skia_safe::AlphaType::Unpremul } else { skia_safe::AlphaType::Premul };
+        Ok(skia_safe::ImageInfo::new(size, skia_safe::ColorType::RGBA8888, alpha, None))
+    }
+
+    fn spread_colors(&mut self, width: i32) {
+        if self.spread {
+            spread_colors(&mut self.last, width as usize);
+        }
     }
 }
 
@@ -995,6 +1013,7 @@ const LETTER_WEIGHT: f32 = 0.35;
 struct Letters {
     outlines: SkPath,
     pictures: Vec<(skia_safe::Font, Vec<skia_safe::GlyphId>, Vec<skia_safe::Point>)>,
+    inked: RefCell<(f32, SkPath)>, // the outlines with their extra weight (see draw), as last drawn
 }
 
 impl Letters {
@@ -1048,16 +1067,28 @@ impl Letters {
     // Colors blend by their sRGB values, which makes the half-covered edges of light letters too dark and small white
     // text thin. A hair of extra weight, by how light the letters are, puts that right.
     fn draw(&self, canvas: &Canvas, paint: &Paint) {
-        let mut inked = paint.clone();
+        let mut weight = 0.0;
+        let matrix = canvas.local_to_device_as_3x3();
         if paint.style() == PaintStyle::Fill && paint.mask_filter().is_none() {
             let color = paint.color();
             let light = (0.3 * f32::from(color.r()) + 0.6 * f32::from(color.g()) + 0.1 * f32::from(color.b())) / 255.0;
-            let scale = canvas.local_to_device_as_3x3().map_radius(1.0).unwrap_or(0.0);
-            if light > 0.0 && scale > 0.0 {
-                inked.set_style(PaintStyle::StrokeAndFill).set_stroke_join(PaintJoin::Round).set_stroke_width(LETTER_WEIGHT * light / scale);
-            }
+            let scale = matrix.map_radius(1.0).unwrap_or(0.0);
+            weight = if scale > 0.0 { LETTER_WEIGHT * light / scale } else { 0.0 };
         }
-        canvas.draw_path(&self.outlines, &inked);
+        if weight > 0.0 {
+            // Most text is drawn many times at the same size: its heavier outlines are kept.
+            let mut inked = self.inked.borrow_mut();
+            if inked.0 != weight {
+                let mut pen = Paint::default();
+                pen.set_style(PaintStyle::StrokeAndFill).set_stroke_join(PaintJoin::Round).set_stroke_width(weight);
+                let mut heavier = PathBuilder::new();
+                skia_safe::path_utils::fill_path_with_paint(&self.outlines, &pen, &mut heavier, None, matrix);
+                *inked = (weight, heavier.detach());
+            }
+            canvas.draw_path(&inked.1, paint);
+        } else {
+            canvas.draw_path(&self.outlines, paint);
+        }
         for (font, glyphs, places) in &self.pictures {
             canvas.draw_glyphs_at(glyphs, places.as_slice(), (0.0, 0.0), font, paint);
         }
@@ -1125,7 +1156,7 @@ impl Block {
             pictures.extend(letters.pictures);
         }
         let area = Rect::from_xywh((-width * share) as f32, 0.0, width as f32, height as f32);
-        Block { letters: Letters { outlines: outlines.detach(), pictures }, size: Size { width, height }, area }
+        Block { letters: Letters { outlines: outlines.detach(), pictures, ..Default::default() }, size: Size { width, height }, area }
     }
 
     // Draw it with its anchor at (0, 0): the box, the shadow (once, under the first thing), the outline and the letters.
@@ -4606,8 +4637,7 @@ pub fn captions_overlay_with(words: &[CaptionWord], output: &str, options: &Capt
                 Ok(surface_pixels(&mut surface))
             });
             for pixels in drawn.collect::<Result<Vec<_>>>()? {
-                writer.last = pixels;
-                writer.write_new(options.width as usize)?;
+                writer.write_pixels(pixels, options.width)?;
             }
         }
         writer.finish()?;
@@ -4921,11 +4951,11 @@ pub fn commands() -> Commands {
         ),
         (
             "still",
-            Command::new("still <page.html> <output.png> --time S [--width 1920] [--height 1080] [--transparent] [--data file.json] [--timeout 30]", |a| {
+            Command::new(format!("still <page.html> <output.png> --time S {SIZE} [--duration S] [--transparent] [--data file.json] [--timeout 30]  (--fps, --duration: the ones render gets, to see its frame)"), |a| {
                 let (input, output) = in_out(a)?;
                 let (width, height, fps, transparent, brand) = size_flags(a)?;
                 check_see_through(&output, transparent)?;
-                let options = RenderOptions { width: Some(width), height: Some(height), fps: Some(fps), transparent, data: data_flag(a)?, brand: Some(brand), timeout: a.number("timeout")?, ..Default::default() };
+                let options = RenderOptions { width: Some(width), height: Some(height), fps: Some(fps), duration: a.number("duration")?.unwrap_or(0.0), transparent, data: data_flag(a)?, brand: Some(brand), timeout: a.number("timeout")?, ..Default::default() };
                 answer(still(&input, &output, number_flag(a, "time")?, &options)?)
             }),
         ),
