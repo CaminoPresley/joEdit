@@ -441,6 +441,44 @@ pub fn ffmpeg<S: AsRef<str>>(args: &[S]) -> Result<()> {
 
 /// `ffmpeg` run in a folder (see `run_with`).
 pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
+    // A video with a picture track and nothing in it.
+    if ffmpeg_counted(args, cwd)? == Some(0) && args.last().is_some_and(|output| has_extension(output.as_ref(), VIDEO_FILES)) {
+        bail!("ffmpeg failed: no frame of the video came out.");
+    }
+    Ok(())
+}
+
+/// `ffmpeg_in` for a video whose picture should last `seconds`, at about `rate` frames a second: fails when ffmpeg stopped
+/// before that, though it said all went well. An input that holds less than it says is told in the answer instead.
+pub fn ffmpeg_lasting<S: AsRef<str>>(args: &[S], cwd: Option<&str>, seconds: f64, rate: f64) -> Result<()> {
+    let Some(output) = args.last().map(AsRef::as_ref).filter(|output| has_extension(output, VIDEO_FILES)) else { return ffmpeg_in(args, cwd) };
+    let few = 0.25f64.max(2.0 / rate.max(1.0));
+    let frames = ffmpeg_counted(args, cwd)?.unwrap_or(0);
+    if frames > 0 && frames as f64 / rate.max(1.0) + few >= seconds {
+        return Ok(());
+    }
+    // Fewer frames than expected can be right (a picture that ends before the sound, a frame rate that changes): look
+    // into the files.
+    let (made, mut missing) = (packets(output).picture, 0.0);
+    for input in args.windows(2).filter(|pair| pair[0].as_ref() == "-i").map(|pair| pair[1].as_ref()) {
+        let Ok(probed) = probe(input) else { continue };
+        let Some(video) = probed.video().filter(|_| has_extension(input, VIDEO_FILES)) else { continue };
+        let held = packets(input);
+        missing += (video.duration.unwrap_or(probed.duration()) - held.picture).max(0.0);
+        if let Some(cut) = held.cut_off() {
+            note_damaged(input, &cut);
+        }
+    }
+    // (Half speed makes twice as much of what is missing.)
+    if frames == 0 || made + few < seconds - 2.0 * missing {
+        let encoder = args.windows(2).find(|pair| pair[0].as_ref() == "-c:v").map_or("it", |pair| pair[1].as_ref());
+        bail!("ffmpeg failed: {encoder} stopped after {} of {} seconds of the video.", round(made), round(seconds));
+    }
+    Ok(())
+}
+
+/// `ffmpeg_in`, answering how many frames it wrote (None: no picture track), which may be none.
+pub fn ffmpeg_counted<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<Option<u64>> {
     let mut all = COUNT_FRAMES.map(str::to_string).to_vec();
     all.extend(strings!["-hide_banner", "-loglevel", "error", "-y"]);
     all.extend(bt709(args));
@@ -456,11 +494,78 @@ pub fn ffmpeg_in<S: AsRef<str>>(args: &[S], cwd: Option<&str>) -> Result<()> {
         Some(args) if result.as_ref().map_or(true, |(_, messages)| messages.contains("_nvenc")) => run_and_listen("ffmpeg", &reading_alpha(&args), &[], cwd)?,
         _ => result?,
     };
-    // A video with a picture track and nothing in it.
-    if all.last().is_some_and(|output| has_extension(output, VIDEO_FILES)) && written_frames(&String::from_utf8_lossy(&said)) == Some(0) {
-        bail!("ffmpeg failed: no frame of the video came out. {messages}");
+    note_damage(args, &messages);
+    Ok(written_frames(&String::from_utf8_lossy(&said)))
+}
+
+// ---------- Damaged and cut-off files ----------
+// ffmpeg reads what it can of them, and says at most why it stopped.
+
+// The first damaged file this command read. Its result never takes the place of the file (see run_cli).
+static DAMAGED: Mutex<Option<String>> = Mutex::new(None);
+
+fn note_damaged(file: &str, why: &str) {
+    let mut damaged = DAMAGED.lock().unwrap_or_else(|e| e.into_inner());
+    if damaged.is_none() {
+        warn(&format!("\"{file}\" is damaged, and the result has only what could be read of it ({why})."));
+        *damaged = Some(file.to_string());
     }
-    Ok(())
+}
+
+/// Tell about an input that ffmpeg could not read all of, from its messages: it starts those with the input's number, as
+/// in "[in#0/matroska,webm @ ...] File ended prematurely" and "[vist#0:0/h264 @ ...] Decoding error: ...".
+pub fn note_damage<S: AsRef<str>>(args: &[S], messages: &str) {
+    for line in messages.lines() {
+        let Some(rest) = line.strip_prefix("[in#").or_else(|| line.strip_prefix("[vist#")) else { continue };
+        let number: usize = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|digits| digits.parse().ok()).unwrap_or(0);
+        if let Some(input) = args.windows(2).filter(|pair| pair[0].as_ref() == "-i").map(|pair| pair[1].as_ref()).nth(number) {
+            note_damaged(input, line.rsplit("] ").next().unwrap_or(line).trim());
+        }
+    }
+}
+
+// What a file really holds, in seconds.
+#[derive(Default)]
+struct Packets {
+    from: f64,    // where its picture begins
+    to: f64,      // where its picture ends
+    picture: f64, // how long its picture lasts
+    end: f64,     // where its last packet of any kind ends
+    says: f64,    // how long the file says it is
+}
+
+impl Packets {
+    // Why it is cut off, if it is.
+    fn cut_off(&self) -> Option<String> {
+        (self.end + 0.25 < self.says).then(|| format!("it is cut off after {} of {} seconds", round(self.end), round(self.says)))
+    }
+}
+
+// Read a file packet by packet, without decoding: about a second for an hour of video, so only when something is missing.
+fn packets(file: &str) -> Packets {
+    let list = run("ffprobe", &["-v", "error", "-show_entries", "packet=codec_type,pts_time,duration_time:format=start_time,duration", "-of", "csv", file]).unwrap_or_default();
+    let number = |text: Option<&str>| text.and_then(|text| text.trim().parse::<f64>().ok());
+    let mut held = Packets { from: f64::INFINITY, ..Packets::default() };
+    let mut start = 0.0;
+    for line in list.lines() {
+        let fields: Vec<&str> = line.split(',').collect();
+        if fields[0] == "format" {
+            start = number(fields.get(1).copied()).unwrap_or(0.0);
+            held.says = number(fields.get(2).copied()).unwrap_or(0.0);
+        } else if let Some(time) = number(fields.get(2).copied()) {
+            let end = time + number(fields.get(3).copied()).unwrap_or(0.0);
+            held.end = held.end.max(end);
+            if fields.get(1) == Some(&"video") {
+                held.from = held.from.min(time);
+                held.to = held.to.max(end);
+            }
+        }
+    }
+    // Times count from the file's start. (Frames before it are not shown.)
+    held.from = (held.from - start).max(0.0).min(held.to);
+    held.to = (held.to - start).max(held.from);
+    held.picture = held.to - held.from;
+    held
 }
 
 /// ffmpeg's settings to say on its standard output how many frames it has written (see `check_encoded`).
@@ -1237,7 +1342,7 @@ pub struct Frame {
 /// in one, and a clip shorter than a frame still gives its one picture.
 /// yuv: the frames as yuv420p, not RGBA (width * height * 3 / 2 bytes, both even), for the graphics chip to read. Only for
 /// video that is_plain_yuv.
-/// whole: every frame to the end is needed (with fps): fails when ffmpeg stops early over an error (see `check_decoded`).
+/// whole: every frame to the end is needed (with fps): fails when ffmpeg stops early, or the file is cut off.
 #[derive(Debug, Clone, Default)]
 pub struct FrameOptions {
     pub fps: Option<f64>,
@@ -1278,7 +1383,8 @@ pub struct FrameReader {
     // The most frames ffmpeg will give (FrameOptions.count): after the last one the reader stops by itself, without
     // waiting for the pipe to close.
     limit: Option<u64>,
-    // The seconds of video there should be (FrameOptions.whole; 0: unknown).
+    // The file, and the seconds of video there should be (FrameOptions.whole; 0: unknown).
+    input: String,
     wanted: f64,
     finished: bool,
 }
@@ -1410,10 +1516,11 @@ pub fn read_frames(input: &str, options: &FrameOptions) -> Result<FrameReader> {
     command.args(reading_alpha(&args)).stdin(Stdio::null()).stderr(stderr);
     let (child, stdout) = spawn_with_frames(command, false).map_err(|error| not_installed("ffmpeg", error))?;
     let limit = options.count.filter(|c| *c != 0).map(u64::from);
-    let wanted = video.duration.filter(|_| options.whole).map_or(0.0, |duration| duration - options.start.unwrap_or(0.0));
+    // (A file that does not say how long its picture is says how long it is in all.)
+    let wanted = if options.whole { video.duration.unwrap_or(probed.duration()) - options.start.unwrap_or(0.0) } else { 0.0 };
     let area = width as usize * height as usize;
     let size = if options.yuv { area * 3 / 2 } else { area * 4 };
-    Ok(FrameReader { child, stdout, messages, width, height, fps, size, start: options.start.unwrap_or(0.0), index: 0, limit, wanted, finished: false })
+    Ok(FrameReader { child, stdout, messages, width, height, fps, size, start: options.start.unwrap_or(0.0), index: 0, limit, input: input.to_string(), wanted, finished: false })
 }
 
 impl FrameReader {
@@ -1447,13 +1554,35 @@ impl FrameReader {
             // The end (a part-frame at the very end is dropped): report how ffmpeg finished.
             self.finished = true;
             return match self.child.wait() {
-                Ok(status) if status.success() => check_decoded(self.index as f64 / self.fps, self.wanted, &self.messages.read()).map(|()| None),
+                Ok(status) if status.success() => self.check_whole().map(|()| None),
                 _ => Err(anyhow!("ffmpeg failed: {}", self.messages.read().trim())),
             };
         }
         let time = self.start + self.index as f64 / self.fps;
         self.index += 1;
         Ok(Some(time))
+    }
+
+    // ffmpeg has ended well: is the whole video read? It ends well too when the file is cut off, and may say nothing.
+    fn check_whole(&self) -> Result<()> {
+        let few = 0.25f64.max(2.0 / self.fps);
+        let read = self.index as f64 / self.fps;
+        if read + few < self.wanted {
+            // The picture may just end before the sound: look into the file.
+            let held = packets(&self.input);
+            let there = held.to - held.from.max(self.start);
+            if held.cut_off().is_some() || read + few < there {
+                let why = held.cut_off().map(|cut| format!(" ({cut})")).unwrap_or_default();
+                bail!(
+                    "ffmpeg failed: it read {} of {} seconds of \"{}\"{why}. If the file is damaged, {CLI} video convert <file> <new.mp4> keeps what can be read. {}",
+                    round(read), round(self.wanted), self.input, self.messages.read().trim()
+                );
+            }
+        }
+        if self.wanted > 0.0 {
+            note_damage(&["-i", &self.input], &self.messages.read());
+        }
+        Ok(())
     }
 
     /// Decode on another thread, up to `frames` frames ahead, so decoding overlaps your work on each frame (and the
@@ -2593,6 +2722,7 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
     let produces_file = command.usage.contains("<output");
     let output = if produces_file { args.positional.last().cloned() } else { None };
     let mut temporary: Option<String> = None;
+    *DAMAGED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let mut attempt = || -> Result<()> {
         // Refuse flags this command does not have.
         let known = known_flags(&command.usage);
@@ -2627,6 +2757,7 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
         // Where the output really goes: a symbolic link is followed, so the edit lands in the file it points at and
         // the link stays a link.
         let target = output.as_deref().map(link_target);
+        let mut in_place = false;
         if let (Some(output), Some(target)) = (&output, &target) {
             let folder = std::path::absolute(target)?.parent().map(Path::to_path_buf).unwrap_or_default();
             fs::create_dir_all(&folder).with_context(|| format!("Could not make the folder {}", path_string(&folder)))?;
@@ -2634,7 +2765,7 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
             // command worked: a failed command never leaves a broken file and keeps the old one, and an in-place edit
             // (the output is one of the inputs, by any name or link) never reads a half-written input.
             let inputs = &args.positional[..args.positional.len() - 1];
-            let in_place = inputs.iter().any(|input| same_file(input, output));
+            in_place = inputs.iter().any(|input| same_file(input, output));
             if in_place || writes_one_file(output) {
                 let path = temporary_sibling(target);
                 // A folder joEdit may not write in fails now, naming the folder (not after the work).
@@ -2649,6 +2780,9 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
             }
         }
         let mut result = run_command(command, &args)?;
+        if let Some(damaged) = DAMAGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|_| in_place) {
+            bail!("\"{damaged}\" is damaged, so it was not replaced. Give the result another name to keep what could be read of it.");
+        }
         if let (Some(temporary), Some(output), Some(target)) = (&temporary, &output, &target) {
             if Path::new(temporary).exists() {
                 fs::rename(temporary, target).with_context(|| format!("Could not write {output}"))?;

@@ -529,6 +529,18 @@ fn slow_filters_keep_the_time_of_every_frame_in_trimmed_files_with_gaps() {
 }
 
 #[test]
+fn interpolate_finds_the_length_of_raw_video() {
+    // Raw H.264 does not say how long it is, and ffprobe takes every one for 25 frames a second.
+    for rate in ["12", "24", "30"] {
+        let (raw, made) = (file(&format!("raw-{rate}.h264")), file(&format!("raw-{rate}.mp4")));
+        run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=red:s=160x96:r={rate}:d=4,drawbox=c=blue:t=fill:enable='gte(t,3.5)'"), "-pix_fmt", "yuv420p", &raw]);
+        ok(&["video", "interpolate", &raw, &made, "--fps", "60", "--method", "motion"]);
+        assert_eq!(frame_count(&made), 240, "{rate}");
+        assert!(colours(&made).ends_with("blue"), "{rate}: {}", colours(&made));
+    }
+}
+
+#[test]
 fn turned_footage_may_change_size_too() {
     use joedit::core::shared::{FFMPEG, FrameOptions, read_frames};
     // Every way a file can turn or mirror its picture looks as ffmpeg shows it.
@@ -567,6 +579,14 @@ fn turned_footage_may_change_size_too() {
         ok(&["video", "blur-faces", &file("turned90-display_hflip.mp4"), &file("turned-faces.mp4")]);
         assert_eq!(colours(&file("turned-faces.mp4")), "25 red, 25 green, 25 blue");
     }
+}
+
+#[test]
+fn reverse_takes_a_picture_that_ends_long_before_the_sound() {
+    let (clip, made) = (file("long-sound.mp4"), file("long-sound-back.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=25:d=11", "-f", "lavfi", "-i", "sine=d=20", "-pix_fmt", "yuv420p", &clip]);
+    ok(&["video", "reverse", &clip, &made]);
+    near(info(&made).duration, 20.0, 0.1);
 }
 
 #[test]

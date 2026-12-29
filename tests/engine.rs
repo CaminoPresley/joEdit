@@ -197,6 +197,73 @@ fn an_ffmpeg_that_stops_early_but_exits_well_is_never_taken_for_a_success() {
     assert_eq!((made.code, frame_count(&small)), (0, 150), "{}", made.stderr);
 }
 
+// The first part of a file (0..1) as a file of its own: a download that stopped.
+fn cut_file(from: &str, part: f64, to: &str) {
+    let bytes = fs::read(from).unwrap();
+    fs::write(to, &bytes[..(bytes.len() as f64 * part) as usize]).unwrap();
+}
+
+#[test]
+fn frames_missing_at_the_end_of_footage_are_an_error() {
+    let (whole, video, cut) = (file("ends.mp4"), file("ends.mkv"), file("ends-cut.mkv"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=3", "-pix_fmt", "yuv420p", &whole]);
+    // Matroska says how long the file is, not how long its picture is.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &whole, "-c", "copy", &video]);
+    cut_file(&video, 0.52, &cut);
+    let commands = |input: &str| {
+        let mut commands = vec![["fx", "apply", input, "--effect", "grain"].map(str::to_string)];
+        if has_model("faces") {
+            commands.push(["video", "blur-faces", input, "--every", "1"].map(str::to_string));
+        }
+        commands
+    };
+    let made = file("ends-made.mp4");
+    let args = |command: &[String; 5]| [command[0].clone(), command[1].clone(), command[2].clone(), made.clone(), command[3].clone(), command[4].clone()];
+    let bad = BadFfmpeg::new("bad-ffmpeg-ends", &["opencv"]);
+    for command in commands(&cut) {
+        let run = cli(&args(&command).each_ref().map(String::as_str));
+        assert!(run.code == 1 && run.stderr.contains("cut off after 1."), "{command:?}: {} {}", run.stdout, run.stderr);
+    }
+    // A decoder that ends early without a word, on a healthy file.
+    for command in commands(&whole) {
+        let run = bad.cli("silent decoder", &args(&command).each_ref().map(String::as_str));
+        assert!(run.code == 1 && run.stderr.contains("it read 0.5 of 3 seconds"), "{command:?}: {} {}", run.stdout, run.stderr);
+    }
+    // Fine: only the last frame is missing, or the sound goes on after the picture.
+    let (nearly, sound) = (file("ends-nearly.mkv"), file("ends-sound.mkv"));
+    cut_file(&video, 0.99, &nearly);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &whole, "-f", "lavfi", "-i", "sine=d=6", "-c:v", "copy", &sound]);
+    for (input, least) in [(nearly, 69), (sound, 72)] {
+        for command in commands(&input) {
+            ok(&args(&command).each_ref().map(String::as_str));
+            assert!(frame_count(&made) >= least, "{command:?}: {}", frame_count(&made));
+        }
+    }
+}
+
+#[test]
+fn a_damaged_video_is_told_about_and_never_replaced() {
+    let (whole, cut, made) = (file("replace.mp4"), file("replace-cut.mp4"), file("replace-made.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=5", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &whole]);
+    cut_file(&whole, 0.55, &cut);
+    let before = fs::read(&cut).unwrap();
+    for command in [["video", "resize", &cut, &cut, "--width", "320"], ["video", "speed", &cut, &cut, "--factor", "2"]] {
+        let run = cli(&command);
+        assert!(run.code == 1 && run.stderr.contains("not replaced"), "{command:?}: {} {}", run.stdout, run.stderr);
+        assert!(fs::read(&cut).unwrap() == before, "{command:?} changed the file");
+    }
+    let result = ok_json(&["video", "resize", &cut, &made, "--width", "320"]);
+    assert!(result["warnings"][0].as_str().unwrap_or_default().contains("is damaged"), "{result}");
+    // A healthy file is replaced, without a warning. And an ffmpeg that stops early without a word is found out.
+    let bad = BadFfmpeg::new("bad-ffmpeg-direct", &[]);
+    for command in [vec!["video", "resize", &whole, &made, "--width", "320"], vec!["video", "trim", &whole, &made, "--start", "1", "--end", "4"], vec!["video", "concat", &whole, &whole, &made]] {
+        let run = bad.cli("silent output", &command);
+        assert!(run.code == 1 && run.stderr.contains("stopped after 0.5"), "{command:?}: {} {}", run.stdout, run.stderr);
+    }
+    let result = ok_json(&["video", "resize", &whole, &whole, "--width", "320"]);
+    assert_eq!((frame_count(&whole), &result["warnings"]), (120, &serde_json::Value::Null));
+}
+
 #[test]
 fn a_film_whose_later_part_cannot_be_read_fails() {
     // The second scene's first frames belong to the crossing in the part before it, so its own part begins later in it.

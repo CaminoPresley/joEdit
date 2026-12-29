@@ -113,6 +113,11 @@ pub fn edit_fps(source: &VideoInfo) -> f64 {
     if rate > 0.0 { rate } else { 30.0 }
 }
 
+// How long the picture lasts, in seconds (as long as the file, when it does not say).
+fn picture_seconds(source: &VideoInfo) -> f64 {
+    if source.picture_duration > 0.0 { source.picture_duration } else { source.duration }
+}
+
 // The filters at the end of every picture chain, for this output: an even size and 8-bit 4:2:0 for videos
 // (players refuse odd sizes, 10-bit and 4:4:4 H.264), a colour palette for a GIF, nothing for a picture. A .webm
 // gets its BT.709 tags on the frames (VP9 keeps only the colour space from the output flags; WebM then said
@@ -220,7 +225,7 @@ pub fn trim(input: &str, output: &str, start: f64, end: f64) -> Result<()> {
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, true)); // encoded: the sound is cut to the sample, like the picture
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, length.min(picture_seconds(&source) - start), source.avg_fps)
 }
 
 // Run a simple picture edit: one -vf filter chain, the first sound track kept (copied when it can be).
@@ -231,7 +236,7 @@ fn edit_picture(input: &str, output: &str, filters: &str) -> Result<()> {
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, false));
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, picture_seconds(&source), source.avg_fps)
 }
 
 // edit_picture for a slow filter that works on one thread: parts of the video are made at the same time, and encoded as
@@ -400,7 +405,7 @@ pub fn speed(input: &str, output: &str, factor: f64) -> Result<()> {
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, true));
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, picture_seconds(&source) / factor, source.fps)
 }
 
 /// The sound filter for playing at `speed` (1 = normal; "" then): atempo, which takes 0.5 and up per step, so slower
@@ -428,7 +433,7 @@ pub fn mute(input: &str, output: &str) -> Result<()> {
     let mut args = strings!["-i", input, "-map", "0:v:0", "-an"];
     args.extend(copy_or_encode(&source, output));
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, picture_seconds(&source), source.avg_fps)
 }
 
 /// Save only the sound (format from the output extension, e.g. .mp3 or .wav).
@@ -447,10 +452,12 @@ pub fn add_audio(input: &str, audio: &str, output: &str) -> Result<()> {
     }
     let mut args = strings!["-i", input, "-i", audio, "-map", "0:v:0", "-map", "1:a:0"];
     args.extend(copy_or_encode(&source, output));
-    let sound = VideoInfo { has_audio: true, audio_codec: info(audio)?.audio_codec, ..source };
+    let added = info(audio)?;
+    let (seconds, rate) = (picture_seconds(&source).min(added.duration), source.avg_fps);
+    let sound = VideoInfo { has_audio: true, audio_codec: added.audio_codec, ..source };
     args.extend(sound_args(&sound, output, false));
     args.extend(strings!["-shortest", output]);
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, seconds, rate)
 }
 
 /// Join videos one after another, at the first one's size (other shapes get bars, never stretched).
@@ -504,7 +511,7 @@ pub fn concat(inputs: &[String], output: &str) -> Result<()> {
         args.extend(sound_args(&VideoInfo { has_audio: true, ..infos[0].clone() }, output, true));
     }
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, infos.iter().map(picture_seconds).sum(), fraction(&fps))
 }
 
 // The details of a file that must have a picture (a clear error for a sound file).
@@ -576,7 +583,7 @@ pub fn fade(input: &str, output: &str, fade_in: f64, fade_out: f64, color: &str)
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, true));
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, picture_seconds(&source), source.avg_fps)
 }
 
 /// Play backwards, picture and sound. Long videos are reversed 5 seconds at a time, so memory stays small.
@@ -593,7 +600,7 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
         args.extend(encoder_args(output));
         args.extend(sound_args(&source, output, true));
         args.push(output.to_string());
-        return ffmpeg(&args);
+        return ffmpeg_lasting(&args, None, picture_seconds(&source), source.avg_fps);
     }
     with_temp_dir(|folder| {
         // Each piece reversed (near-lossless, so the final encode is the only real one), then joined last piece first.
@@ -608,7 +615,7 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
                 args.extend(strings!["-c:a", "pcm_s16le"]);
             }
             args.push(piece.clone());
-            ffmpeg(&args)?;
+            ffmpeg_counted(&args, None)?; // (a last piece may have only sound)
             pieces.push(piece);
             start += 5.0;
         }
@@ -620,7 +627,7 @@ pub fn reverse(input: &str, output: &str) -> Result<()> {
         args.extend(encoder_args(output));
         args.extend(sound_args(&VideoInfo { audio_codec: "pcm_s16le".into(), ..source.clone() }, output, true));
         args.push(output.to_string());
-        ffmpeg(&args)
+        ffmpeg_lasting(&args, None, picture_seconds(&source), source.avg_fps)
     })
 }
 
@@ -725,7 +732,7 @@ pub fn overlay(input: &str, layer: &str, output: &str, options: &OverlayOptions)
     args.extend(encoder_args(output));
     args.extend(sound_args(&main, output, false));
     args.extend(strings!["-t", main.duration, output]);
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, picture_seconds(&main), main.avg_fps)
 }
 
 /// Make an animated GIF.
@@ -1374,7 +1381,7 @@ pub fn captions(input: &str, output: &str, options: &CaptionsOptions) -> Result<
         args.extend(encoder_args(output));
         args.extend(sound_args(&details, output, false));
         args.push(output.to_string());
-        ffmpeg(&args)?;
+        ffmpeg_lasting(&args, None, picture_seconds(&details), details.avg_fps)?;
         Ok(Captioned { words: words.len(), groups: made.groups })
     })
 }
@@ -1570,7 +1577,8 @@ fn keep_parts(input: &str, output: &str, keep: &[[f64; 2]]) -> Result<(f64, Vec<
             }
         }
         args.push(output.to_string());
-        ffmpeg(&args)
+        let kept = ranges.iter().map(|[from, to]| (to.min(picture_seconds(&source)) - from).max(0.0)).sum();
+        if has_picture { ffmpeg_lasting(&args, None, kept, fraction(&rate)) } else { ffmpeg(&args) }
     })?;
     Ok((probe(output)?.duration(), ranges))
 }
@@ -2025,7 +2033,7 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
         args.extend(encoder_args(&output));
         args.extend(sound_args(&source, &output, false));
         args.push(output.clone());
-        ffmpeg_in(&args, Some(&folder))?;
+        ffmpeg_lasting(&args, Some(&folder), picture_seconds(&source), source.avg_fps)?;
         let made = probe(&output)?;
         let (made_width, made_height) = made.video().map(|v| (v.width, v.height)).unwrap_or((follow.width, follow.height));
         answer(json!({ "width": made_width, "height": made_height, "samples": follow.path.len(), "found": follow.found, "cached": follow.cached, "path": follow.path }))
@@ -2462,7 +2470,7 @@ pub fn pip(main: &str, small: &str, output: &str, corner: &str, size: f64, margi
     args.extend(encoder_args(output));
     args.extend(sound_args(&source, output, false));
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, picture_seconds(&source), source.avg_fps)
 }
 
 // A program inside an installed asset (.exe on Windows), or an error that says how to install it.
@@ -2534,7 +2542,7 @@ fn frames_from(folder: &Path, rate: &str, input: &str, source: &VideoInfo, outpu
     args.extend(encoder_args(output));
     args.extend(sound_args(source, output, false));
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, fs::read_dir(folder)?.count() as f64 / fraction(rate), fraction(rate))
 }
 
 /// Options for `upscale`: scale (2-4) or the final width; style "photo" | "art" | "fast".
@@ -2602,9 +2610,12 @@ pub fn interpolate(input: &str, output: &str, fps: f64, method: &str) -> Result<
         // follow, and the result is cut to the clip's own length.
         let mut length = if source.picture_duration > 0.0 { source.picture_duration } else { source.duration };
         if length <= 0.0 {
-            // A file that does not say (raw H.264): its frames are counted.
-            let counted = run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "default=nk=1:nw=1", input])?;
-            length = counted.lines().next().map_or(0.0, js_number) / source.avg_fps.max(1.0);
+            // A file that does not say (raw H.264, whose frame rate ffprobe gets wrong too): where its last frame ends when it
+            // is decoded.
+            let mut args = COUNT_FRAMES.map(str::to_string).to_vec();
+            args.extend(strings!["-hide_banner", "-loglevel", "error", "-i", input, "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "null", "-"]);
+            let said = run("ffmpeg", &args)?;
+            length = said.lines().rev().find_map(|line| line.strip_prefix("out_time_us=")).map_or(0.0, js_number) / 1e6;
         }
         let frames = js_round(length * fps).max(1.0);
         let filter = format!("tpad=stop_mode=clone:stop=4,minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1");
@@ -2641,7 +2652,7 @@ pub fn convert(input: &str, output: &str) -> Result<()> {
     args.extend(copy_or_encode(&source, output));
     args.extend(sound_args(&source, output, false));
     args.push(output.to_string());
-    ffmpeg(&args)
+    ffmpeg_lasting(&args, None, picture_seconds(&source), source.avg_fps)
 }
 
 /// Read the effect flags (used by video effects and picture effects).
