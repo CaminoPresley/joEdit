@@ -1289,54 +1289,20 @@ pub fn colors(input: &str, count: usize, swatch: Option<&str>) -> Result<Answer>
 
 // RGB pixels (what the models want) from RGBA pixels.
 fn rgb_from(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
+    let mut rgb = vec![0; rgba.len() / 4 * 3];
+    for (to, from) in rgb.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
+        to.copy_from_slice(&from[..3]);
+    }
+    rgb
 }
 
-// RGB pixels at another size, every new pixel the average of the ones it covers (what the models were taught on). It is
-// the image crate's triangle filter, in under half of its time: a film's faces need this for every frame.
+// RGB pixels at another size, every new pixel the average of the ones it covers (what the models were taught on).
 fn resized(rgb: &[u8], width: u32, height: u32, to_width: u32, to_height: u32) -> Result<Vec<u8>> {
-    let (from, to) = ((width as usize, height as usize), (to_width as usize, to_height as usize));
-    if rgb.len() != from.0 * from.1 * 3 {
-        bail!("Wrong pixel count for an AI model.");
-    }
-    if from == to {
-        return Ok(rgb.to_vec());
-    }
-    // For every new place on one side: the first old one it is made of, and how much each counts.
-    let shares = |from: usize, to: usize| -> Vec<(usize, Vec<f32>)> {
-        let step = from as f32 / to as f32;
-        let reach = step.max(1.0);
-        (0..to)
-            .map(|n| {
-                let middle = (n as f32 + 0.5) * step;
-                let first = (middle - reach).floor().max(0.0) as usize;
-                let last = ((middle + reach).ceil() as usize).clamp(first + 1, from);
-                let weights: Vec<f32> = (first..last).map(|k| (1.0 - ((k as f32 + 0.5 - middle) / reach).abs()).max(0.0)).collect();
-                let sum: f32 = weights.iter().sum();
-                (first, weights.iter().map(|weight| weight / sum).collect())
-            })
-            .collect()
-    };
-    let columns = shares(from.0, to.0);
-    let mut out = Vec::with_capacity(to.0 * to.1 * 3);
-    for (first, weights) in shares(from.1, to.1) {
-        let mut line = vec![0f32; from.0 * 3];
-        for (row, weight) in rgb.chunks_exact(from.0 * 3).skip(first).zip(&weights) {
-            for (sum, value) in line.iter_mut().zip(row) {
-                *sum += f32::from(*value) * weight;
-            }
-        }
-        for (first, weights) in &columns {
-            let mut pixel = [0f32; 3];
-            for (old, weight) in line[first * 3..].chunks_exact(3).zip(weights) {
-                for c in 0..3 {
-                    pixel[c] += old[c] * weight;
-                }
-            }
-            out.extend(pixel.map(|value| (value + 0.5) as u8));
-        }
-    }
-    Ok(out)
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images};
+    let picture = images::ImageRef::new(width, height, rgb, PixelType::U8x3).context("Wrong pixel count for an AI model.")?;
+    let mut smaller = images::Image::new(to_width, to_height, PixelType::U8x3);
+    Resizer::new().resize(&picture, &mut smaller, &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)))?;
+    Ok(smaller.into_vec())
 }
 
 // RGB pixels as a model reads them: value / 255, then (value - mean) / std, as a red, a green and a blue plane.
@@ -1866,6 +1832,9 @@ fn detect_faces(rgb: &[u8], width: u32, height: u32, min: f64, closer: Option<&m
             places.extend(seen.iter().filter(|face| face.score < min).cloned());
         }
         first.get_or_insert_with(|| faces.clone());
+        if places.as_ref().is_some_and(Vec::is_empty) {
+            break;
+        }
         before = Some((scale, seen));
         scale = (scale * 2.0).min(1.0);
     }
