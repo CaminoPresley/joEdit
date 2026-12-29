@@ -12,7 +12,7 @@ use image::imageops::{self, FilterType};
 use image::RgbaImage;
 use ort::session::Session;
 use rayon::prelude::*;
-use skia_safe::{BlendMode, Canvas, ClipOp, Color, Paint, Point, RRect, Rect, SamplingOptions, TileMode, color_filters, image_filters};
+use skia_safe::{BlendMode, Canvas, ClipOp, Color, Matrix, Paint, Point, RRect, Rect, SamplingOptions, TileMode, color_filters, image_filters};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -689,7 +689,16 @@ fn draw_layer_content(canvas: &Canvas, layer: &Layer, folder: &str, brand: Optio
     }
     if let Some(degrees) = layer.rotate.filter(|d| *d != 0.0 && !d.is_nan()) {
         let centre = Point::new((area.0 + area.2 / 2.0) as f32, (area.1 + area.3 / 2.0) as f32);
-        canvas.rotate(degrees as f32, Some(centre));
+        if picture.is_some() && degrees % 90.0 == 0.0 {
+            // A quarter turn copies the picture's pixels, so they must land on whole ones: a middle between two pixels puts
+            // them half a pixel off, and then they go to the left and up.
+            let turn = Matrix::rotate_deg_pivot(degrees.rem_euclid(360.0) as f32, centre);
+            let corner = turn.map_point((x as f32, y as f32));
+            let off = |at: f32| (at - 0.5).ceil() - at;
+            canvas.translate((off(corner.x), off(corner.y))).concat(&turn);
+        } else {
+            canvas.rotate(degrees as f32, Some(centre));
+        }
     }
 
     if let Some(text) = &layer.text {
@@ -1415,8 +1424,9 @@ const SPREAD: [f32; 3] = [0.229, 0.224, 0.225];
 
 // The cutout model with the same arithmetic in fewer, smaller steps: a third of the time and a fifth of the memory of
 // the published file, for the same mask (libs/cutout/make.py made it). Its weights are places in the published file, so it
-// goes with exactly this one (its SHA-256).
+// goes with exactly this one (its size and SHA-256).
 const CUTOUT_STEPS: &[u8] = include_bytes!("../libs/cutout/cutout.onnx.gz");
+const CUTOUT_BYTES: u64 = 224_005_088;
 const CUTOUT_FILE: &str = "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333";
 
 // About how much memory (GB) the cutout model takes while it runs, for any picture size: with joEdit's own steps, and as
@@ -1424,29 +1434,35 @@ const CUTOUT_FILE: &str = "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025
 const CUTOUT_RAM_GB: f64 = 2.0;
 const PUBLISHED_CUTOUT_RAM_GB: f64 = 9.0;
 
-// The cutout model, ready to run: joEdit's own steps, or the published file when that is another one or they do not load.
+// The cutout model, ready to run: joEdit's own steps, or the published file when that is another revision (another size) or
+// they do not load. A file of the right size that is not the right one is damaged: it could answer with an empty mask.
 fn cutout_model() -> Result<Arc<Mutex<Session>>> {
     use std::io::Read;
     let folder = require_model("cutout")?.join("onnx");
+    let file = folder.join("model.onnx");
     let own_steps = || -> Result<Session> {
         let mut steps = Vec::new();
         flate2::read::GzDecoder::new(CUTOUT_STEPS).read_to_end(&mut steps)?;
         let builder = cpu_session()?.with_config_entry("session.model_external_initializers_file_folder_path", path_string(&folder));
         builder.map_err(|e| anyhow!("{e}"))?.commit_from_memory(&steps).map_err(|e| anyhow!("{e}"))
     };
-    let own = load_model("cutout with joEdit's steps", || {
-        // The file is checked every time, while the model loads from it: that costs no waiting.
-        let (sum, session) = rayon::join(|| sha256_of(&folder.join("model.onnx")), own_steps);
-        if sum? != CUTOUT_FILE {
-            bail!("This is another cutout model.");
+    load_model("cutout", || {
+        let mut own = None;
+        if std::fs::metadata(&file)?.len() == CUTOUT_BYTES {
+            // The file is checked every time, while the model loads from it: that costs no waiting.
+            let (sum, session) = rayon::join(|| sha256_of(&file), own_steps);
+            if sum? != CUTOUT_FILE {
+                bail!("The cutout model is damaged. Delete {} and add it again with: {CLI} install cutout", file.display());
+            }
+            own = session.ok();
         }
-        Ok(Mutex::new(session?))
-    });
-    let needs = if own.is_ok() { CUTOUT_RAM_GB } else { PUBLISHED_CUTOUT_RAM_GB };
-    if let Some(warning) = cutout_warning(needs, hardware().ram_gb) {
-        warn(&warning);
-    }
-    own.or_else(|_| onnx_model("cutout", "onnx/model.onnx"))
+        let needs = if own.is_some() { CUTOUT_RAM_GB } else { PUBLISHED_CUTOUT_RAM_GB };
+        if let Some(warning) = cutout_warning(needs, hardware().ram_gb) {
+            warn(&warning);
+        }
+        let published = || cpu_session()?.commit_from_file(&file).map_err(|e| anyhow!("Could not load {}: {e}", file.display()));
+        Ok(Mutex::new(own.map_or_else(published, Ok)?))
+    })
 }
 
 /// What to say on a computer with so little memory (GB, 0 = not known) that a cutout may be slow.
@@ -1470,7 +1486,10 @@ fn find_subject(picture: &RgbaImage) -> Result<Subject> {
     let model = cutout_model()?;
     // Scaled by the brightest value, minus the ImageNet averages, as planes of R, G and B.
     let side = MASK_SIDE as u32;
-    let small = scale_picture(picture, side, side);
+    // It reads the colors of see-through parts too, so those stay as they are: a black subject on see-through white must not
+    // end up on black.
+    let opaque = picture.pixels().all(|p| p.0[3] == 255);
+    let small = if opaque { scale_picture(picture, side, side) } else { imageops::resize(picture, side, side, FilterType::Lanczos3) };
     let brightest = f32::from(small.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).max().unwrap_or(0).max(1));
     let plane = MASK_SIDE * MASK_SIDE;
     let mut pixels = vec![0f32; 3 * plane];

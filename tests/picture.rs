@@ -361,8 +361,38 @@ fn cutout_refuses_a_damaged_model() {
     let (home, model) = home_for_cutout("damaged-cutout");
     fs::File::create(model.join("model.onnx")).unwrap().set_len(224_005_088).unwrap();
     let made = cli_in(&home, &home, &["picture", "cutout", &subject(), "cut.png"], &[]);
-    assert!(made.code == 1 && made.stderr.contains("Could not load"), "{} {}", made.stdout, made.stderr);
+    assert!(made.code == 1 && made.stderr.contains("damaged") && made.stderr.contains("install cutout"), "{} {}", made.stdout, made.stderr);
     assert!(!home.join("cut.png").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn cutout_refuses_a_model_with_one_wrong_byte() {
+    use std::os::unix::fs::FileExt;
+    if !has_model("cutout") {
+        return skip("cutout model not installed");
+    }
+    // It loads and runs, but finds nothing in any picture.
+    let (home, model) = home_for_cutout("one-byte-cutout");
+    let real = lib().join(".models").join(joedit::core::shared::AI_MODELS["cutout"].repo).join("onnx").join("model.onnx");
+    fs::copy(&real, model.join("model.onnx")).unwrap();
+    fs::OpenOptions::new().write(true).open(model.join("model.onnx")).unwrap().write_all_at(&[0x7d], 112_002_545).unwrap();
+    let made = cli_in(&home, &home, &["picture", "cutout", &subject(), "cut.png"], &[]);
+    assert!(made.code == 1 && made.stderr.contains("damaged") && made.stderr.contains("install cutout"), "{} {}", made.stdout, made.stderr);
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn cutout_sees_a_black_subject_on_see_through_white() {
+    if !has_model("cutout") {
+        return skip("cutout model not installed");
+    }
+    setup();
+    let ball = |x: u32, y: u32| ((f64::from(x) - 384.0) / 155.0).hypot((f64::from(y) - 240.0) / 155.0) < 1.0;
+    paint(&file("black-ball.png"), 768, 480, |x, y| if ball(x, y) { BLACK } else { [255, 255, 255, 0] });
+    let made = ok_json(&["picture", "cutout", &file("black-ball.png"), &file("black-ball-cut.png")]);
+    assert!(made["subject"] == true, "{made}");
+    near(made["coverage"].as_f64().unwrap(), 0.205, 0.01);
 }
 
 #[test]
@@ -556,6 +586,24 @@ fn quarter_turns_of_a_picture_layer_are_exact() {
         ok(&["picture", "compose", &file("quarter.json"), &file("quarter.png")]);
         let reds: Vec<u8> = rgba(&file("quarter.png"), None).chunks(4).map(|p| p[0]).filter(|red| *red > 0).collect();
         assert!(reds.len() == 40 * 31 && reds.iter().all(|red| *red == 255), "{degrees} degrees: {} pixels, some partly red", reds.len());
+    }
+}
+
+#[test]
+fn a_quarter_turn_around_half_a_pixel_keeps_every_row() {
+    setup();
+    // An odd and an even side: the middle of the turn lies between two pixels.
+    paint(&file("six-grays.png"), 3, 2, |x, y| {
+        let gray = [[15, 30, 45], [60, 75, 90]][y as usize][x as usize];
+        [gray, gray, gray, 255]
+    });
+    let (right, left) = ([60, 15, 75, 30, 90, 45], [45, 90, 30, 75, 15, 60]);
+    for (degrees, expected) in [(90, right), (810, right), (270, left), (-90, left), (-450, left)] {
+        let design = json!({ "width": 14, "height": 14, "background": "none", "layers": [{ "image": "six-grays.png", "x": 4, "y": 4, "rotate": degrees }] });
+        fs::write(file("six-grays.json"), design.to_string()).unwrap();
+        ok(&["picture", "compose", &file("six-grays.json"), &file("six-grays-turned.png")]);
+        let seen: Vec<u8> = rgba(&file("six-grays-turned.png"), None).chunks(4).filter(|p| p[3] > 0).map(|p| p[0]).collect();
+        assert_eq!(seen, expected, "{degrees} degrees");
     }
 }
 
