@@ -21,7 +21,7 @@ use skia_safe::{
 use std::cell::{RefCell, RefMut};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command as Process, Stdio};
@@ -118,7 +118,13 @@ fn open_chrome(profile: &Path, timeout: Duration) -> Result<Chrome> {
     let mut command = Process::new(find_chrome()?);
     command
         .arg(format!("--user-data-dir={}", path_string(profile)))
-        .args(["--headless=new", "--remote-debugging-port=0", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check", "--mute-audio", "--allow-file-access-from-files", "about:blank"])
+        .args(["--headless=new", "--remote-debugging-port=0", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check", "--mute-audio", "--allow-file-access-from-files"])
+        // A screenshot does not wait for the screen's next refresh (3 times faster).
+        .args(["--disable-frame-rate-limit", "--disable-gpu-vsync"])
+        // The same picture on every system: sRGB colors, and text without the screen's colored edges or hinting.
+        .args(["--force-color-profile=srgb", "--disable-lcd-text", "--font-render-hinting=none"])
+        // Nothing goes online by itself, and the Mac's keychain is left alone.
+        .args(["--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-extensions", "--use-mock-keychain", "--password-store=basic", "about:blank"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -273,51 +279,142 @@ impl Drop for Chrome {
         let _ = self.process.kill();
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && matches!(self.process.try_wait(), Ok(None)) {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
 
-// Script added to every page before it loads. It replaces the page's clock with one joEdit controls,
-// and adds the fonts that come with joEdit.
+// Script added to every page before it loads: the page's clock is joEdit's, and Math.random gives the same numbers in
+// every run. __joeditSeek draws the moment t and answers whether the page stands still there: nothing in it is
+// scheduled or moving, and nothing was changed.
+const CLOCK_JS: &str = r##"(() => {
+  const START = 1700000000000;
+  const wait = window.setTimeout.bind(window), stamp = performance.now.bind(performance);
+  let now = 0, queue = [], timers = [], nextId = 1, drawing = false, changed = false, first = true;
+  window.requestAnimationFrame = (cb) => { const id = nextId++; queue.push([id, cb]); return id; };
+  window.cancelAnimationFrame = (id) => { queue = queue.filter((q) => q[0] !== id); };
+  performance.now = () => now;
+  const RealDate = Date;
+  window.Date = new Proxy(RealDate, {
+    construct: (date, a, target) => Reflect.construct(date, a.length ? a : [START + now], target),
+    apply: () => new RealDate(START + now).toString(),
+  });
+  RealDate.now = () => START + now;
+  let seed = 20260101;
+  Math.random = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+
+  // Timers go off when the clock reaches them, in order. One without a delay goes off at once, as in any page, and so
+  // does one the page itself waits for while it draws a frame (`real`: when it would go off on a real clock).
+  const run = async (timer) => {
+    if (timer.every) timer.due += timer.every;
+    else timers = timers.filter((t) => t !== timer);
+    try { typeof timer.cb === "function" ? timer.cb(...timer.args) : (0, eval)(String(timer.cb)); } catch (error) { reportError(error); }
+    await null;
+  };
+  const addTimer = (cb, delay, args, repeat) => {
+    delay = Math.max(0, Number(delay) || 0);
+    const timer = { id: nextId++, cb, args, due: now + delay, every: repeat ? Math.max(4, delay) : 0, real: drawing ? stamp() + delay : Infinity };
+    timers.push(timer);
+    if (delay < 1 && !repeat) wait(() => { if (timers.includes(timer)) run(timer); }, 0);
+    return timer.id;
+  };
+  window.setTimeout = (cb, delay, ...args) => addTimer(cb, delay, args, false);
+  window.setInterval = (cb, delay, ...args) => addTimer(cb, delay, args, true);
+  window.clearTimeout = window.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
+  const runTimers = async (until) => {
+    for (let n = 0; n < 100000; n++) {
+      const next = timers.reduce((a, b) => (b.due < (a?.due ?? Infinity) ? b : a), null);
+      if (!next || next.due > until) return;
+      now = Math.max(now, next.due);
+      await run(next);
+      meet();
+    }
+  };
+  // Wait for something the page does while it draws a frame.
+  const finish = async (work) => {
+    let done = false;
+    const watch = async () => {
+      while (!done) {
+        await new Promise((r) => wait(r, 2));
+        const next = timers.find((t) => t.real <= stamp());
+        if (!done && next) await run({ ...next, every: 0 }), (timers = timers.filter((t) => t !== next));
+      }
+    };
+    watch();
+    try { return await work; } finally { done = true; }
+  };
+
+  // CSS transitions and animations (and element.animate) start at the moment they first show up.
+  const born = new WeakMap();
+  const meet = () => {
+    const all = document.getAnimations();
+    for (const a of all) if (!born.has(a)) born.set(a, first ? 0 : now);
+    return all;
+  };
+  // Put them all at the clock's time. Answers whether any still moves.
+  const animate = () => {
+    let moving = false;
+    for (const a of meet()) {
+      if (a.timeline !== document.timeline || !a.playbackRate) continue; // moved by scrolling, or not at all
+      const end = a.effect?.getComputedTiming().endTime ?? 0, rate = a.playbackRate;
+      const time = (now - born.get(a)) * rate + (rate < 0 ? end : 0);
+      const over = rate < 0 ? time <= 0 : time >= end;
+      moving ||= !over;
+      if (over && Number.isFinite(end)) { if (a.playState !== "finished") a.finish(); }
+      else { a.pause(); a.currentTime = time; }
+    }
+    return moving;
+  };
+
+  window.joedit = Object.assign({ time: 0 }, INFO);
+  const observer = new MutationObserver(() => { changed = true; });
+  observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  window.__joeditSeek = async (t) => {
+    drawing = true;
+    await finish(runTimers(t * 1000));
+    now = t * 1000;
+    window.joedit.time = t;
+    const callbacks = queue; queue = [];
+    for (const [, cb] of callbacks) { try { cb(now); } catch (error) { reportError(error); } }
+    animate();
+    if (window.gsap) window.gsap.globalTimeline.seek(t);
+    for (const svg of document.querySelectorAll("svg")) if (!svg.ownerSVGElement) { svg.pauseAnimations(); svg.setCurrentTime(t); }
+    for (const v of document.querySelectorAll("video")) {
+      if (v.error || v.networkState === 3) continue; // no such video: it would never answer
+      v.pause();
+      const at = v.loop && v.duration ? t % v.duration : Math.min(t, v.duration || t);
+      if (Math.abs(v.currentTime - at) > 0.001) await new Promise((r) => { v.onseeked = r; v.currentTime = at; });
+    }
+    if (window.joedit.render) await finish(window.joedit.render(t));
+    const moving = animate(); // also what render just started
+    first = drawing = false;
+    const same = !changed && !observer.takeRecords().length;
+    changed = false;
+    return same && !moving && !queue.length && !timers.length && !window.joedit.render && !window.gsap
+      && !document.querySelector("video, iframe, object, embed, marquee, animate, animateTransform, animateMotion, set")
+      && ![...document.images].some((i) => /gif|webp|apng/i.test(i.currentSrc.slice(-200) + i.currentSrc.slice(0, 40)));
+  };
+  document.addEventListener("DOMContentLoaded", () => {
+    const style = document.createElement("style");
+    style.textContent = FONTS;
+    document.head.prepend(style);
+  });
+})();"##;
+
+// The clock script for a page: with what window.joedit tells it, and joEdit's fonts.
 fn clock_script(info: &Value) -> String {
     // The fonts as files (written from the built-in ones the first time).
     let fonts = fonts_folder().ok();
     let font_faces: String = FONT_FAMILIES
         .iter()
-        .filter_map(|(file, family)| Some(format!("@font-face{{font-family:'{family}';src:url('{}')}}", sound::file_url(fonts.as_ref()?.join(file)).ok()?)))
+        .filter_map(|(file, family)| Some(format!("@font-face{{font-family:'{family}';font-weight:100 900;src:url('{}')}}", sound::file_url(fonts.as_ref()?.join(file)).ok()?)))
         .collect();
-    let info = json_text(info);
-    let font_faces = json_text(&font_faces);
-    format!(
-        r#"(() => {{
-    let now = 0, queue = [], nextId = 1;
-    const start = 1700000000000;
-    window.requestAnimationFrame = (cb) => {{ const id = nextId++; queue.push([id, cb]); return id; }};
-    window.cancelAnimationFrame = (id) => {{ queue = queue.filter((q) => q[0] !== id); }};
-    performance.now = () => now;
-    Date.now = () => start + now;
-    window.joedit = Object.assign({{ time: 0 }}, {info});
-    window.__joeditSeek = async (t) => {{
-      now = t * 1000;
-      window.joedit.time = t;
-      const callbacks = queue; queue = [];
-      for (const [, cb] of callbacks) cb(now);
-      for (const a of document.getAnimations()) {{ a.pause(); a.currentTime = now; }}
-      if (window.gsap) window.gsap.globalTimeline.seek(t);
-      for (const v of document.querySelectorAll('video')) {{
-        v.pause();
-        if (Math.abs(v.currentTime - t) > 0.001) await new Promise((r) => {{ v.onseeked = r; v.currentTime = Math.min(t, v.duration || t); }});
-      }}
-      if (window.joedit.render) await window.joedit.render(t);
-    }};
-    document.addEventListener('DOMContentLoaded', () => {{
-      const style = document.createElement('style');
-      style.textContent = {font_faces};
-      document.head.prepend(style);
-    }});
-  }})();"#
-    )
+    CLOCK_JS.replace("INFO", &json_text(info)).replace("FONTS", &json_text(&font_faces))
 }
 
 /// An HTML page open in Chrome (see `with_page`): its DevTools connection and session.
@@ -334,9 +431,9 @@ impl Page {
     }
 
     /// Move the page's virtual clock to `time` seconds (animations, timers and requestAnimationFrame follow it).
-    pub fn seek(&mut self, time: f64) -> Result<()> {
-        self.evaluate(&format!("window.__joeditSeek({time})"))?;
-        Ok(())
+    /// Answers whether the page stands still there: nothing in it moves or waits to move.
+    pub fn seek(&mut self, time: f64) -> Result<bool> {
+        Ok(self.evaluate(&format!("window.__joeditSeek({time})"))? == true)
     }
 
     /// Run JavaScript in the page and return its (JSON) result.
@@ -354,10 +451,10 @@ impl Page {
         self.chrome.errors.clone()
     }
 
-    /// A screenshot of the page: format "png" or "jpeg".
+    /// A screenshot of the page: format "png" or "jpeg" (much faster).
     pub fn screenshot(&mut self, format: &str) -> Result<Vec<u8>> {
         use base64::Engine;
-        let params = if format == "png" { json!({ "format": format }) } else { json!({ "format": format, "quality": 92 }) };
+        let params = if format == "png" { json!({ "format": format, "optimizeForSpeed": true }) } else { json!({ "format": format, "quality": 95 }) };
         let shot = self.send("Page.captureScreenshot", params)?;
         let data = shot["data"].as_str().context("Chrome sent no screenshot.")?;
         Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
@@ -483,64 +580,123 @@ fn sound_info(sound: &str, fps: f64) -> Result<SoundInfo> {
 /// Render an HTML page (with its animations) to a video, frame by frame.
 pub fn render(file: &str, output: &str, options: &RenderOptions) -> Result<Drawn> {
     let fps = options.fps.unwrap_or(30.0);
-    let transparent = options.transparent;
     let frames = js_round(options.duration * fps).max(1.0) as u32;
     let audio = options.audio.as_deref().map(|sound| sound_info(sound, fps)).transpose()?;
-
-    // Chrome's screenshots go straight into ffmpeg: JPEG when opaque (fast), PNG when see-through.
-    let format = if transparent { "png" } else { "jpeg" };
-    let mut args = strings!["-hide_banner", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", fps, "-c:v", if transparent { "png" } else { "mjpeg" }, "-i", "-"];
-    if let Some(sound) = &options.audio {
-        args.extend(strings!["-i", sound, "-map", "0:v", "-map", "1:a:0", "-c:a", "aac", "-shortest"]);
-    }
+    let mut page_options = options.page(options.duration, audio.as_ref().map(serde_json::to_value).transpose()?);
     // Most video formats need an even width and height.
-    if !output.ends_with(".gif") {
-        args.extend(strings!["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
+    if !has_extension(output, &["gif"]) {
+        (page_options.width, page_options.height) = (even(f64::from(page_options.width)), even(f64::from(page_options.height)));
     }
-    args.extend(video_encoder(output, transparent, false));
-    args.push(output.to_string());
-    // Tagged BT.709 like every video joEdit writes (shared's bt709). Its messages go to a file, not a pipe.
-    let (messages, stderr) = Messages::new()?;
-    let mut command = Process::new(FFMPEG.as_str());
-    command.args(bt709(&args)).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(stderr);
-    let mut encoder = spawn_safely(&mut command).map_err(|error| anyhow!("ffmpeg failed: {error}"))?;
-    let mut stdin = encoder.stdin.take();
-
-    let page_options = options.page(options.duration, audio.as_ref().map(serde_json::to_value).transpose()?);
-    let drawn = with_page(file, &page_options, |page| {
-        for n in 0..frames {
-            let time = f64::from(n) / fps;
-            page.seek(time).map_err(|error| anyhow!("{error} (at {} s)", round(time)))?;
-            let image = page.screenshot(format)?;
-            // Writing waits while ffmpeg is busy, so memory does not fill up. It fails if ffmpeg stopped (its error says why).
-            if stdin.as_mut().is_some_and(|pipe| pipe.write_all(&image).is_err()) {
-                break;
+    let (width, height) = (page_options.width, page_options.height);
+    let video = VideoOptions { width, height, fps, audio: options.audio.clone(), audio_end: Some(f64::from(frames) / fps), transparent: options.transparent, draft: false };
+    let mut writer = FrameWriter::new(output, &video)?;
+    // Screenshots are decoded and encoded on another thread, while Chrome draws the next frame. None: the same again.
+    let (send, shots) = mpsc::sync_channel::<Option<Vec<u8>>>(3);
+    std::thread::scope(|threads| {
+        let writing = threads.spawn(move || -> Result<()> {
+            for shot in shots {
+                match shot {
+                    Some(shot) => writer.write_picture(&shot)?,
+                    None => writer.write_again()?,
+                }
             }
-        }
-        Ok(page.errors())
-    });
-    drop(stdin);
-    if drawn.is_err() {
-        let _ = encoder.kill();
-    }
-    let status = encoder.wait()?;
-    let warnings = drawn?;
-    if !status.success() {
-        bail!("ffmpeg failed: {}", messages.read().trim());
-    }
-    Ok(Drawn { frames, warnings })
+            writer.finish()
+        });
+        let drawn = with_page(file, &page_options, |page| {
+            let mut last: Vec<u8> = Vec::new();
+            let mut resting = false; // the page stood still for two pictures: it is not photographed again until it moves
+            for n in 0..frames {
+                let time = f64::from(n) / fps;
+                let still = page.seek(time).map_err(|error| anyhow!("{error} (at {} s)", round(time)))?;
+                let mut shot = None;
+                if !(still && resting) {
+                    // JPEG while the page moves (fast), PNG when it can be see-through or stands still (lossless).
+                    let picture = page.screenshot(if options.transparent || still { "png" } else { "jpeg" })?;
+                    resting = still && picture == last;
+                    if picture != last {
+                        last.clone_from(&picture);
+                        shot = Some(picture);
+                    }
+                }
+                if send.send(shot).is_err() {
+                    break; // the encoder stopped: its error says why
+                }
+            }
+            Ok(page.errors())
+        });
+        drop(send);
+        let written = writing.join().map_err(|_| anyhow!("The video encoder thread crashed."))?;
+        let warnings = drawn?;
+        written?;
+        Ok(Drawn { frames, warnings })
+    })
 }
 
 /// Save one frame of an HTML page as a picture (options.duration 0 = max(time, 1)). Quick way to look at an
-/// animation at a moment.
+/// animation at a moment: every frame before it is run too (not photographed), so it shows what `render` shows.
 /// warnings: what went wrong in the page (script errors, console.error, files it could not load).
 pub fn still(file: &str, output: &str, time: f64, options: &RenderOptions) -> Result<Drawn> {
     let duration = if options.duration > 0.0 { options.duration } else { time.max(1.0) };
+    let fps = options.fps.unwrap_or(30.0);
     with_page(file, &options.page(duration, None), |page| {
+        for n in 0..(time * fps - 1e-6).ceil().max(0.0) as u32 {
+            page.seek(f64::from(n) / fps)?;
+        }
         page.seek(time)?;
-        fs::write(output, page.screenshot("png")?)?;
+        let picture = page.screenshot("png")?;
+        if has_extension(output, &["png"]) {
+            fs::write(output, picture)?;
+        } else {
+            save_picture(&picture_from_bytes(&picture)?, output, 0)?;
+        }
         Ok(Drawn { frames: 1, warnings: page.errors() })
     })
+}
+
+// ---------- Frames into a video file ----------
+
+// Writes frames into a video: pictures from Chrome, or a Skia canvas's pixels. Encoding runs on another thread.
+struct FrameWriter {
+    writer: WriterBehind,
+    see_through: bool, // the video keeps transparency
+    last: Vec<u8>,     // the last frame, as written
+}
+
+impl FrameWriter {
+    fn new(output: &str, options: &VideoOptions) -> Result<FrameWriter> {
+        let see_through = options.transparent && has_extension(output, &["mov", "webm", "gif"]);
+        Ok(FrameWriter { writer: write_video(output, options)?.behind(3), see_through, last: Vec::new() })
+    }
+
+    // A frame as a picture file's bytes (Chrome's screenshot).
+    fn write_picture(&mut self, picture: &[u8]) -> Result<()> {
+        let image = Image::from_encoded(skia_safe::Data::new_copy(picture)).context("Could not read Chrome's screenshot.")?;
+        self.write_image(&image)
+    }
+
+    // A frame as a Skia image.
+    fn write_image(&mut self, image: &Image) -> Result<()> {
+        // A video that keeps no transparency gets the picture as it is over black: that is what premultiplied pixels are.
+        let alpha = if self.see_through { skia_safe::AlphaType::Unpremul } else { skia_safe::AlphaType::Premul };
+        let info = skia_safe::ImageInfo::new(image.dimensions(), skia_safe::ColorType::RGBA8888, alpha, None);
+        let row = info.min_row_bytes();
+        self.last.resize(row * image.height() as usize, 0);
+        if !image.read_pixels(&info, &mut self.last, row, (0, 0), skia_safe::image::CachingHint::Disallow) {
+            bail!("Could not read the frame.");
+        }
+        self.write_again()
+    }
+
+    // The same frame once more.
+    fn write_again(&mut self) -> Result<()> {
+        let mut pixels = self.writer.spare(self.last.len());
+        pixels.copy_from_slice(&self.last);
+        self.writer.write(pixels)
+    }
+
+    fn finish(self) -> Result<()> {
+        self.writer.finish()
+    }
 }
 
 // ---------- The Canvas 2D context: the browser's drawing API, drawn by Skia ----------
