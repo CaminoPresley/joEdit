@@ -2604,12 +2604,21 @@ pub fn reframe_follow_to(input: &str, output: &str, aspect: &str, every: f64, sm
     let audio = source.has_audio.then(|| input.to_string());
     let mut writer = write_video(output, &VideoOptions { width: made_width, height: made_height, fps, audio, transparent: stays_see_through(&source, output), ..Default::default() })?.behind(3);
     let mut readback = Reader::new(made_width, made_height, &Format::RGBA, 3)?;
-    let mut frames = read_frames(input, &FrameOptions { fps: Some(fps), on_screen: true, ..Default::default() })?.ahead(3);
+    // Only the part of the frame that the crop comes to is read (and a few pixels more, for the ones between).
+    let reach = |axis: usize, crop: f64, whole: u32| {
+        let first = follow.frames.iter().map(|at| at[axis]).fold(f64::INFINITY, f64::min);
+        let last = follow.frames.iter().map(|at| at[axis]).fold(0.0, f64::max) + crop;
+        let first = ((first / 2.0).floor() * 2.0 - 4.0).max(0.0);
+        (first, ((last / 2.0).ceil() * 2.0 + 4.0).min(f64::from(whole & !1)) - first)
+    };
+    let ((left, wide), (top, high)) = (reach(0, follow.width, source.width), reach(1, follow.height, source.height));
+    let part = FrameOptions { fps: Some(fps), on_screen: true, width: Some(wide as u32), height: Some(high as u32), graph: Some(format!("[0:v:0]crop={wide}:{high}:{left}:{top}[pre]")), ..Default::default() };
+    let mut frames = read_frames(input, &part)?.ahead(3);
     let mut places = follow.frames.iter().chain(std::iter::repeat(&follow.frames[follow.frames.len() - 1]));
     while let Some(frame) = frames.next().transpose()? {
         let picture = Picture::from_frame(&frame.pixels, frame.width, frame.height, &Format::RGBA)?;
         let [x, y] = places.next().copied().unwrap_or_default();
-        let shift = [(f64::from(frame.width) - follow.width) / 2.0 - x, (f64::from(frame.height) - follow.height) / 2.0 - y].map(|v| v as f32);
+        let shift = [(wide - follow.width) / 2.0 - (x - left), (high - follow.height) / 2.0 - (y - top)].map(|v| v as f32);
         let mut cropped = shader.draw(across, down, &[&picture], &[("shift", &shift), ("turn", &[1.0, 0.0]), ("size", &[1.0])])?;
         if (made_width, made_height) != (across, down) {
             cropped = cropped.resized(made_width, made_height)?;
@@ -2640,7 +2649,7 @@ pub struct Centre {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SubjectPath {
     pub centres: Vec<Centre>,
-    pub cuts: Vec<f64>, // when a new shot begins, in seconds
+    pub cuts: Vec<f64>, // when a new shot begins, in seconds (only where the subject jumps)
     pub found: usize,
     pub cached: usize,
 }
@@ -2666,6 +2675,12 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
     let key = hex::encode(Sha256::digest(id.as_bytes()))[..16].to_string();
     let cache_file = full.parent().unwrap_or(Path::new(".")).join(".joedit-cache").join("follow").join(format!("{key}.json"));
     // Grid time → [x, y] of the subject (null: none there). No samples yet (or a broken file): start fresh.
+    let save = |saved: &Map<String, Value>| {
+        // A folder we cannot write to (a camera card, a shared drive): it works, just without the cache.
+        if cache_file.parent().is_some_and(|folder| fs::create_dir_all(folder).is_ok()) {
+            let _ = fs::write(&cache_file, json_text(saved));
+        }
+    };
     let mut saved: Map<String, Value> = fs::read(&cache_file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
 
     // Grid times that cover the range, one step either side so the smoothing has context.
@@ -2674,11 +2689,8 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
     let times: Vec<f64> = (first..=last).map(|k| round_to(k as f64 * every, 3)).collect();
     let missing: Vec<f64> = times.iter().copied().filter(|t| !saved.contains_key(&t.to_string())).collect();
     let cached = times.len() - missing.len();
-    // The cuts in the range, for a path of its own in every shot.
-    let cuts_key = format!("cuts {} {}", round_to(from, 3), round_to(to, 3));
-    let known = saved.get(&cuts_key).and_then(|cuts| serde_json::from_value::<Vec<f64>>(cuts.clone()).ok());
 
-    if !missing.is_empty() || known.is_none() {
+    if !missing.is_empty() {
         // The missing times as runs of neighbouring grid times: only these are looked at, not the cached ones between them.
         let mut runs: Vec<Vec<f64>> = Vec::new();
         for &t in &missing {
@@ -2720,19 +2732,7 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
         for t in &missing {
             saved.entry(t.to_string()).or_insert(Value::Null); // past the end of the video
         }
-        if known.is_none() {
-            let source = info(input)?;
-            let fps = edit_fps(&source);
-            let moves = camera_moves(input, &source, fps, Some([from, to]))?;
-            let cuts: Vec<f64> = moves.iter().enumerate().skip(1).filter(|(_, moved)| moved.is_none()).map(|(n, _)| round_to(from + n as f64 / fps, 4)).collect();
-            saved.insert(cuts_key.clone(), json!(cuts));
-        }
-        // A folder we cannot write to (a camera card, a shared drive): it works, just without the cache.
-        if let Some(folder) = cache_file.parent()
-            && fs::create_dir_all(folder).is_ok()
-        {
-            let _ = fs::write(&cache_file, json_text(&saved));
-        }
+        save(&saved);
     }
 
     // Frames with no subject keep the last centre (before the subject first shows up: where it first shows up; the
@@ -2740,7 +2740,7 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
     let seen: Vec<Option<[f64; 2]>> = times.iter().map(|time| saved.get(&time.to_string()).and_then(|v| serde_json::from_value::<[f64; 2]>(v.clone()).ok())).collect();
     let found = seen.iter().flatten().count();
     let mut held = seen.iter().flatten().next().copied().unwrap_or([0.5, 0.5]);
-    let centres = times
+    let centres: Vec<Centre> = times
         .iter()
         .zip(&seen)
         .map(|(&time, centre)| {
@@ -2750,7 +2750,27 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64) -> Result<Subje
             Centre { time, x: held[0], y: held[1] }
         })
         .collect();
-    let cuts = saved.get(&cuts_key).and_then(|cuts| serde_json::from_value(cuts.clone()).ok()).unwrap_or_default();
+    // The crop gets a path of its own in every shot: where the subject jumps from one look to the next, there may be a cut.
+    let mut cuts: Vec<f64> = Vec::new();
+    let jumps = centres.windows(2).filter(|pair| (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y) > 0.08);
+    for [a, b] in jumps.map(|pair| [pair[0].time, pair[1].time]) {
+        let key = format!("cuts {a} {b}");
+        let known = saved.get(&key).and_then(|cuts| serde_json::from_value::<Vec<f64>>(cuts.clone()).ok());
+        let between = match known {
+            Some(between) => between,
+            None => {
+                let source = info(input)?;
+                let fps = edit_fps(&source);
+                let moves = camera_moves(input, &source, fps, Some([a, b + 2.0 / fps]))?;
+                let between: Vec<f64> = moves.iter().enumerate().skip(1).filter(|(_, moved)| moved.is_none()).map(|(n, _)| round_to(a + n as f64 / fps, 4)).collect();
+                saved.insert(key, json!(between));
+                save(&saved);
+                between
+            }
+        };
+        cuts.extend(between);
+    }
+    cuts.dedup();
     Ok(SubjectPath { centres, cuts, found, cached })
 }
 
@@ -3317,7 +3337,11 @@ pub fn interpolate(input: &str, output: &str, fps: f64, method: &str) -> Result<
         AiPart { reads: after - frame, moves: next - frame, writes: pictures(after) - pictures(frame), keeps: pictures(next) - pictures(frame) }
     };
     let model = path_string(ASSETS.join("interpolator").join("rife-v4.6"));
-    let args = |small: &str, big: &str, writes: usize| strings!["-i", small, "-o", big, "-m", model, "-n", writes, "-f", "%08d.png"];
+    // Threads that read, work and write: PNGs keep the graphics chip waiting (twice as fast as its own 1:2:2 in 1080p). In 4K
+    // every one of them holds much more memory.
+    let many = source.width * source.height <= 1920 * 1088 && std::thread::available_parallelism().is_ok_and(|cores| cores.get() >= 8);
+    let threads = if many { "4:3:10" } else { "2:2:4" };
+    let args = |small: &str, big: &str, writes: usize| strings!["-i", small, "-o", big, "-m", model, "-n", writes, "-f", "%08d.png", "-j", threads];
     // Nothing is made up between two shots: the last frame before the cut stays until the next shot begins.
     let cuts: Vec<bool> = camera_moves(input, &source, fraction(&rate), None)?.iter().map(Option::is_none).collect();
     let own = |picture: usize| {
