@@ -1600,7 +1600,7 @@ pub fn stems(input: &str, folder: &str, only: &str, model: &str) -> Result<Answe
         }
         crate::areas::sound::write_wav_16(&file_in(folder, &format!("{name}.wav")), &stem, STEMS_RATE)?;
     }
-    answer(json!({ "folder": folder, "stems": names, "device": "cpu", "seconds": round_to(seconds, 1), "loadSeconds": round_to(load_seconds, 1) }))
+    answer(json!({ "folder": folder, "stems": names, "device": ai_device(), "seconds": round_to(seconds, 1), "loadSeconds": round_to(load_seconds, 1) }))
 }
 
 // ---------- Commands ----------

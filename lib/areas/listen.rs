@@ -2338,10 +2338,23 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
     let heard_end = track.duration.filter(|end| *end < duration - 0.5).unwrap_or(duration);
     let folder = crate::areas::look::run_folder("listen", input, output)?;
     let wave_file = file_in(&folder, "wave.png");
-    wave(input, &wave_file, 1200, 240)?;
-    let level = loudness(input)?;
-    let quiet = silences(input, -35.0, 0.5)?.silences;
+    let (drawn, level, quiet) = std::thread::scope(|scope| {
+        let drawn = scope.spawn(|| wave(input, &wave_file, 1200, 240));
+        let level = scope.spawn(|| loudness(input));
+        let quiet = silences(input, -35.0, 0.5);
+        (drawn.join(), level.join(), quiet)
+    });
+    drawn.map_err(|_| anyhow!("The wave picture failed."))??;
+    let (level, quiet) = (level.map_err(|_| anyhow!("The loudness could not be measured."))??, quiet?.silences);
     let mut out = json!({ "file": input, "folder": folder, "duration": round(duration), "wave": wave_file, "loudness": level, "silences": quiet });
+    // The words are worked out beside the rest, except where what is heard decides whether there are any (see below).
+    let clap = is_model_installed("sounds");
+    let words_file = file_in(&folder, "words.json");
+    let write_words = {
+        let (input, words_file) = (input.to_string(), words_file.clone());
+        move || transcribe(&input, &words_file, "base", "")
+    };
+    let writing = (is_model_installed("whisper") && level.lufs >= -40.0 && !(clap && duration > 600.0)).then(|| std::thread::spawn(write_words.clone()));
     // The beat: every beat time only while the list stays short. The beat tracker carries the pulse on through
     // silence: beats there are left out.
     out["beats"] = match beats(input, 4) {
@@ -2364,7 +2377,6 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
     };
     // Speech, music, silence and noise, stretch by stretch.
     let mut missing = Vec::new();
-    let clap = is_model_installed("sounds");
     if !clap {
         missing.push("sounds");
     }
@@ -2380,8 +2392,10 @@ pub fn hear(input: &str, output: Option<&str>, window: Option<f64>) -> Result<An
     } else if clap && duration > 600.0 && !heard.iter().any(|p| p.kind == "speech" || p.label == "singing") {
         transcript = json!({ "skipped": format!("no speech or singing heard (sounds model). If there is some: {CLI} listen transcribe") });
     } else {
-        let words_file = file_in(&folder, "words.json");
-        let said = transcribe(input, &words_file, "base", "")?;
+        let said = match writing {
+            Some(writing) => writing.join().map_err(|_| anyhow!("Speech to text stopped."))??,
+            None => write_words()?,
+        };
         let file = read_json(&words_file)?;
         let words: Vec<(f64, f64)> = file["words"].as_array().into_iter().flatten().filter_map(|w| Some((w["start"].as_f64()?, w["end"].as_f64()?))).collect();
         // A word that lasts longer than a second was stretched over the noise or silence before it.

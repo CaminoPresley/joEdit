@@ -133,7 +133,7 @@ fn cancelling_a_job_stops_the_programs_it_started() {
     let folder = DIR.join("cancel");
     fs::create_dir_all(&folder).unwrap();
     let source = path(&folder.join("long.mp4"));
-    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=20", "-c:v", "libx264", "-preset", "ultrafast", &source]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=120", "-c:v", "libx264", "-preset", "ultrafast", &source]);
     let out = path(&folder.join("huge-cancelled.mp4"));
     // The answer comes at once, even to a reader that waits for joEdit's output to close (an agent's shell; on
     // Windows the job used to hold that pipe open until it ended).
@@ -1052,6 +1052,16 @@ print("kept:", sorted(os.listdir(copies)))
     assert!(said.contains("stopped half way") && said.contains("whole: one"), "{said}");
     assert!(said.contains("again: one new revision: two"), "{said}");
     assert!(said.contains("kept: ['text_encoder-nf4-bfloat16-one', 'transformer-nf4-bfloat16-two']"), "{said}");
+}
+
+#[test]
+fn the_image_pack_finds_its_model_in_a_folder_with_brackets() {
+    let folder = file("joEdit [4.1]");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(Path::new(&folder).join("0.safetensors"), "").unwrap();
+    let script = format!("print('found', len(list(run.TextReader(None, {}).files)))", quoted(&folder));
+    let Some(said) = pack_helpers("image", &script) else { return };
+    assert!(said.contains("found 1"), "{said}");
 }
 
 // Run a script with a pack's run.py loaded as `run`, without the pack's AI libraries (they load only when it works), so

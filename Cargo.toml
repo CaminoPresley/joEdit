@@ -18,6 +18,13 @@ path = "lib/joedit.rs"
 test = false
 doctest = false
 
+# A program that stands in for others in the tests (an ffmpeg that goes wrong, nvidia-smi).
+[[bin]]
+name = "fake-program"
+path = "tests/common/fake_program.rs"
+test = false
+doctest = false
+
 [dependencies]
 joedit = { path = "lib" }
 # What lib/joedit.rs names directly (the same versions as lib/Cargo.toml).
