@@ -684,7 +684,8 @@ fn tools() -> Commands {
                             entry.contains_key("state").then_some(Value::Object(entry))
                         })
                         .collect();
-                    return answer(json!({ "jobs": list_jobs(), "workers": workers }));
+                    // compressLater: videos that joEdit will make smaller by itself (see shared's compress_later).
+                    return answer(json!({ "jobs": list_jobs(), "workers": workers, "compressLater": waiting_to_compress() }));
                 }
                 if action == "stop" {
                     return answer(json!({ "stopped": stop_workers() }));
@@ -732,6 +733,10 @@ pub fn run_joedit(argv: &[String]) -> i32 {
         println!("joEdit {VERSION}");
         return 0;
     }
+    if first == COMPRESS_WAITING {
+        compress_waiting();
+        return 0;
+    }
     let rest = argv.get(1..).unwrap_or_default();
     if first == "guide" {
         return guide(rest);
@@ -747,6 +752,7 @@ pub fn run_joedit(argv: &[String]) -> i32 {
             eprintln!("\"{wanted}\" is not a {name} command. Try: {}", try_these(wanted));
             return 1;
         }
+        let _working = working(); // no video is replaced by a smaller one meanwhile
         return run_cli(&format!("joEdit {name}: {CLI} {name} <command> ..."), commands, rest);
     }
     if tools.contains_key(first) {

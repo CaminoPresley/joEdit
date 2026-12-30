@@ -45,7 +45,11 @@ Everything works the same on all three; `doctor` gives each fix for this system.
   `JOEDIT_AI_CPU=1` keeps the first five, searches and stems on the processor. The other models run on the processor.
 - **Who writes the video:** the finished H.264 of `video` and `fx` commands, `picture animate` and `picture parallax` is written by the video hardware where there is some, as sharp as x264 or sharper, with the processor free: Apple's media engine on Macs with Apple Silicon (files mostly 20 to 95% bigger), NVIDIA's encoder on Windows and Linux (about a third bigger).
   Films (`movie`, `film`) use NVIDIA's encoder too, for H.264 and HEVC (`--codec hevc`, two thirds bigger), and x264 and x265 on Macs. x264 also writes what it does better or quicker: drawings (`graphics`), talking photos, small pictures (under 640 pixels wide on Macs, 240 with NVIDIA) and those over 4096, on Macs strong moving grain (the `grain` effect, `--grain` from 0.5) and a few seconds of lighter grain, and with NVIDIA a few seconds of video without grain.
-  If the hardware fails, the processor does the same work again by itself. `JOEDIT_VIDEO_CPU=1` leaves all video to the processor, for the smallest files. Videos are always read by the processor.
+  If the hardware fails, the processor does the same work again by itself. `JOEDIT_VIDEO_CPU=1` leaves all video to the processor. Videos are always read by the processor.
+- **Big files get smaller by themselves:** you have nothing to do and nothing to wait for. When a video from the video hardware (H.264, in an .mp4, .mov or .mkv) was left alone for 10 minutes, joEdit writes it again with x264 in the background, about as small as without the hardware and as sharp to the eye, and puts it in the big one's place: same name, same length, same sound.
+  It has the lowest priority, holds still while any joEdit command works, waits for the charger on a laptop, and ends when no file is left. A file is only replaced by one that has every frame, looks the same and is at least 10% smaller; one that was edited, moved or deleted meanwhile is left alone. Films keep their cached scenes and their review.
+  HEVC, ProRes and films with a `--quality` of their own stay as they are. `jobs list` names the videos still to come (`compressLater`). Need the small file now, to send it? `video compress <file or folder>`.
+  `JOEDIT_COMPRESS=0` turns it off (another number: the minutes to wait), `JOEDIT_COMPRESS_ON_BATTERY=1` does not wait for the charger.
 
 ## Long work
 - **Background:** `--background` on any command answers `{"job": id}` at once. `jobs wait <id>` returns the command's normal result when it is done; `jobs list` shows every job, a running one with its `progress`
@@ -68,7 +72,7 @@ packs                                       add-ons, AI models, assets and packs
 install <name> [--extra 14b] [--accept-licence]   add one, everything for films (`install film`), or 3D things by name (`install 3d:sofa_02`). --extra adds a pack's other models:
                                             videogen 14b; image z-image,upscale; song sft,base,xl
 bench [--only image,song] [--save bench.json]  time, RAM and GPU memory of each installed pack, cold and warm
-jobs list | wait <id> [--timeout 3600] | cancel <id> | stop   background jobs (--background) and loaded packs
+jobs list | wait <id> [--timeout 3600] | cancel <id> | stop   background jobs (--background), loaded packs, and videos that get smaller later
 update [--check]                            the newest joEdit, in place
 guide [topic ...]                           these pages
 --version                                   joEdit X.Y.Z

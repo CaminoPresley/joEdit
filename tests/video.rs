@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use joedit::areas::{look, picture, sound, video};
-use joedit::core::shared::{concat_line, probe};
+use joedit::core::shared::{Smaller, concat_line, has_nvenc, is_hardware_made, make_smaller, probe};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -2018,4 +2018,120 @@ fn a_filler_cut_leaves_the_rest_of_a_long_pause() {
     let result = ok_json(&["video", "remove-fillers", &file("talks-on.wav"), &file("talks-on-cut.wav"), "--transcript", &file("long-pause.json")]);
     let gone = result["before"].as_f64().unwrap() - result["after"].as_f64().unwrap();
     assert!((0.3..=1.0).contains(&gone), "{result}");
+}
+
+// ---------- Smaller files later ----------
+
+/// A video as the video hardware makes it, big and with its mark, on any computer.
+fn made_by_hardware(path: &str, seconds: f64) {
+    run_ffmpeg(&[
+        "-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=size=640x360:rate=30:d={seconds}"), "-f", "lavfi", "-i", &format!("sine=440:d={seconds}"), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "8", "-pix_fmt", "yuv420p",
+        "-bsf:v", "h264_metadata=sei_user_data=8f1d6b52-3c7e-4a95-b2d4-6e917a5c3f28+joEdit video hardware", "-c:a", "aac", path,
+    ]);
+    assert!(is_hardware_made(path));
+}
+
+fn size(path: &str) -> u64 {
+    fs::metadata(path).map_or(0, |facts| facts.len())
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed().as_secs() < 60, "still waiting: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_big_video_gets_smaller_by_itself_and_never_under_a_working_command() {
+    let (big, output, jobs) = (file("later-big.mp4"), file("later.mp4"), file("later-jobs"));
+    made_by_hardware(&big, 3.0);
+    // Half a second of rest, whatever the battery says.
+    let env = [("JOEDIT_JOBS", jobs.as_str()), ("JOEDIT_COMPRESS", "0.008"), ("JOEDIT_COMPRESS_ON_BATTERY", "1")];
+    let notes = |what: &str| fs::read_dir(Path::new(&jobs).join("compress")).into_iter().flatten().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(what)).count();
+    // As if another command worked all the time.
+    fs::create_dir_all(Path::new(&jobs).join("compress")).unwrap();
+    let working = fs::File::create(Path::new(&jobs).join("compress").join("working.lock")).unwrap();
+    working.lock_shared().unwrap();
+    // (convert copies the picture, and its mark.)
+    let run = cli_with(&["video", "convert", &big, &output], &env);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (before, time) = (size(&output), fs::metadata(&output).unwrap().modified().unwrap());
+    assert!(cli_with(&["jobs", "list"], &env).stdout.contains("later.mp4"));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!((size(&output), notes("waiting")), (before, 1), "a command works");
+    working.unlock().unwrap();
+    wait_until("the smaller file", || notes("waiting") == 0);
+    assert!(size(&output) < before * 9 / 10, "{} of {before}", size(&output));
+    assert_eq!(notes("part"), 0);
+    assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), time, "the same video keeps its time");
+    assert_eq!((frame_count(&output), info(&output).has_audio), (90, true));
+    assert!(!is_hardware_made(&output), "a video is compressed once");
+    assert!(is_hardware_made(&big), "no command made this one: it is left alone");
+    // A video without the mark is left alone, and so is every video when this is turned off.
+    assert_eq!(cli_with(&["video", "convert", &output, &file("later-again.mp4")], &env).code, 0);
+    assert_eq!(notes("waiting"), 0);
+    assert_eq!(cli_with(&["video", "convert", &big, &file("later-off.mp4")], &[env[0], ("JOEDIT_COMPRESS", "0")]).code, 0);
+    assert_eq!(notes("waiting"), 0);
+}
+
+#[test]
+fn a_video_edited_while_it_is_compressed_stays_as_edited() {
+    let (path, new) = (file("edited-meanwhile.mp4"), file("edited-new.mp4"));
+    made_by_hardware(&path, 20.0);
+    made_by_hardware(&new, 1.0);
+    let (result, edit) = std::thread::scope(|scope| {
+        let result = scope.spawn(|| make_smaller(&path, "h264", false));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        // (Windows does not replace a file that ffmpeg reads.)
+        let edited = fs::rename(&new, &path).is_ok();
+        (result.join().unwrap().unwrap(), edited.then(|| frame_count(&path)))
+    });
+    match edit {
+        Some(frames) => assert!(matches!(result, Smaller::Changed) && frames == 30 && is_hardware_made(&path)),
+        None => assert!(cfg!(windows) && matches!(result, Smaller::Done { .. })),
+    }
+}
+
+#[test]
+fn compress_makes_joedits_own_videos_smaller_and_no_others() {
+    let folder = file("compress");
+    fs::create_dir_all(Path::new(&folder).join("in it")).unwrap();
+    fs::create_dir_all(Path::new(&folder).join(".cache")).unwrap();
+    let [one, two, hidden, camera] = ["one.mp4", "in it/zwei ü.mov", ".cache/part.mp4", "camera.mp4"].map(|name| Path::new(&folder).join(name).to_string_lossy().into_owned());
+    for path in [&one, &two, &hidden] {
+        made_by_hardware(path, 1.0);
+    }
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &one, "-c:v", "libx264", "-crf", "5", "-c:a", "copy", &camera]);
+    let before = [&one, &two, &hidden, &camera].map(|path| size(path));
+    let answer = ok_json(&["video", "compress", &folder]);
+    assert_eq!(answer["files"].as_array().unwrap().len(), 2, "{answer}");
+    let after = [&one, &two, &hidden, &camera].map(|path| size(path));
+    assert!(after[0] < before[0] && after[1] < before[1] && after[2..] == before[2..], "{before:?} {after:?}");
+    // A video that is somebody else's is only copied.
+    let refused = cli(&["video", "compress", &camera]);
+    assert!(refused.code == 1 && refused.stderr.contains("--output"), "{}", refused.stderr);
+    for codec in ["h264", "hevc", "av1"] {
+        let small = file(&format!("camera-{codec}.mp4"));
+        ok(&["video", "compress", &camera, "--output", &small, "--codec", codec]);
+        let made = probe(&small).unwrap();
+        assert_eq!((made.video().unwrap().codec_name.as_str(), frame_count(&small)), (codec, 30));
+        assert!(size(&small) < before[3]);
+    }
+    assert_eq!(size(&camera), before[3]);
+    assert!(cli(&["video", "compress", &camera, "--output", &camera]).stderr.contains("another name"));
+}
+
+#[test]
+fn edits_by_the_video_hardware_carry_its_mark() {
+    if !has_media_engine() && !has_nvenc("h264") {
+        eprintln!("skipped: no video hardware");
+        return;
+    }
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:d=5", "-c:v", "libx264", "-pix_fmt", "yuv420p", &file("to-mark.mp4")]);
+    ok(&["video", "flip", &file("to-mark.mp4"), &file("mark.mp4"), "--direction", "horizontal"]);
+    assert!(is_hardware_made(&file("mark.mp4")));
+    assert_eq!(cli_with(&["video", "flip", &file("to-mark.mp4"), &file("no-mark.mp4"), "--direction", "horizontal"], &[("JOEDIT_VIDEO_CPU", "1")]).code, 0);
+    assert!(!is_hardware_made(&file("no-mark.mp4")));
 }

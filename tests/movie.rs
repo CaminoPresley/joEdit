@@ -8,7 +8,7 @@ mod common;
 
 use common::*;
 use joedit::areas::video;
-use joedit::core::shared::has_nvenc;
+use joedit::core::shared::{has_nvenc, is_hardware_made};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -2319,5 +2319,28 @@ fn every_codec_says_its_colors() {
             assert_eq!(tag.as_deref(), Some("bt709"), "{codec}: {picture:?}");
         }
         assert_eq!(picture.color_range.as_deref(), Some("tv"), "{codec}");
+    }
+}
+
+#[test]
+fn a_compressed_clip_is_still_the_same_clip() {
+    let dir = folder("movie-compressed-clip", &["in.mp4"]);
+    let clip = at(&dir, "clip.mp4");
+    // As the video hardware makes it: big, and with its mark.
+    let mark = "h264_metadata=sei_user_data=8f1d6b52-3c7e-4a95-b2d4-6e917a5c3f28+joEdit video hardware";
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at(&dir, "in.mp4"), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "5", "-pix_fmt", "yuv420p", "-bsf:v", mark, "-c:a", "copy", &clip]);
+    let movie = write(&dir, "clip.json", &json!({ "size": "320x180", "fps": 30, "scenes": [{ "video": "clip.mp4", "duration": 1 }] }));
+    assert_eq!(ok_json(&["movie", "render", &movie, &at(&dir, "one.mp4")])["cached"], 0);
+    let answer = ok_json(&["video", "compress", &clip]);
+    assert!(answer["files"][0]["after"].is_string(), "{answer}");
+    assert_eq!(ok_json(&["movie", "render", &movie, &at(&dir, "two.mp4")])["cached"], 1);
+    // Another clip in its place is another clip.
+    run_ffmpeg(&["-loglevel", "error", "-y", "-i", &at(&dir, "in.mp4"), "-vf", "hue=s=0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "copy", &clip]);
+    assert_eq!(ok_json(&["movie", "render", &movie, &at(&dir, "three.mp4")])["cached"], 0);
+    // NVIDIA's encoder makes films too. One whose quality was asked for stays as it is.
+    if has_nvenc("h264") {
+        assert!(is_hardware_made(&at(&dir, "three.mp4")));
+        ok(&["movie", "render", &movie, &at(&dir, "fine.mp4"), "--quality", "12"]);
+        assert!(!is_hardware_made(&at(&dir, "fine.mp4")));
     }
 }

@@ -810,7 +810,7 @@ fn hardware_encoder(args: &[String], picture: &ToEncode) -> Option<Vec<String>> 
         match arg.as_str() {
             "-c:v" => {
                 rest.next();
-                changed.extend_from_slice(&settings);
+                changed.extend(marked(settings.clone()));
             }
             // x264's own settings. (Its color tags are in `settings` too.)
             "-preset" | "-crf" | "-x264-params" => {
@@ -3605,6 +3605,7 @@ pub fn run_cli(title: &str, commands: &Commands, argv: &[String]) -> i32 {
         }
         finish_job(Answer::from_iter([("state".to_string(), json!("done")), ("result".to_string(), Value::Object(answer.clone()))]));
         println!("{}", json_text(&answer));
+        start_compressing(output.as_deref());
         Ok(())
     };
     match attempt() {
@@ -3801,6 +3802,404 @@ fn try_command(command: &Command, args: &Args) -> Result<Answer> {
             let why = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
             bail!("joEdit crashed ({why}). Please report this.")
         }
+    }
+}
+
+// ---------- Smaller files later ----------
+// The video hardware writes fast, and big. So that nobody waits for a small file, joEdit makes it afterwards:
+//   - Every H.264 video the hardware writes carries HARDWARE_MARK in its first frame. x264 does not copy it, so a file says
+//     itself whether it can still be made smaller, wherever it is moved, and is compressed only once.
+//   - A command that made such a file notes it in .jobs/compress/ (run_cli), and starts one program (compress_waiting) that
+//     waits until the file has been left alone for 10 minutes. It then writes the picture again with x264 as joEdit does
+//     without the hardware (FINAL_PRESET, FINAL_CRF), and puts that in the file's place. With nothing left to do it ends.
+//   - It never gets in the way: it has the lowest priority and half of the processor at most, holds still while any joEdit command works (WORKING), and waits
+//     for the charger on a laptop. No command ever finds a file replaced under its hands.
+//   - A file is replaced only by one that has every frame, looks the same and is clearly smaller.
+//   - Films know their clips by size and time: before_compressed tells them what the file was.
+// JOEDIT_COMPRESS=0 turns it off; another number is the minutes to wait.
+
+const HARDWARE_MARK: &str = "joEdit video hardware";
+
+/// An encoder's settings (see nvenc) that also put HARDWARE_MARK into the video. (HEVC cannot hold it.)
+pub fn marked(mut settings: Vec<String>) -> Vec<String> {
+    // The numbers are the mark's own id, which H.264 asks for.
+    for filter in settings.iter_mut().filter(|setting| setting.starts_with("h264_metadata=")) {
+        *filter += &format!(":sei_user_data=8f1d6b52-3c7e-4a95-b2d4-6e917a5c3f28+{HARDWARE_MARK}");
+    }
+    settings
+}
+
+/// Whether the video hardware wrote this video, and nobody made it smaller yet.
+pub fn is_hardware_made(file: &str) -> bool {
+    use std::io::{Seek, SeekFrom};
+    let find = || -> std::io::Result<bool> {
+        let mut video = fs::File::open(file)?;
+        // An .mp4 or .mov is a row of boxes: a length and a name each. The frames are in "mdat".
+        let mut at = 0;
+        let mut head = [0u8; 16];
+        while video.read_exact(&mut head).is_ok() && head[4..8].iter().all(u8::is_ascii_alphanumeric) && &head[4..8] != b"mdat" {
+            let length = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
+                1 => u64::from_be_bytes(head[8..].try_into().unwrap_or_default()),
+                length => u64::from(length),
+            };
+            if length < 8 {
+                break;
+            }
+            at += length;
+            video.seek(SeekFrom::Start(at))?;
+        }
+        video.seek(SeekFrom::Start(at))?;
+        let mut start = Vec::new();
+        video.take(4 << 20).read_to_end(&mut start)?;
+        Ok(start.windows(HARDWARE_MARK.len()).any(|bytes| bytes == HARDWARE_MARK.as_bytes()))
+    };
+    has_extension(file, SMALLER_FILES) && find().unwrap_or(false)
+}
+
+// The files a compressed picture can go back into.
+const SMALLER_FILES: &[&str] = &["mp4", "m4v", "mov", "mkv"];
+
+static COMPRESSING: LazyLock<PathBuf> = LazyLock::new(|| std::path::absolute(JOBS.join("compress")).unwrap_or_else(|_| JOBS.join("compress")));
+
+// How long a file must be left alone (None: compressing later is turned off).
+fn compress_after() -> Option<Duration> {
+    let minutes = std::env::var("JOEDIT_COMPRESS").ok().and_then(|text| text.trim().parse::<f64>().ok()).unwrap_or(10.0);
+    (minutes > 0.0).then(|| Duration::from_secs_f64((minutes * 60.0).min(1e6)))
+}
+
+// joEdit's note about a file. what: "waiting" (to be compressed) or "done".
+fn compress_note(what: &str, file: &Path) -> PathBuf {
+    COMPRESSING.join(format!("{what}-{}.json", &hex::encode(sha2::Sha256::digest(path_string(file)))[..16]))
+}
+
+fn compress_notes(what: &str) -> Vec<(PathBuf, Value)> {
+    let notes = fs::read_dir(&*COMPRESSING).into_iter().flatten().flatten().map(|entry| entry.path());
+    let notes = notes.filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(what)) && has_extension(&path_string(path), &["json"]));
+    notes.filter_map(|path| read_json_quietly(&path).map(|note| (path, note))).collect()
+}
+
+/// The files that will be made smaller later.
+pub fn waiting_to_compress() -> Vec<String> {
+    compress_notes("waiting").iter().filter_map(|(_, note)| note["file"].as_str().map(str::to_string)).collect()
+}
+
+static MADE_BESIDES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A command made this finished video, and it is not its <output>: it can be made smaller later, too.
+pub fn compress_later(file: &str) {
+    MADE_BESIDES.lock().unwrap_or_else(|e| e.into_inner()).push(file.to_string());
+}
+
+// Note the files a command made, and see that a program waits for them.
+fn start_compressing(output: Option<&str>) {
+    if compress_after().is_none() {
+        return;
+    }
+    let mut made = std::mem::take(&mut *MADE_BESIDES.lock().unwrap_or_else(|e| e.into_inner()));
+    made.extend(output.map(str::to_string));
+    for file in made.iter().filter(|file| is_hardware_made(file)) {
+        // (A folder that cannot be written to: the file stays as it is.)
+        if let Ok(file) = dunce::canonicalize(file) {
+            let _ = fs::create_dir_all(&*COMPRESSING);
+            let _ = write_json_file(compress_note("waiting", &file), &json!({ "file": path_string(&file), "since": now_ms() }));
+        }
+    }
+    if waiting_to_compress().is_empty() || only_one("compressor").is_none() {
+        return;
+    }
+    let Ok(program) = std::env::current_exe() else { return };
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut command = Process::new(program);
+    // In a folder of its own: Windows keeps the folder a program works in from being moved or deleted.
+    command.arg(COMPRESS_WAITING).current_dir(&*COMPRESSING).env("JOEDIT_HOME", absolute(&LIB)).env("JOEDIT_JOBS", absolute(&JOBS)).env_remove("JOEDIT_JOB");
+    let _ = spawn_detached(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()));
+}
+
+// A lock that one program at a time can have. None: another one has it.
+fn only_one(name: &str) -> Option<fs::File> {
+    let lock = compress_lock(name)?;
+    lock.try_lock().is_ok().then_some(lock)
+}
+
+fn compress_lock(name: &str) -> Option<fs::File> {
+    fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(COMPRESSING.join(format!("{name}.lock"))).ok()
+}
+
+/// Held by a command while it works: meanwhile no file is compressed, and none is replaced.
+pub fn working() -> Option<fs::File> {
+    compress_after()?;
+    fs::create_dir_all(&*COMPRESSING).ok()?;
+    let lock = compress_lock(WORKING)?;
+    lock.lock_shared().ok()?;
+    Some(lock)
+}
+
+const WORKING: &str = "working";
+
+/// What a compressed file was before: its size, and its contents' SHA-256. None: it was not compressed, or changed since.
+pub fn before_compressed(file: &str) -> Option<(u64, String)> {
+    let file = dunce::canonicalize(file).ok()?;
+    let note = read_json_quietly(compress_note("done", &file))?;
+    is_as_noted(&file, &note).then(|| Some((note["was"].as_u64()?, note["sha256"].as_str()?.to_string())))?
+}
+
+// Is the file the one that was put there, as far as its size and time tell?
+fn is_as_noted(file: &Path, note: &Value) -> bool {
+    fs::metadata(file).is_ok_and(|now| note["size"] == json!(now.len()) && note["time"] == json!(modified_ns(&now)))
+}
+
+fn modified_ns(facts: &fs::Metadata) -> String {
+    facts.modified().ok().and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or_else(String::new, |time| time.as_nanos().to_string())
+}
+
+/// The argument that makes joEdit the program that waits and compresses (see start_compressing).
+pub const COMPRESS_WAITING: &str = "--compress-waiting";
+
+/// Make the noted files smaller, one after the other, each when it has been left alone long enough. Ends when none is left,
+/// or when an hour went by without work (on battery, say): the next command that makes a video starts it again.
+pub fn compress_waiting() {
+    let Some(rest) = compress_after() else { return };
+    STOP_HANDLER.call_once(|| {
+        let _ = ctrlc::set_handler(stop_now);
+    });
+    lowest_priority();
+    // (A file noted while the last program was ending found the lock taken: look again after letting go of it.)
+    while let Some(_only) = only_one("compressor").filter(|_| !compress_notes("waiting").is_empty()) {
+        clean_compressing();
+        let mut worked = Instant::now();
+        loop {
+            let waiting = compress_notes("waiting");
+            if waiting.is_empty() {
+                break;
+            }
+            if worked.elapsed() > rest + Duration::from_secs(3600) {
+                return;
+            }
+            let ready = waiting.into_iter().find(|(_, note)| is_left_alone(note, rest));
+            let Some((path, note)) = ready.filter(|_| !is_working() && on_charger()) else {
+                std::thread::sleep(rest.min(Duration::from_secs(10)));
+                continue;
+            };
+            let file = note["file"].as_str().unwrap_or_default();
+            // Whatever comes of it, it is tried once: a file that fails stays as it is. One that changed is waited for again
+            // (the command that changed it may have noted it already).
+            let changed = matches!(make_smaller(file, "h264", true), Ok(Smaller::Changed));
+            if changed && is_hardware_made(file) {
+                let _ = write_json_file(&path, &json!({ "file": file, "since": now_ms() }));
+            } else if read_json_quietly(&path).is_none_or(|now| now == note) {
+                let _ = fs::remove_file(&path);
+            }
+            worked = Instant::now();
+        }
+    }
+}
+
+// Files a stopped program left, and notes about files that are gone or were changed.
+fn clean_compressing() {
+    for entry in fs::read_dir(&*COMPRESSING).into_iter().flatten().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with("part-")) {
+        let _ = fs::remove_file(entry.path());
+    }
+    for (path, note) in compress_notes("done") {
+        if !is_as_noted(Path::new(note["file"].as_str().unwrap_or_default()), &note) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+// Has nobody written this file for so long, and has no program it open? (One that is gone is ready: ready to be forgotten.)
+fn is_left_alone(note: &Value, rest: Duration) -> bool {
+    let file = note["file"].as_str().unwrap_or_default();
+    let noted = Duration::from_millis(now_ms().saturating_sub(note["since"].as_u64().unwrap_or(0)));
+    let written = fs::metadata(file).and_then(|facts| facts.modified()).ok().and_then(|time| time.elapsed().ok());
+    noted >= rest && written.is_none_or(|age| age >= rest) && !is_open(file)
+}
+
+// Only Windows can say so, and only there it matters: elsewhere a program that reads the old file keeps it to its end.
+#[cfg(windows)]
+fn is_open(file: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new().read(true).share_mode(0).open(file).is_err_and(|error| in_use(&error))
+}
+
+#[cfg(not(windows))]
+fn is_open(_file: &str) -> bool {
+    false
+}
+
+// Does a joEdit command work now?
+fn is_working() -> bool {
+    only_one(WORKING).is_none()
+}
+
+/// What came of making a file smaller.
+pub enum Smaller {
+    Done { was: u64, size: u64 },
+    /// The file stays as it is, and why.
+    Kept(&'static str),
+    /// The file was edited or replaced in the meantime.
+    Changed,
+}
+
+/// Write a video the hardware made again with x264 (or codec: "hevc", "av1"), and put it in its place. behind: this is the
+/// program that works behind the others, and holds still while they work.
+pub fn make_smaller(file: &str, codec: &str, behind: bool) -> Result<Smaller> {
+    let real = link_target(file);
+    let path = Path::new(&real);
+    let Some(before) = file_state(path) else { return Ok(Smaller::Changed) };
+    fs::create_dir_all(&*COMPRESSING)?;
+    let part = path_string(COMPRESSING.join(format!("part-{}.{}", random_id(8), extension(&real))));
+    let result = (|| -> Result<Smaller> {
+        compress(&real, &part, codec, behind)?;
+        let size = fs::metadata(&part)?.len();
+        if size as f64 > before.length as f64 * 0.9 {
+            return Ok(Smaller::Kept("it would not get clearly smaller"));
+        }
+        if !looks_the_same(&part, &real, behind)? {
+            return Ok(Smaller::Kept("it would look different"));
+        }
+        let sum = sha256_of(path)?;
+        let facts = fs::metadata(path)?;
+        // No command may start while the file is replaced, and none may be working.
+        let mut nobody = behind.then(|| only_one(WORKING));
+        while matches!(nobody, Some(None)) {
+            sleep_ms(250);
+            nobody = Some(only_one(WORKING));
+        }
+        if file_state(path).as_ref() != Some(&before) {
+            return Ok(Smaller::Changed);
+        }
+        if cfg!(unix) {
+            fs::set_permissions(&part, facts.permissions())?; // (Windows keeps them with the folder)
+        }
+        move_into_place(&part, &real, || false)?;
+        // It is the same video: it keeps its time, and those who know it by its size are told.
+        let _ = fs::OpenOptions::new().write(true).open(path).and_then(|file| file.set_modified(facts.modified()?));
+        forget_probe(path);
+        let named = dunce::canonicalize(path)?;
+        let note = json!({ "file": path_string(&named), "size": size, "time": modified_ns(&fs::metadata(path)?), "was": before.length, "sha256": sum });
+        write_json_file(compress_note("done", &named), &note)?;
+        Ok(Smaller::Done { was: before.length, size })
+    })();
+    let _ = fs::remove_file(&part);
+    // Edited while it was read: then whatever was found is not about the file that is there now.
+    let done = matches!(result, Ok(Smaller::Done { .. }));
+    if !done && file_state(path).as_ref() != Some(&before) { Ok(Smaller::Changed) } else { result }
+}
+
+/// Write a video smaller, with its sound, subtitles and frame times as they are. codec: h264, hevc or av1.
+pub fn compress(input: &str, output: &str, codec: &str, behind: bool) -> Result<()> {
+    let picture = match codec {
+        "h264" => strings!["-c:v", "libx264", "-preset", FINAL_PRESET, "-crf", FINAL_CRF],
+        "hevc" => strings!["-c:v", "libx265", "-preset", "fast", "-crf", "22", "-tag:v", "hvc1", "-x265-params", "log-level=error"],
+        "av1" => strings!["-c:v", "libsvtav1", "-preset", "6", "-crf", "24"],
+        other => bail!("--codec is h264, hevc or av1 (not \"{other}\")."),
+    };
+    let mut args = [counted_ffmpeg(), strings!["-i", input, "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-c", "copy"], picture].concat();
+    args.extend(strings!["-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-enc_time_base:v", "demux", output]);
+    if behind {
+        // Half of the processor at most: somebody may be playing a game.
+        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().div_ceil(2));
+        args.splice(args.len() - 1..args.len() - 1, strings!["-threads", threads]);
+    }
+    let args = bt709(&args);
+    let frames = run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "default=nk=1:nw=1", input])?;
+    let (succeeded, said, messages) = run_behind(&args, behind)?;
+    all_encoded(&args, succeeded, &said, &messages, js_number(frames.lines().next().unwrap_or("")) as u64)
+}
+
+// Does every frame of the new video look like the old one's? The new ones have an SSIM of 0.94 (heavy moving grain) to 0.99;
+// a broken frame falls far below.
+fn looks_the_same(new: &str, old: &str, behind: bool) -> Result<bool> {
+    const LEAST: f64 = 0.85;
+    let frames = "settb=1/1000,setpts=N,format=yuv420p"; // the first with the first, and so on
+    let compare = format!("[0:v:0]{frames}[new];[1:v:0]{frames}[old];[new][old]ssim=stats_file=-");
+    let args = strings!["-hide_banner", "-loglevel", "error", "-i", new, "-i", old, "-lavfi", compare, "-f", "null", "-"];
+    let (succeeded, said, messages) = run_behind(&args, behind)?;
+    if !succeeded {
+        bail!("ffmpeg failed: {}", messages.trim());
+    }
+    let mut alike = said.lines().filter_map(|line| line.split("All:").nth(1)).map(|text| js_number(text.split(' ').next().unwrap_or(""))).peekable();
+    Ok(alike.peek().is_some() && alike.all(|ssim| ssim >= LEAST))
+}
+
+// Run ffmpeg: whether it worked, what it wrote, and its messages. behind: hold it still while a joEdit command works.
+fn run_behind(args: &[String], behind: bool) -> Result<(bool, String, String)> {
+    let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
+    let mut command = Process::new(FFMPEG.as_str());
+    command.args(args).stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    let mut child = spawn_safely(&mut command).map_err(|error| not_installed("ffmpeg", error))?;
+    let mut held = false;
+    let ended = loop {
+        if let Some(ended) = child.try_wait()? {
+            break ended;
+        }
+        if behind && held != is_working() {
+            held = !held;
+            hold_still(&child, held);
+        }
+        sleep_ms(if behind { 250 } else { 20 });
+    };
+    Ok((ended.success(), said.read(), messages.read()))
+}
+
+// Stop a program where it is, or let it go on.
+#[cfg(unix)]
+fn hold_still(child: &Child, still: bool) {
+    // SAFETY: a plain system call with numbers, on a program this one started and has not waited for.
+    unsafe { libc::kill(child.id() as i32, if still { libc::SIGSTOP } else { libc::SIGCONT }) };
+}
+
+#[cfg(windows)]
+fn hold_still(child: &Child, still: bool) {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: *mut std::ffi::c_void) -> i32;
+        fn NtResumeProcess(process: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: the handle is this program's own, of a program it started, and open as long as `child` is.
+    unsafe { if still { NtSuspendProcess(child.as_raw_handle()) } else { NtResumeProcess(child.as_raw_handle()) } };
+}
+
+// This program, and those it starts, only get what no other program wants (on a Mac, the cores that take little power).
+fn lowest_priority() {
+    // SAFETY (all): plain system calls with numbers, about this program.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, IDLE_PRIORITY_CLASS, SetPriorityClass};
+        SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+    }
+}
+
+// False on a laptop that runs on its battery (JOEDIT_COMPRESS_ON_BATTERY=1: that does not matter).
+fn on_charger() -> bool {
+    if std::env::var("JOEDIT_COMPRESS_ON_BATTERY").is_ok_and(|v| !v.is_empty()) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    return !run("pmset", &["-g", "batt"]).is_ok_and(|said| said.contains("'Battery Power'"));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        // SAFETY: all zeros is a valid value, and the call only fills it in.
+        let mut power: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        let asked = unsafe { GetSystemPowerStatus(&mut power) };
+        asked == 0 || power.ACLineStatus != 0
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        // (scope "Device": the battery of a mouse or a headset.)
+        let says = |supply: &Path, what: &str| fs::read_to_string(supply.join(what)).unwrap_or_default().trim().to_string();
+        let supplies = fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().map(|entry| entry.path());
+        !supplies.into_iter().any(|supply| says(&supply, "status") == "Discharging" && says(&supply, "scope") != "Device")
     }
 }
 

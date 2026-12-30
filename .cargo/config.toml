@@ -2,3 +2,7 @@
 # compiled once for both, and the test program finds joEdit's folder (lib/) above it.
 [build]
 target-dir = "lib/target"
+
+# The tests' videos are not compressed in the background (the test of that turns it on).
+[env]
+JOEDIT_COMPRESS = "0"

@@ -524,7 +524,8 @@ fn fingerprint(data: impl AsRef<[u8]>) -> String {
 fn file_stamp(base: &str, path: &str) -> Result<String> {
     let stats = fs::metadata(path_from(base, path)).with_context(|| format!("File not found: {path}"))?;
     let modified = stats.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
-    Ok(format!("{path}:{}:{modified}", stats.len()))
+    let size = before_compressed(&path_from(base, path)).map_or(stats.len(), |(size, _)| size);
+    Ok(format!("{path}:{size}:{modified}"))
 }
 
 // What a clip holds, and how long it is.
@@ -1562,7 +1563,8 @@ fn encoder(footage: bool, ctx: &Ctx) -> Vec<String> {
         Codec::H264 if ctx.nvenc => {
             let mut args = nvenc("h264", ctx.quality.unwrap_or(js_number(FINAL_CRF)));
             args.extend(strings!["-pix_fmt", format]);
-            args
+            // It is made smaller later (see shared's compress_later), unless its quality was asked for.
+            if ctx.quality.is_none() { marked(args) } else { args }
         }
         Codec::Hevc | Codec::Hevc10 if ctx.nvenc => {
             let mut args = nvenc("hevc", ctx.quality.unwrap_or(22.0));

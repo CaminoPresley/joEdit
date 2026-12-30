@@ -3388,7 +3388,8 @@ pub fn subject_path(input: &str, from: f64, to: f64, every: f64, tell: &dyn Fn(C
     let stat = fs::metadata(&full)?;
     let modified = stat.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as f64 / 1e6).unwrap_or(0.0);
     // How the subject is found is part of the key, so a better finder looks again.
-    let id = format!("{}|{}|{modified}|{every}|objects-2", full.display(), stat.len());
+    let size = before_compressed(&path_string(&full)).map_or(stat.len(), |(size, _)| size);
+    let id = format!("{}|{size}|{modified}|{every}|objects-2", full.display());
     let key = hex::encode(Sha256::digest(id.as_bytes()))[..16].to_string();
     let cache_file = full.parent().unwrap_or(Path::new(".")).join(".joedit-cache").join("follow").join(format!("{key}.json"));
     // Grid time → [x, y] of the subject (null: none there). No samples yet (or a broken file): start fresh.
@@ -4162,6 +4163,65 @@ pub fn effect_flags(a: &Args) -> Result<Effects> {
 
 // ---------- Commands ----------
 
+// ---------- Smaller files ----------
+
+/// Make videos smaller now, instead of later in the background (see "Smaller files later" in shared.rs). joEdit's own are
+/// replaced: this one, or all in this folder and those in it. With an output any video will do, and stays as it is.
+fn compress_now(given: &str, output: &str, codec: &str) -> Result<Answer> {
+    if !["h264", "hevc", "av1"].contains(&codec) {
+        bail!("--codec is h264, hevc or av1 (not \"{codec}\").");
+    }
+    let megabytes = |bytes: u64| format!("{} MB", round_to(bytes as f64 / 1024.0 / 1024.0, 1));
+    if !output.is_empty() {
+        let input = require_file(given)?;
+        if !has_extension(output, &["mp4", "m4v", "mov", "mkv"]) {
+            bail!("--output is an .mp4, .mov or .mkv.");
+        }
+        if same_place(Path::new(&input), Path::new(output)) {
+            bail!("--output is the video itself. Give it another name.");
+        }
+        let folder = std::path::absolute(output)?.parent().map(Path::to_path_buf).unwrap_or_default();
+        fs::create_dir_all(&folder).with_context(|| format!("Could not make the folder {}", path_string(&folder)))?;
+        replace_together(output, |output| compress(&input, output, codec, false), &[])?;
+        let size = |file: &str| fs::metadata(file).map(|facts| facts.len());
+        return answer(json!({ "output": output, "before": megabytes(size(&input)?), "after": megabytes(size(output)?) }));
+    }
+    let folder = Path::new(given).is_dir();
+    if !folder && !is_hardware_made(&require_file(given)?) {
+        bail!("\"{given}\" is not a video that joEdit can make smaller without asking: it was not made with the video hardware, or is compressed already. Give --output <smaller.mp4> to write a smaller copy.");
+    }
+    let mut files = Vec::new();
+    if folder { big_videos(Path::new(given), &mut files) } else { files.push(given.to_string()) }
+    let (mut list, mut saved) = (Vec::new(), 0);
+    for file in &files {
+        list.push(match make_smaller(file, codec, false) {
+            Ok(Smaller::Done { was, size }) => {
+                saved += was - size;
+                json!({ "file": file, "before": megabytes(was), "after": megabytes(size) })
+            }
+            Ok(Smaller::Kept(why)) => json!({ "file": file, "kept": why }),
+            Ok(Smaller::Changed) => json!({ "file": file, "kept": "it was changed meanwhile" }),
+            // One bad file does not stop the others.
+            Err(error) if folder => json!({ "file": file, "kept": format!("{error:#}") }),
+            Err(error) => return Err(error),
+        });
+    }
+    answer(json!({ "files": list, "saved": megabytes(saved) }))
+}
+
+// The videos in a folder, and in those in it, that can be made smaller. Not in hidden ones: caches.
+fn big_videos(folder: &Path, found: &mut Vec<String>) {
+    let mut entries: Vec<PathBuf> = fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    entries.sort();
+    for path in entries.into_iter().filter(|path| !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'))) {
+        if path.is_dir() && !path.is_symlink() {
+            big_videos(&path, found);
+        } else if is_hardware_made(&path_string(&path)) {
+            found.push(path_string(&path));
+        }
+    }
+}
+
 pub fn commands() -> Commands {
     Commands::from([
         ("info", Command::new("info <input>", |a| answer(info(&require_file(a.arg(0))?)?))),
@@ -4495,6 +4555,12 @@ pub fn commands() -> Commands {
                 let (input, output) = in_out(a)?;
                 convert(&input, &output)?;
                 answer(())
+            }),
+        ),
+        (
+            "compress",
+            Command::new("compress <file or folder> [--output smaller.mp4] [--codec h264|hevc|av1]  → joEdit's own videos, smaller, now (it does so by itself 10 minutes after they were made); any other video needs --output", |a| {
+                compress_now(a.arg(0), a.flag("output").unwrap_or(""), a.flag("codec").unwrap_or("h264"))
             }),
         ),
     ])

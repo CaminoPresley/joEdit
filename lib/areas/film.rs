@@ -715,7 +715,7 @@ fn contents_of(file: &str) -> String {
     if let Some(sum) = KNOWN.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
         return sum.clone();
     }
-    let sum = sha256_of(Path::new(file)).unwrap_or_default();
+    let sum = before_compressed(file).map_or_else(|| sha256_of(Path::new(file)).unwrap_or_default(), |(_, sum)| sum);
     // Not for a file written just now: a system's clock for files goes in steps (4 ms on Linux), and another write in the same
     // step would look like this one.
     if time.elapsed().is_ok_and(|age| age.as_millis() > 100) {
@@ -739,8 +739,10 @@ fn length_of_picture(file: &str) -> f64 {
 }
 
 // A file's size and time: enough to see that another one took its place. "" when it is not there.
+// (A video that was only compressed since is still the same one.)
 fn stamp_of(file: &str) -> String {
-    fs::metadata(file).map_or_else(|_| String::new(), |stats| format!("{}:{}", stats.len(), modified_ms(&stats)))
+    let size = |stats: &fs::Metadata| before_compressed(file).map_or(stats.len(), |(size, _)| size);
+    fs::metadata(file).map_or_else(|_| String::new(), |stats| format!("{}:{}", size(&stats), modified_ms(&stats)))
 }
 
 // A take's seed: from what it is made from and its number, so the same plan gives the same takes.
@@ -2997,6 +2999,7 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
         move_into_place(&aside, &output, || same_bytes(&aside, &output))?;
         Ok(rendered)
     })?;
+    compress_later(&output);
 
     let placed: Vec<Placed> = project.film.shots.iter().zip(&time.slots).zip(&compiled.pictures).map(|((shot, slot), picture)| Placed { id: shot.id.clone(), start: round_to(slot.start, 4), end: round_to(slot.end, 4), under: round_to(slot.under, 4), picture: picture.clone() }).collect();
     let (faults, _) = without_allowed(&project.film, faults);

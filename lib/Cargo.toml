@@ -106,8 +106,8 @@ zip = { version = "2", default-features = false, features = ["deflate-flate2", "
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-# The file number behind a path (hard links), for safe in-place edits.
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }
+# The file number behind a path (hard links), for safe in-place edits; the lowest priority, and only on the charger, for compressing later.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Threading"] }
 
 # build.rs fetches the pinned FFmpeg 8 (ffmpeg + ffprobe) into libs/ffmpeg/ and ONNX Runtime into libs/onnxruntime/.
 [build-dependencies]
