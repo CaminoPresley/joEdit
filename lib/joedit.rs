@@ -184,6 +184,7 @@ pub fn doctor() -> Result<Answer> {
         .collect();
     list.push("gl-transitions 1.43.0: transition shaders for fx and movies".into());
     list.push(format!("fonts: {} (SIL Open Font License)", FONT_FAMILIES.iter().map(|(_, family)| *family).collect::<Vec<_>>().join(", ")));
+    list.push("pronunciation: how English words sound, from Misaki (Apache-2.0)".into());
     let ready = tools.iter().all(|t| t.found);
     let next = [
         if ready { "Everything needed is installed. Read AGENTS.md to start." } else { "Install what is missing (see each 'fix'), then run doctor again." },
@@ -273,8 +274,11 @@ pub fn check(file: &str, moments: Option<PictureMoments>) -> Result<Report> {
     let mut problems = Vec::new();
     let mut notes = Vec::new();
     let span = |start: f64, end: f64| Some(format!("{}-{}", format_time(start), format_time(end)));
+    if let Some(cut) = how_cut_off(file)? {
+        problems.push(Problem { problem: format!("the file is damaged: {cut}"), at: None, fix: format!("get the file again, or keep what can be read: {CLI} video convert {} fixed.mp4", json_text(&file)) });
+    }
 
-    // The picture and the sound are read at the same time (each is a full pass over the file).
+    // The picture, the sound's loudness and its silences are read at the same time (each is a full pass over the file).
     let (moments, sound) = std::thread::scope(|scope| {
         let picture = scope.spawn(|| match moments {
             Some(moments) => Ok(moments),
@@ -282,10 +286,11 @@ pub fn check(file: &str, moments: Option<PictureMoments>) -> Result<Report> {
             None => Ok(PictureMoments::default()),
         });
         let sound = has_audio.then(|| -> Result<_> {
+            let gaps = scope.spawn(|| listen::silences(file, -50.0, 2.0));
             let level = listen::loudness(file)?;
+            let gaps = gaps.join().unwrap_or_else(|_| Err(anyhow!("the silence check crashed")))?.silences;
             // Long silences, unless the whole sound is silent (already reported by loudness).
-            let gaps = if level.lufs > -60.0 { listen::silences(file, -50.0, 2.0)?.silences } else { Vec::new() };
-            Ok((level, gaps))
+            Ok(if level.lufs > -60.0 { (level, gaps) } else { (level, Vec::new()) })
         });
         (picture.join().unwrap_or_else(|_| Err(anyhow!("the picture check crashed"))), sound)
     });
@@ -679,7 +684,8 @@ fn tools() -> Commands {
                             entry.contains_key("state").then_some(Value::Object(entry))
                         })
                         .collect();
-                    return answer(json!({ "jobs": list_jobs(), "workers": workers }));
+                    // compressLater: videos that joEdit will make smaller by itself (see shared's compress_later).
+                    return answer(json!({ "jobs": list_jobs(), "workers": workers, "compressLater": waiting_to_compress() }));
                 }
                 if action == "stop" {
                     return answer(json!({ "stopped": stop_workers() }));
@@ -727,6 +733,10 @@ pub fn run_joedit(argv: &[String]) -> i32 {
         println!("joEdit {VERSION}");
         return 0;
     }
+    if first == COMPRESS_WAITING {
+        compress_waiting();
+        return 0;
+    }
     let rest = argv.get(1..).unwrap_or_default();
     if first == "guide" {
         return guide(rest);
@@ -742,6 +752,7 @@ pub fn run_joedit(argv: &[String]) -> i32 {
             eprintln!("\"{wanted}\" is not a {name} command. Try: {}", try_these(wanted));
             return 1;
         }
+        let _working = working(); // no video is replaced by a smaller one meanwhile
         return run_cli(&format!("joEdit {name}: {CLI} {name} <command> ..."), commands, rest);
     }
     if tools.contains_key(first) {
@@ -753,7 +764,7 @@ pub fn run_joedit(argv: &[String]) -> i32 {
         return 1;
     }
     let mut code = 0;
-    if !first.is_empty() && first != "help" {
+    if !first.is_empty() && !["help", "--help", "-h"].contains(&first) {
         let mut names: Vec<&str> = areas.iter().map(|(name, _)| *name).collect();
         names.extend(tools.keys().copied());
         names.push("guide");

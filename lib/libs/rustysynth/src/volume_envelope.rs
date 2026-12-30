@@ -82,6 +82,12 @@ impl VolumeEnvelope {
         self.release_level = self.value;
     }
 
+    // joEdit: a quick release (60 dB in 0.12 seconds), unless it is releasing faster already.
+    pub(crate) fn choke(&mut self) {
+        self.release_slope = self.release_slope.min(-9.226_f64 / 0.16_f64);
+        self.release();
+    }
+
     pub(crate) fn process(&mut self, sample_count: usize) -> bool {
         self.processed_sample_count += sample_count;
 

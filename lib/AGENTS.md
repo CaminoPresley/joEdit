@@ -42,7 +42,8 @@ joedit film status bakery                         where things stand
 ```
 - **Every answer ends with `next`**, the exact command to run. Lost your place? `film status` has it.
 - **`film new --idea` takes the user's own words** (kept as `request`) and lays out jobs and lengths for that `--kind`: ad, story,
-  explainer, social, product, music-video or footage. It is only a rhythm: rename, cut and add shots, and write your own `idea`.
+  explainer, social, product, music-video or footage. "A 20 second story, a vertical video" sets the length and the shape as well. It is
+  only a rhythm: rename, cut and add shots, and write your own `idea`.
 - **Places first.** With a picture engine that takes references, the first round makes one shot in each place. Pick those, and
   `stills` again makes the others from them, so rooms and people stay the same.
 - **Name shots to work on a few:** `film stills bakery crust door --takes 2`. Edit a shot in film.json and run `stills` or
@@ -156,13 +157,16 @@ A 16 second ad, from the one sentence "make an ad for my bakery that opens at 5a
 | `allow` | a fault you mean, and why: `{"same-length": "a metronome"}`. It stops being reported. A review measures the plan its render was made from, so an `allow` or `hold` added later counts from the next `render` |
 | `layers`, `fx` | anything a movie scene can do: `joedit guide movie` |
 
-Two shots that need no AI model, footage and a drawing:
+Two shots that need no AI model, footage and a drawing. A drawing is a script, `export default (ctx, t, info) => { ... }`, called for every
+frame with a Canvas 2D context; `info` has `width`, `height`, `duration`, `data` (yours, plus the film's `palette` and this shot's `events`),
+and `level` and `audio.beats` of the film's music (`joedit guide graphics`):
 ```json
 {"id": "knot", "beat": "hook", "video": "rushes/a.mp4", "from": 12.4, "to": 14.9, "see": "Old hands tie a knot without looking"},
 {"id": "reply", "beat": "payoff", "canvas": "street.mjs", "data": {"on": 0.5}, "duration": 4, "see": "One window lights up across the street"}
 ```
 Times inside a shot count from its own start, so nothing slips when an earlier shot changes length. Cues and ambience
-take a sound file or a sound design script in place of words. `voice` takes `engine`, `name`, `speed` and, for the expressive voice, `style`
+take a sound file or a sound design script in place of words; ambience made from words sits under a voice by itself, and
+`{"sound": "...", "volume": 0.5}` sets it louder or softer. `voice` takes `engine`, `name`, `speed` and, for the expressive voice, `style`
 (`"close, low, half a smile"`). Music takes `{"file": "song.mp3"}` or `{"score": "score.json"}`, and its
 `in`, `out` and `back` name the shots where it starts (from its first note), stops and returns. For the whole film: `"captions": true`, `fps`, and in `look`: `grade` (`"film-print"` and 13 others, or settings: `joedit guide colour`), `lut` (a `.cube`), `grain`.
 
@@ -193,7 +197,9 @@ Use one when the user asks for it, or when you mean it.
 ## Look, then fix
 Each gate is cheaper than the next, so faults are best caught early.
 
-1. **The plan** (`film check`): lines that don't fit, words too brief to read, neighbours framed the same, no hook, no payoff.
+1. **The plan** (`film check`): lines that don't fit, words too brief to read, neighbours framed the same, no hook, no payoff; and what
+   would stop the render: a wrong layer, effect, transition or caption setting, a score with a mistake in it, a drawing whose first
+   frame fails (later frames are only drawn by a render), a file that can't be read, a voice, sound or music that needs an install.
 2. **The stills:** open each pair (`stills` puts both takes side by side, in both orders) and the storyboard. Which one says
    `see` at a glance? If the order changes your answer it's a tie: take the one with fewer faults. Look at hands, faces, the
    light's direction, and room for the words.
@@ -209,6 +215,8 @@ Each gate is cheaper than the next, so faults are best caught early.
 
 **Faults** are measured, each with a shot, a time and a fix: P0 stops delivery, P1 is worth fixing, P2 is a note. **`unseen`**
 lists what joEdit can't judge, such as whether the ending lands. "No measured faults" is not "good": that part is you.
+**`notRead`** in the answer of `film check`, `stills` or `shoot`: the words in the pictures were not read, so faults such as
+`unwanted-text` can't show up, and the command that adds the reading model.
 
 | What is wrong | Change |
 |---|---|

@@ -24,13 +24,13 @@ const PAGE: &str = r##"<!doctype html><html><body style="margin:0;background:#00
   };
 </script></body></html>"##;
 
-// The page, written once per test program.
+// The page, written once, whichever tests ask for it.
 fn page() -> String {
-    let path = file("page.html");
-    if !std::path::Path::new(&path).exists() {
-        fs::write(&path, PAGE).unwrap();
-    }
-    path
+    static WRITTEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        fs::write(file("page.html"), PAGE).unwrap();
+        file("page.html")
+    });
+    WRITTEN.clone()
 }
 
 // Width and height of a video, and its length.
@@ -131,7 +131,7 @@ fn canvas_runs_the_agents_draw_code_for_each_frame() {
     assert_eq!(result["frames"], 10);
     // A draw file with a mistake gives a clear error with its line.
     fs::write(file("bad.mjs"), "export default function draw(ctx) {\n  ctx.nope();\n}").unwrap();
-    let stderr = cli(&["graphics", "canvas", &file("bad.mjs"), &file("bad.png"), "--time", "0"]).stderr;
+    let stderr = cli(&["graphics", "canvas", &file("bad.mjs"), &file("bad-canvas.png"), "--time", "0"]).stderr;
     assert!(regex::Regex::new(r"nope.*bad\.mjs line 2").unwrap().is_match(&stderr), "{stderr}");
 }
 
@@ -542,6 +542,30 @@ fn a_drawing_that_never_finishes_is_stopped_with_its_line() {
 }
 
 #[test]
+fn surround_sound_keeps_its_treble() {
+    // A 9 kHz tone in eight channels of noise: with the bits of a stereo sound it is lost.
+    let (sound, output) = (file("surround.wav"), file("surround.mp4"));
+    let channels: Vec<String> = (0..8).map(|c| format!("0.05*sin(2*PI*{}*t)+0.05*sin(2*PI*9000*t)+0.1*random({c})", 200 + 100 * c)).collect();
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc={}:s=48000:c=7.1:d=2", channels.join("|")), &sound]);
+    let level = |path: &str| {
+        let output = std::process::Command::new(joedit::core::shared::FFMPEG.as_str())
+            .args(["-hide_banner", "-i", path, "-vn", "-af", "pan=mono|c0=c0,bandpass=f=9000:w=50:t=h,volumedetect", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        regex::Regex::new(r"mean_volume: (\S+)").unwrap().captures(&said).unwrap()[1].parse::<f64>().unwrap()
+    };
+    fs::write(file("plain.mjs"), "export default function draw(ctx, t, info) { ctx.fillRect(0, 0, info.width, info.height); }").unwrap();
+    let size = ["--duration", "2", "--fps", "10", "--width", "320", "--height", "120", "--audio", &sound];
+    ok(&[&["graphics", "canvas", &file("plain.mjs"), &output][..], &size].concat());
+    assert!((level(&output) - level(&sound)).abs() < 2.0, "canvas: {} against {}", level(&output), level(&sound));
+    if has_chrome() {
+        ok(&[&["graphics", "render", &page(), &output][..], &size].concat());
+        assert!((level(&output) - level(&sound)).abs() < 2.0, "render: {} against {}", level(&output), level(&sound));
+    }
+}
+
+#[test]
 fn canvas_audio_takes_short_sounds_without_a_beat() {
     run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=1", &file("beep.wav")]);
     fs::write(
@@ -697,4 +721,530 @@ fn a_page_font_used_only_on_a_canvas_is_ready_on_the_first_frame() {
     ok(&["graphics", "still", &file("canvas-font.html"), &file("font-canvas.png"), "--time", "0", "--width", "400", "--height", "100"]);
     ok(&["graphics", "still", &file("dom-font.html"), &file("font-dom.png"), "--time", "0", "--width", "400", "--height", "100"]);
     assert!(region_diff(&file("font-canvas.png"), &file("font-dom.png"), "400x100+0+0") < 0.001, "the first frame is not in Inter");
+}
+
+#[test]
+fn a_page_with_timers_transitions_and_dates_runs_on_the_virtual_clock() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    // Three boxes: moved by a transition that a timer starts at 0.5 s, by a clock that ticks every 0.1 s, and by an SVG
+    // animation. A fourth has the color of the seconds since the page began.
+    fs::write(
+        file("clock.html"),
+        r##"<!doctype html><html><body style="margin:0;background:#000">
+<style>div{position:absolute;left:0;width:20px;height:20px;background:#fff} #a{top:0;transition:transform 1s linear} #a.go{transform:translateX(200px)}</style>
+<div id="a"></div><div id="b" style="top:30px"></div>
+<svg width="320" height="20" style="position:absolute;top:60px;left:0"><rect width="20" height="20" fill="#fff"><animate attributeName="x" from="0" to="200" dur="2s" fill="freeze"/></rect></svg>
+<div id="d" style="top:90px"></div>
+<script>
+  const began = Date.now();
+  setTimeout(() => a.classList.add("go"), 500);
+  let ticks = 0; setInterval(() => { b.style.left = ++ticks * 10 + "px"; }, 100);
+  window.joedit.render = () => { d.style.left = (Date.now() - began) / 10 + "px"; };
+</script></body></html>"##,
+    )
+    .unwrap();
+    let size = ["--width", "320", "--height", "120"];
+    ok(&[&["graphics", "still", &file("clock.html"), &file("clock.png"), "--time", "1"], &size[..]].concat());
+    ok(&[&["graphics", "render", &file("clock.html"), &file("clock.mp4"), "--duration", "1.5", "--fps", "10"], &size[..]].concat());
+    frame_at(&file("clock.mp4"), 0.95, &file("clock-frame.png"));
+    for picture in ["clock.png", "clock-frame.png"] {
+        for (y, what) in [(10, "the transition"), (40, "the interval"), (70, "the SVG animation"), (100, "the date")] {
+            // Each box is at 100 px after one second (the last tick may be the one before).
+            assert!(mean(&file(picture), Some(&format!("6x6+107+{}", y - 3))) > 0.9, "{picture}: {what} is not at 100 px");
+            assert!(mean(&file(picture), Some(&format!("20x6+60+{}", y - 3))) < 0.1, "{picture}: {what} is behind");
+        }
+    }
+}
+
+#[test]
+fn a_page_that_stands_still_and_moves_again_keeps_every_frame() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    fs::write(
+        file("pause.html"),
+        r##"<!doctype html><html><body style="margin:0;background:#000"><script>
+window.joedit.render = (t) => { document.body.style.background = t < 1 ? "#f00" : "#00f"; };
+</script></body></html>"##,
+    )
+    .unwrap();
+    let result = ok_json(&["graphics", "render", &file("pause.html"), &file("pause.mp4"), "--duration", "2", "--fps", "10", "--width", "160", "--height", "90"]);
+    assert_eq!(result["frames"], 20);
+    for (time, red) in [(0.05, true), (0.85, true), (1.05, false), (1.85, false)] {
+        frame_at(&file("pause.mp4"), time, &file("pause.png"));
+        let color = rgba(&file("pause.png"), Some("1x1+80+45"));
+        assert_eq!(color[0] > 200 && color[2] < 60, red, "at {time} s: {color:?}");
+    }
+}
+
+// How far down the brightness of a picture lies on average, in pixels.
+fn middle_line(path: &str, width: usize) -> f64 {
+    let (mut sum, mut weight) = (0.0, 0.0);
+    for (i, pixel) in rgba(path, None).chunks(4).enumerate() {
+        let light = f64::from(pixel[0].saturating_sub(20));
+        sum += light * (i / width) as f64;
+        weight += light;
+    }
+    sum / weight
+}
+
+#[test]
+fn text_moves_by_less_than_a_pixel() {
+    // Text that sinks a quarter of a pixel each frame does so in every frame, not a whole pixel every fourth.
+    fs::write(
+        file("glide.mjs"),
+        r##"export default function draw(ctx, t, info) {
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, info.width, info.height);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 48px Inter"; ctx.fillText("Glide", 40, 80 + t);
+  info.text(ctx, "Glide", 40, 100 + t, { size: 48 });
+}"##,
+    )
+    .unwrap();
+    let mut before = None;
+    for quarter in 0..5 {
+        let out = file("glide.png");
+        ok(&["graphics", "canvas", &file("glide.mjs"), &out, "--time", &format!("{}", f64::from(quarter) * 0.25), "--width", "320", "--height", "200"]);
+        let now = middle_line(&out, 320);
+        if let Some(before) = before {
+            near(now - before, 0.25, 0.08);
+        }
+        before = Some(now);
+    }
+}
+
+#[test]
+fn see_through_edges_have_no_dark_rim() {
+    // White text with no shadow, see-through, over white: nothing may show.
+    fs::write(file("rim.mjs"), r##"export default function draw(ctx, t, info) { ctx.fillStyle = "#fff"; ctx.font = "bold 90px Inter"; ctx.fillText("Edges", 20, 120); }"##).unwrap();
+    for name in ["rim.webm", "rim.mov"] {
+        ok(&["graphics", "canvas", &file("rim.mjs"), &file(name), "--duration", "0.2", "--fps", "10", "--width", "320", "--height", "180", "--transparent"]);
+        let decoder: &[&str] = if name.ends_with("webm") { &["-c:v", "libvpx-vp9"] } else { &[] };
+        let input = file(name);
+        let over = [&["-f", "lavfi", "-i", "color=white:s=320x180:r=10:d=0.2"], decoder, &["-i", &input, "-filter_complex", "[0][1]overlay=format=rgb", "-frames:v", "1"]].concat();
+        run_ffmpeg(&[&over[..], &[&file("rim.png")]].concat());
+        let darkest = rgba(&file("rim.png"), None).chunks(4).map(|pixel| pixel[0]).min().unwrap();
+        assert!(darkest > 235, "{name}: a rim of {darkest} on white");
+    }
+}
+
+#[test]
+fn a_captions_movie_holds_each_picture_once_and_plays_in_full() {
+    let out = file("once.mov");
+    ok(&["graphics", "captions", &caption_words(), &out, "--style", "bold", "--width", "640", "--height", "360", "--fps", "29.97", "--duration", "20"]);
+    let probed = probe(&out).unwrap();
+    let video = probed.video().unwrap();
+    assert!(video.pix_fmt.as_deref().unwrap_or("").contains('a'), "not see-through: {:?}", video.pix_fmt);
+    near(probed.duration(), 20.0, 0.05);
+    // 20 s of pictures of about 10 KB each: 600 of them would be megabytes.
+    assert!(fs::metadata(&out).unwrap().len() < 1_500_000, "{} bytes", fs::metadata(&out).unwrap().len());
+    // A frame read by jumping to it is the caption's picture at that moment.
+    ok(&["graphics", "captions", &caption_words(), &file("once.png"), "--style", "bold", "--width", "640", "--height", "360", "--time", "0.5"]);
+    // (Both as they look over black: clear pixels have no color of their own.)
+    run_ffmpeg(&["-ss", "0.5", "-i", &out, "-frames:v", "1", "-vf", "format=rgba,premultiply=inplace=1", &file("once-frame.png")]);
+    run_ffmpeg(&["-i", &file("once.png"), "-vf", "format=rgba,premultiply=inplace=1", &file("once-still.png")]);
+    let difference = region_diff(&file("once-still.png"), &file("once-frame.png"), "640x360+0+0");
+    assert!(difference < 0.002, "the frame differs by {difference}");
+}
+
+#[test]
+fn right_to_left_captions_end_at_the_left() {
+    // The full stop of an Arabic caption is at its left end, and the first word at its right.
+    let words = file("rtl-words.json");
+    fs::write(&words, r#"{"words": [{"word": "مرحبا", "start": 0, "end": 0.5}, {"word": "بكم", "start": 0.5, "end": 1}, {"word": "جميعا.", "start": 1, "end": 1.5}]}"#).unwrap();
+    let colored = |time: &str, name: &str| {
+        ok(&["graphics", "captions", &words, &file(name), "--style", "bold", "--highlight", "#FF0000", "--color", "#0000FF", "--time", time]);
+        let pixels = rgba(&file(name), None);
+        let red = pixels.chunks(4).enumerate().filter(|(_, p)| p[3] > 200 && p[0] > 200 && p[2] < 80).map(|(i, _)| i % 1920);
+        let blue = pixels.chunks(4).enumerate().filter(|(_, p)| p[3] > 200 && p[2] > 200 && p[0] < 80).map(|(i, _)| i % 1920);
+        (red.clone().min().unwrap(), red.max().unwrap(), blue.clone().min().unwrap(), blue.max().unwrap())
+    };
+    let (first, _, _, others) = colored("0.3", "rtl-first.png");
+    assert!(first > others, "the first word is not at the right");
+    let (_, last, others, _) = colored("1.3", "rtl-last.png");
+    assert!(last < others, "the last word is not at the left");
+}
+
+#[test]
+fn outlined_letters_show_no_inner_parts_and_gradients_stay_on_the_canvas() {
+    // The t of Inter is made of overlapping parts: its outline must not show where they meet. A gradient from
+    // 100 to 300 px is half way at 200 px, wherever the text starts.
+    fs::write(
+        file("ink.mjs"),
+        r##"export default function draw(ctx, t, info) {
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, info.width, info.height);
+  ctx.font = "900 200px Inter"; ctx.lineWidth = 2; ctx.strokeStyle = "#fff"; ctx.strokeText("t", 100, 180);
+  const g = ctx.createLinearGradient(100, 0, 300, 0); g.addColorStop(0, "#000"); g.addColorStop(1, "#f00");
+  ctx.fillStyle = g; ctx.font = "900 100px Inter"; ctx.fillText("\u2588\u2588\u2588", 100, 330);
+}"##,
+    )
+    .unwrap();
+    ok(&["graphics", "canvas", &file("ink.mjs"), &file("ink.png"), "--width", "400", "--height", "400"]);
+    // Along the middle of the t's crossbar: only its left and right ends are drawn, not the stem crossing it.
+    let bar = rgba(&file("ink.png"), Some("120x1+95+82"));
+    let lines = bar.chunks(4).map(|p| p[0] > 100).collect::<Vec<_>>().windows(2).filter(|pair| !pair[0] && pair[1]).count();
+    assert_eq!(lines, 2, "lines across the crossbar of the t");
+    near(f64::from(rgba(&file("ink.png"), Some("1x1+200+300"))[0]), 128.0, 6.0);
+}
+
+// Every frame of a video, as RGB bytes.
+fn frames(video: &str) -> Vec<Vec<u8>> {
+    let (width, height, ..) = video_info(video);
+    let raw = format!("{video}.rgb");
+    run_ffmpeg(&["-y", "-i", video, "-f", "rawvideo", "-pix_fmt", "rgb24", &raw]);
+    fs::read(raw).unwrap().chunks((width * height * 3) as usize).map(<[u8]>::to_vec).collect()
+}
+
+// Render a page (its body, 320x180, black, no margin) and answer its frames.
+fn rendered(name: &str, body: &str, options: &[&str]) -> Vec<Vec<u8>> {
+    let (page, video) = (file(&format!("{name}.html")), file(&format!("{name}.mkv")));
+    fs::write(&page, format!(r##"<!doctype html><html><body style="margin:0;background:#000">{body}</body></html>"##)).unwrap();
+    ok(&[&["graphics", "render", &page, &video, "--width", "320", "--height", "180", "--timeout", "10"], options].concat());
+    frames(&video)
+}
+
+// The color at a place of a 320 pixels wide frame.
+fn color_at(frame: &[u8], x: usize, y: usize) -> [u8; 3] {
+    let at = (y * 320 + x) * 3;
+    [frame[at], frame[at + 1], frame[at + 2]]
+}
+
+// Where the first white pixel of a row is.
+fn left_edge(frame: &[u8], y: usize) -> usize {
+    (0..320).find(|x| color_at(frame, *x, y)[0] > 128).unwrap_or(320)
+}
+
+#[test]
+fn a_resting_page_keeps_its_fine_colors_and_never_flashes() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    // Stripes of red and blue, two pixels wide, that turn around at 0.5 s. Nothing moves before and after (and there is
+    // no joedit.render), so most frames are not photographed.
+    let page = r##"<div id="a" style="height:180px;background:repeating-linear-gradient(90deg,#f00 0 2px,#00f 2px 4px)"></div>
+<script>setTimeout(() => { a.style.background = "repeating-linear-gradient(90deg,#00f 0 2px,#f00 2px 4px)"; }, 490);</script>"##;
+    let frames = rendered("stripes", page, &["--duration", "1", "--fps", "20"]);
+    assert_eq!(frames.len(), 20);
+    for (n, frame) in frames.iter().enumerate() {
+        let (red, blue) = if n < 10 { (101, 103) } else { (103, 101) };
+        let (red, blue) = (color_at(frame, red, 90), color_at(frame, blue, 90));
+        assert!(red[0] > 240 && red[2] < 15, "frame {n}: red is {red:?}");
+        assert!(blue[2] > 240 && blue[0] < 15, "frame {n}: blue is {blue:?}");
+    }
+}
+
+#[test]
+fn a_page_may_wait_for_timers_while_it_draws() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    // One started before the drawing, and a new interval in every frame.
+    let before = r##"<script>const ready = new Promise((r) => setTimeout(r, 50)); joedit.render = async () => { await ready; document.body.style.background = "#fff"; }</script>"##;
+    let within = r##"<script>joedit.render = async () => {
+  let count = 0; await new Promise((r) => { const id = setInterval(() => { if (++count === 2) { clearInterval(id); r(); } }, 20); });
+  document.body.style.background = "#fff"; }</script>"##;
+    for (name, page) in [("wait-before", before), ("wait-within", within)] {
+        for (n, frame) in rendered(name, page, &["--duration", "0.3", "--fps", "10"]).iter().enumerate() {
+            assert!(color_at(frame, 100, 90)[0] > 240, "{name}: frame {n} was not drawn");
+        }
+    }
+}
+
+#[test]
+fn intervals_never_slip_a_frame() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    let page = r##"<div id="a" style="position:absolute;width:20px;height:20px;background:#fff"></div>
+<script>let n = 0; setInterval(() => { a.style.left = ++n * 5 + "px"; }, 1000 / 30);</script>"##;
+    let places: Vec<usize> = rendered("interval", page, &["--duration", "1"]).iter().map(|frame| left_edge(frame, 10)).collect();
+    assert_eq!(places, (0..30).map(|n| n * 5).collect::<Vec<_>>());
+}
+
+#[test]
+fn an_animation_the_page_moves_itself_is_left_alone() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    // The first is paused and set to half the time; the second is only set. The third runs by itself.
+    let page = r##"<style>div{width:20px;height:20px;background:#fff}</style><div id="a"></div><div id="b"></div><div id="c"></div><script>
+  const slide = (box) => box.animate([{ transform: "translateX(0)" }, { transform: "translateX(100px)" }], { duration: 1000, fill: "both" });
+  const [first, second] = [slide(a), slide(b)]; slide(c); first.pause();
+  joedit.render = (t) => { first.currentTime = second.currentTime = t * 500; };
+</script>"##;
+    let frames = rendered("scrub", page, &["--duration", "1", "--fps", "10"]);
+    for (y, place) in [(10, 40), (30, 40), (50, 80)] {
+        near(left_edge(&frames[8], y) as f64, f64::from(place), 1.0);
+    }
+}
+
+#[test]
+fn a_video_in_a_page_shows_each_of_its_frames_once_also_when_it_loops() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    steps();
+    let light: Vec<u8> = rendered("steps", r#"<video loop muted src="steps.webm"></video>"#, &["--duration", "2"]).iter().map(|frame| color_at(frame, 100, 90)[0]).collect();
+    for (n, pair) in light.windows(2).enumerate().filter(|(n, _)| *n != 29) {
+        let step = i32::from(pair[1]) - i32::from(pair[0]);
+        assert!((4..=12).contains(&step), "frame {} is {step} lighter than the one before: {light:?}", n + 1);
+    }
+    assert!(light[30].abs_diff(light[0]) < 4, "the second time begins elsewhere: {light:?}");
+}
+
+#[test]
+fn page_data_may_hold_any_text() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    fs::write(file("any.json"), r#"{"label": "FONTS and INFO, \"quoted\" </script>"}"#).unwrap();
+    let page = r##"<script>if (joedit.data.label === 'FONTS and INFO, "quoted" <' + "/script>") document.body.style.background = "#fff";</script>"##;
+    assert!(color_at(&rendered("any", page, &["--duration", "0.1", "--data", &file("any.json")])[0], 100, 90)[0] > 240);
+}
+
+#[test]
+fn a_font_registered_again_is_used_from_then_on() {
+    fs::write(file("Bebas.ttf"), fs::read(lib().join("libs/fonts/BebasNeue.ttf")).unwrap()).unwrap();
+    // The same text before and after its font is registered under a name that was looked for already.
+    fs::write(
+        file("again.mjs"),
+        r##"import { GlobalFonts } from "@napi-rs/canvas";
+export default function draw(ctx, t, info) {
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, info.width, info.height);
+  ctx.fillStyle = "#fff"; ctx.font = "48px AgainBrand";
+  const text = (y) => { ctx.fillText("Hello WWW", 10, y + 45); info.text(ctx, "Hello WWW", 10, y + 60, { font: "AgainBrand", size: 48 }); };
+  text(0);
+  GlobalFonts.registerFromPath(info.data.font, "AgainBrand");
+  text(150);
+}"##,
+    )
+    .unwrap();
+    fs::write(file("again.json"), serde_json::json!({ "font": file("Bebas.ttf") }).to_string()).unwrap();
+    ok(&["graphics", "canvas", &file("again.mjs"), &file("again.png"), "--time", "0", "--width", "400", "--height", "300", "--data", &file("again.json")]);
+    let width = |y: u32| ink_width(&file("again.png"), y);
+    // (Bebas Neue is much narrower than Inter.)
+    for y in [0, 60] {
+        assert!(width(y + 150) < width(y) * 3 / 4, "{} px before, {} px after", width(y), width(y + 150));
+    }
+}
+
+// How wide the light part of 60 rows of a 400 pixels wide picture is.
+fn ink_width(path: &str, top: u32) -> usize {
+    let light: Vec<usize> = rgba(path, Some(&format!("400x60+0+{top}"))).chunks(4).enumerate().filter(|(_, p)| p[0] > 128).map(|(i, _)| i % 400).collect();
+    light.iter().max().unwrap() - light.iter().min().unwrap()
+}
+
+// Make a small captions movie of (word, start, end) and answer, for each frame, whether a caption is on screen.
+fn caption_frames(name: &str, words: &[(&str, f64, f64)], options: &[&str]) -> Vec<bool> {
+    let (list, out) = (file(&format!("{name}.json")), file(&format!("{name}.mov")));
+    fs::write(&list, serde_json::to_string(&timed(words)).unwrap()).unwrap();
+    ok(&[&["graphics", "captions", &list, &out, "--width", "320", "--height", "180", "--fps", "10"], options].concat());
+    let raw = file(&format!("{name}.raw"));
+    run_ffmpeg(&["-y", "-i", &out, "-vf", "alphaextract", "-f", "rawvideo", "-pix_fmt", "gray", &raw]);
+    fs::read(raw).unwrap().chunks(320 * 180).map(|frame| frame.iter().any(|alpha| *alpha > 100)).collect()
+}
+
+#[test]
+fn the_last_caption_leaves_and_words_may_come_in_any_order() {
+    // Said until 1.2 s: gone at 1.6 s, though the film goes on to 1.8 s.
+    let shown = caption_frames("leaves", &[("one", 0.0, 0.4), ("two", 0.4, 1.2)], &["--duration", "1.8"]);
+    assert_eq!(shown, (0..18).map(|n| n < 16).collect::<Vec<_>>());
+    let words = [("late.", 2.0, 2.3), ("one", 0.0, 0.4), ("two.", 0.4, 0.8)];
+    let shown = caption_frames("order", &words, &["--duration", "3"]);
+    assert_eq!(shown, (0..30).map(|n| n < 12 || (20..27).contains(&n)).collect::<Vec<_>>());
+    assert_eq!(texts(&graphics::caption_groups(&timed(&words), 40)), ["one two.", "late."]);
+}
+
+#[test]
+fn hours_of_captions_keep_their_length_and_equal_pictures_are_kept_once() {
+    let out = file("hours.mov");
+    fs::write(file("hours.json"), r#"[{"word": "end", "start": 17999, "end": 18000}]"#).unwrap();
+    ok(&["graphics", "captions", &file("hours.json"), &out, "--width", "64", "--height", "36", "--fps", "240", "--duration", "18000"]);
+    let probed = probe(&out).unwrap();
+    near(probed.duration(), 18000.0, 0.01);
+    fs::remove_file(&out).unwrap(); // (50 MB: the list of its 4 million frames)
+    // Subtitles look the same whichever word is said: a caption of 20 words is one picture, not 20.
+    let words: Vec<(&str, f64, f64)> = (0..20).map(|n| ("a", f64::from(n) * 0.1, f64::from(n) * 0.1 + 0.1)).collect();
+    let size = |name: &str, words: &[(&str, f64, f64)]| {
+        caption_frames(name, words, &["--duration", "2", "--style", "minimal"]);
+        fs::metadata(file(&format!("{name}.mov"))).unwrap().len()
+    };
+    let text = ["a"; 20].join(" ");
+    let (many, one) = (size("many-words", &words), size("one-word", &[(&text, 0.0, 2.0)]));
+    assert!(many < one * 3 / 2, "{many} bytes for 20 words, {one} for one");
+}
+
+#[test]
+fn a_very_long_word_fits_the_frame() {
+    let words = file("long-word.json");
+    fs::write(&words, r#"[{"word": "Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamtengesellschaft", "start": 0, "end": 1}]"#).unwrap();
+    for style in ["karaoke", "pop", "bold", "minimal"] {
+        ok(&["graphics", "captions", &words, &file("long-word.png"), "--style", style, "--time", "0.5"]);
+        let ink: Vec<usize> = rgba(&file("long-word.png"), None).chunks(4).enumerate().filter(|(_, p)| p[3] > 128).map(|(i, _)| i).collect();
+        let (left, right) = (ink.iter().map(|i| i % 1920).min().unwrap(), ink.iter().map(|i| i % 1920).max().unwrap());
+        assert!(left > 48 && right < 1872, "{style}: from {left} to {right} of 1920");
+        let height = ink.last().unwrap() / 1920 - ink[0] / 1920;
+        assert!(height < 68, "{style}: {height} pixels tall: more than one line");
+    }
+}
+
+// Boxes that move 200 px in a second, and what the page does to each at 0.3 s (and at 0.6 s) while they move.
+#[test]
+fn an_animation_changed_while_it_plays_goes_on_from_there() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    let page = r##"<style>
+  div { width: 10px; height: 10px; background: #fff } @keyframes go { to { transform: translateX(200px) } }
+  .go { animation: go 1s linear both } .paused { animation-play-state: paused } .back { animation: go 1s linear both reverse }
+</style><script>
+  const box = (style) => { const div = document.createElement("div"); div.className = style; document.body.append(div); return div; };
+  const move = () => box("").animate([{ transform: "none" }, { transform: "translateX(200px)" }], { duration: 1000, fill: "both" });
+  const styled = () => box("go").getAnimations()[0];
+  const at = { 0.3: [], 0.6: [] };
+  for (const make of [move, styled]) {
+    const [reversed, paused, twice, soon, set, finished, cancelled] = Array.from({ length: 7 }, make);
+    at[0.3].push(() => { reversed.reverse(); paused.pause(); twice.playbackRate = 2; soon.updatePlaybackRate(2); set.currentTime = 800; finished.finish(); cancelled.cancel(); });
+    at[0.6].push(() => paused.play());
+  }
+  const [held, turned, stopped] = [box("go"), box("go"), box("go")];
+  at[0.3].push(() => { held.classList.add("paused"); turned.className = "back"; stopped.className = ""; });
+  at[0.6].push(() => held.classList.remove("paused"));
+  const begun = box("go");
+  begun.onanimationstart = () => { begun.getAnimations()[0].playbackRate = 2; };
+  joedit.render = (t) => { for (const change of at[t] ?? []) change(); };
+</script>"##;
+    let frames = rendered("changed", page, &["--duration", "1", "--fps", "10"]);
+    let (reversed, paused) = ([0, 20, 40, 60, 40, 20, 0, 0, 0, 0], [0, 20, 40, 60, 60, 60, 60, 80, 100, 120]);
+    let (twice, set) = ([0, 20, 40, 60, 100, 140, 180, 200, 200, 200], [0, 20, 40, 160, 180, 200, 200, 200, 200, 200]);
+    let (finished, gone) = ([0, 20, 40, 200, 200, 200, 200, 200, 200, 200], [0, 20, 40, 0, 0, 0, 0, 0, 0, 0]);
+    let at_once = [0, 40, 80, 120, 160, 200, 200, 200, 200, 200];
+    let turned = [0, 20, 40, 140, 120, 100, 80, 60, 40, 20];
+    let seven = [("reversed", reversed), ("paused and played", paused), ("twice as fast", twice), ("updated to twice as fast", twice), ("set to 0.8 s", set), ("finished", finished), ("cancelled", gone)];
+    let by_class = [("paused by its class", paused), ("turned by its class", turned), ("stopped by its class", gone), ("twice as fast as it begins", at_once)];
+    for (n, (what, places)) in seven.iter().chain(&seven).chain(&by_class).enumerate() {
+        let found: Vec<usize> = frames.iter().map(|frame| left_edge(frame, n * 10 + 5)).collect();
+        assert!(found.iter().zip(places).all(|(found, place)| found.abs_diff(*place) <= 1), "row {n}, {what}: at {found:?}, not {places:?}");
+    }
+}
+
+#[test]
+fn what_follows_the_end_of_an_animation_begins_there_in_a_still_too() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    fs::write(
+        file("follows.html"),
+        r##"<!doctype html><body style="margin:0;background:#000"><style>div { width: 20px; height: 20px; background: #fff } @keyframes go { to { transform: translateX(200px) } } #a { animation: go 0.5s linear both }</style>
+<div id="a"></div><div id="b"></div><script>a.onanimationend = () => b.animate({ transform: ["none", "translateX(200px)"] }, { duration: 1000, fill: "both" });</script></body>"##,
+    )
+    .unwrap();
+    ok(&["graphics", "still", &file("follows.html"), &file("follows.png"), "--time", "1", "--width", "320", "--height", "180"]);
+    let picture: Vec<u8> = rgba(&file("follows.png"), None).chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    near(left_edge(&picture, 30) as f64, 100.0, 1.0);
+}
+
+// One second of 30 frames that get lighter and lighter, once for all tests.
+fn steps() -> String {
+    static STEPS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        run_ffmpeg(&["-y", "-f", "lavfi", "-i", "color=s=320x180:r=30:d=1,format=yuv420p,geq=lum='16+N*7':cb=128:cr=128", "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "10", &file("steps.webm")]);
+        file("steps.webm")
+    });
+    STEPS.clone()
+}
+
+// Which frame of steps() is on the page.
+fn step(frame: &[u8]) -> i32 {
+    (f64::from(color_at(frame, 100, 90)[0]) / (7.0 * 255.0 / 219.0)).round() as i32
+}
+
+#[test]
+fn a_page_may_set_and_move_its_videos_while_it_draws() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    steps();
+    let video = r#"<video id="v" muted></video>"#;
+    let pages = [
+        ("video-set", format!(r#"{video}<script>joedit.render = async (t) => {{ if (t === 0) {{ v.src = "steps.webm"; await new Promise((r) => v.onloadeddata = r); }} }}</script>"#), [0, 3, 6, 9]),
+        ("video-set-only", format!(r#"{video}<script>joedit.render = (t) => {{ if (t === 0) v.src = "steps.webm"; }}</script>"#), [0, 3, 6, 9]),
+        ("video-moved", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { v.currentTime = 0.91 - t; }</script>"#.to_string(), [27, 24, 21, 18]),
+        ("video-held", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = async () => { v.currentTime = 0.51; await new Promise((r) => v.onseeked = r); }</script>"#.to_string(), [15; 4]),
+        ("video-let-go", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { if (t < 0.15) v.currentTime = 0.91 - t; }</script>"#.to_string(), [27, 24, 6, 9]),
+        ("video-moved-once", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { if (t === 0) v.currentTime = 0.61; }</script>"#.to_string(), [18, 3, 6, 9]),
+        ("video-loaded-again", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { if (t === 0.2) v.src = "steps.webm"; }</script>"#.to_string(), [0, 3, 6, 9]),
+        ("video-taken-away", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = (t) => { if (t === 0.1) { v.removeAttribute("src"); v.load(); } if (t === 0.2) v.src = "steps.webm"; }</script>"#.to_string(), [0, 0, 6, 9]),
+        ("video-played", r#"<video id="v" muted src="steps.webm"></video><script>joedit.render = () => { v.play(); }</script>"#.to_string(), [0, 3, 6, 9]),
+        ("video-none", r#"<video></video><video src="nowhere.webm"></video>"#.to_string(), [-2; 4]),
+    ];
+    for (name, page, places) in pages {
+        let found: Vec<i32> = rendered(name, &page, &["--duration", "0.4", "--fps", "10"]).iter().map(|frame| step(frame)).collect();
+        if name == "video-none" {
+            continue; // (there is nothing to see; it only has to end)
+        }
+        assert_eq!(found, places, "{name}");
+    }
+}
+
+#[test]
+fn stills_show_the_right_frame_of_a_video_on_a_busy_computer() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    steps();
+    fs::write(file("busy.html"), r#"<!doctype html><body style="margin:0;background:#000"><video muted src="steps.webm"></video></body>"#).unwrap();
+    let still = |n: usize| {
+        let picture = file(&format!("busy-{n}.png"));
+        ok(&["graphics", "still", &file("busy.html"), &picture, "--time", "0.5", "--width", "320", "--height", "180", "--timeout", "120"]); // (a busy Chrome can stand still for a while)
+        step(&rgba(&picture, None).chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>())
+    };
+    let found: Vec<i32> = std::thread::scope(|threads| {
+        let runs: Vec<_> = (0..4).map(|at| threads.spawn(move || (0..8).map(|n| still(at * 8 + n)).collect::<Vec<_>>())).collect();
+        runs.into_iter().flat_map(|run| run.join().unwrap()).collect()
+    });
+    // On Windows Chrome now and then still gives the picture before (a known limit): 2 of 32 on GitHub's machines.
+    let late = found.iter().filter(|step| **step == 0).count();
+    let allowed = if cfg!(windows) { 8 } else { 0 };
+    assert!(late <= allowed && found.iter().all(|step| [0, 15].contains(step)), "{late} stills are late: {found:?}");
+}
+
+#[test]
+fn a_page_may_wait_almost_as_long_as_the_timeout() {
+    if !has_chrome() {
+        return skip("Chrome not found");
+    }
+    let within = r#"joedit.render = () => new Promise((r) => setTimeout(r, 1850));"#;
+    let before = r#"const ready = new Promise((r) => setTimeout(r, 1850)); joedit.render = () => ready;"#;
+    for (name, script) in [("nearly-within", within), ("nearly-before", before)] {
+        let page = file(&format!("{name}.html"));
+        fs::write(&page, format!("<!doctype html><body><script>{script}</script></body>")).unwrap();
+        // (50 ms are left: on a very busy computer one try may miss them)
+        let in_time = || cli(&["graphics", "still", &page, &file("nearly.png"), "--time", "0", "--width", "64", "--height", "64", "--timeout", "1.9"]).code == 0;
+        assert!((0..4).any(|_| in_time()), "{name}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn chrome_that_gets_stuck_at_the_start_is_started_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(chrome) = graphics::find_chrome() else { return skip("Chrome not found") };
+    // The first time, a Chrome that never starts and has started another program.
+    let (stuck, once, sleeper) = (file("stuck-chrome"), file("stuck-once"), "76543.21");
+    fs::write(&stuck, format!("#!/bin/sh\nif [ ! -e '{once}' ]; then touch '{once}'; sleep {sleeper}; exit 1; fi\nexec '{chrome}' \"$@\"\n")).unwrap();
+    fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = cli_with(&["graphics", "still", &page(), &file("stuck.png"), "--time", "0", "--width", "64", "--height", "64"], &[("JOEDIT_CHROME", &stuck)]);
+    assert!(run.code == 0, "{}", run.stderr);
+    assert!(processes_with(sleeper).is_empty(), "the first one is still running");
+}
+
+#[test]
+fn a_caption_said_twice_is_kept_once() {
+    let size = |name: &str, last: &str| {
+        caption_frames(name, &[("Welcome", 0.0, 0.5), (last, 3.0, 3.5)], &["--duration", "4"]);
+        fs::metadata(file(&format!("{name}.mov"))).unwrap().len()
+    };
+    let (same, other) = (size("said-twice", "Welcome"), size("said-once", "Farewell"));
+    assert!(same * 5 < other * 4, "{same} bytes for one caption twice, {other} for two");
 }

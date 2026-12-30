@@ -13,8 +13,9 @@ use crate::core::shared::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 // ---------- film.json: the agent's plan ----------
@@ -114,6 +115,12 @@ pub struct VoiceSpec {
     pub speed: Option<f64>,
     pub engine: Option<String>,
     pub style: Option<String>, // "warm, unhurried"
+}
+
+impl VoiceSpec {
+    fn options(&self) -> voice::SpeakOptions {
+        voice::SpeakOptions { voice: self.name.clone(), speed: self.speed, engine: self.engine.clone(), style: self.style.clone(), ..Default::default() }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -459,6 +466,7 @@ pub struct Placed {
     pub id: String,
     pub start: f64,
     pub end: f64,
+    pub under: f64, // seconds it goes on under the next shot's transition
     pub picture: String, // clip, still, footage, image, canvas, html, 3d, color, continued or card
 }
 
@@ -581,6 +589,12 @@ impl Rendered {
 }
 
 impl Fault {
+    // The render may go well all the same, so this does not stop it.
+    fn unsure(mut self) -> Fault {
+        self.level = "P1".into();
+        self
+    }
+
     fn at(mut self, seconds: f64) -> Fault {
         self.at = Some(json!(round(seconds)));
         self
@@ -671,8 +685,7 @@ impl Engines {
             sound: sound::generate,
             can_voice: voice::can_generate,
             voice: |output, text, spec| {
-                let options = voice::SpeakOptions { voice: spec.name.clone(), speed: spec.speed, engine: spec.engine.clone(), style: spec.style.clone(), ..Default::default() };
-                voice::speak(output, text, &options)
+                voice::speak(output, text, &spec.options())
             },
             can_music: || json!({ "installed": is_pack_installed("song"), "engine": "ace-step", "install": format!("{CLI} install song"), "secondsPerItem": null }),
             music: |output, prompt, seconds| music::song(output, prompt, &music::SongOptions { duration: Some(seconds), seed: Some(f64::from(seed_of(prompt, 1))), ..Default::default() }),
@@ -702,14 +715,34 @@ fn contents_of(file: &str) -> String {
     if let Some(sum) = KNOWN.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
         return sum.clone();
     }
-    let sum = sha256_of(Path::new(file)).unwrap_or_default();
-    KNOWN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, sum.clone());
+    let sum = before_compressed(file).map_or_else(|| sha256_of(Path::new(file)).unwrap_or_default(), |(_, sum)| sum);
+    // Not for a file written just now: a system's clock for files goes in steps (4 ms on Linux), and another write in the same
+    // step would look like this one.
+    if time.elapsed().is_ok_and(|age| age.as_millis() > 100) {
+        KNOWN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, sum.clone());
+    }
     sum
 }
 
+const VIDEOS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi"];
+
+// How long a video has a picture (worked out once while the file does not change).
+fn length_of_picture(file: &str) -> f64 {
+    static KNOWN: Mutex<BTreeMap<String, f64>> = Mutex::new(BTreeMap::new());
+    let key = format!("{file}:{}", stamp_of(file));
+    if let Some(length) = KNOWN.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        return *length;
+    }
+    let length = look::picture_length(file);
+    KNOWN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, length);
+    length
+}
+
 // A file's size and time: enough to see that another one took its place. "" when it is not there.
+// (A video that was only compressed since is still the same one.)
 fn stamp_of(file: &str) -> String {
-    fs::metadata(file).map_or_else(|_| String::new(), |stats| format!("{}:{}", stats.len(), modified_ms(&stats)))
+    let size = |stats: &fs::Metadata| before_compressed(file).map_or(stats.len(), |(size, _)| size);
+    fs::metadata(file).map_or_else(|_| String::new(), |stats| format!("{}:{}", size(&stats), modified_ms(&stats)))
 }
 
 // A take's seed: from what it is made from and its number, so the same plan gives the same takes.
@@ -752,12 +785,41 @@ impl Project {
         };
         let base = dunce::canonicalize(&folder).map(path_string).unwrap_or_else(|_| folder.clone());
         let state = read_state(&base)?;
-        Ok(Project { folder, base, film, raw, state, broken })
+        let project = Project { folder, base, film, raw, state, broken };
+        project.look_ahead()?;
+        Ok(project)
+    }
+
+    // Look at the videos and sounds the plan names, several at the same time. What is found is kept for this run, so a
+    // plan of 30 clips is checked at once: before, each was opened again for every question about it.
+    fn look_ahead(&self) -> Result<()> {
+        let mut files: Vec<String> = names_of_files(&self.raw).into_iter().filter(|name| has_extension(name, VIDEOS) || has_extension(name, sound::SOUND_FILES)).map(|name| self.path(&name)).filter(|file| Path::new(file).is_file()).collect();
+        files.sort();
+        files.dedup();
+        // Without FFmpeg every clip would seem to be 0 s long.
+        let ffprobe = Path::new(FFPROBE.as_str());
+        if !files.is_empty() && ffprobe.is_absolute() && !ffprobe.is_file() {
+            bail!("The film's footage and sounds need the ffmpeg add-on. Run: {CLI} setup");
+        }
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..files.len().min(8) {
+                scope.spawn(|| {
+                    while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let _ = probe(file); // (what cannot be read is a fault where it is used)
+                        if has_extension(file, VIDEOS) {
+                            length_of_picture(file);
+                        }
+                    }
+                });
+            }
+        });
+        Ok(())
     }
 
     // A file of the film: names in film.json and state.json are relative to its folder.
     fn path(&self, name: &str) -> String {
-        if Path::new(name).is_absolute() { name.to_string() } else { path_string(Path::new(&self.base).join(name)) }
+        if Path::new(name).is_absolute() { name.to_string() } else { native(Path::new(&self.base).join(name)) }
     }
 
     // Change the record: read it again first, one program at a time, so a job running beside this one loses nothing.
@@ -925,6 +987,11 @@ fn is_file_name(text: &str) -> bool {
     !end.is_empty() && end.len() <= 5 && end.chars().all(|c| c.is_ascii_alphanumeric()) && !text.ends_with('.')
 }
 
+// A path as this system writes it: names in film.json and state.json have / on every system, Windows' paths have \.
+fn native(path: impl AsRef<Path>) -> String {
+    path_string(path.as_ref().components().collect::<PathBuf>())
+}
+
 // A path or name as it is typed in a shell.
 fn quoted(text: &str) -> String {
     if text.chars().all(|c| c.is_alphanumeric() || "-_./\\:~".contains(c)) && !text.is_empty() { text.to_string() } else { format!("\"{text}\"") }
@@ -951,6 +1018,13 @@ fn form_of(path: &str, error: &str) -> String {
     format!("it is {form}")
 }
 
+// Where in film.json: "look/palette" → "look palette", "shots/0/line" → "the shot's line".
+fn place_name(place: &str, shot: Option<&str>) -> String {
+    let Some(inside) = place.strip_prefix("shots/") else { return if place.is_empty() { "film.json".into() } else { place.replace('/', " ") } };
+    let shot = shot.map(|id| format!("shot \"{id}\"")).unwrap_or_else(|| "the shot".into());
+    inside.split_once('/').map(|(_, part)| format!("`{}` in {shot}", part.split('/').next().unwrap_or(part))).unwrap_or(shot)
+}
+
 fn check_keys(raw: &Value, faults: &mut Vec<Fault>) {
     let mut look = |place: &str, value: &Value, known: &[&str]| {
         let Some(map) = value.as_object() else { return };
@@ -960,7 +1034,7 @@ fn check_keys(raw: &Value, faults: &mut Vec<Fault>) {
                 "seed" => "leave it out: joEdit picks the seeds and keeps them in state.json".to_string(),
                 _ => closest(key, known).map(|near| format!("did you mean \"{near}\"?")).unwrap_or_else(|| format!("fields here: {}", known.join(", "))),
             };
-            faults.push(fault("unknown-field", shot, format!("\"{key}\" is not a field {}", if place.is_empty() { "of film.json".into() } else { format!("of {}", place.replace('/', " ")) }), fix).path(format!("/{place}{}{key}", if place.is_empty() { "" } else { "/" })));
+            faults.push(fault("unknown-field", shot, format!("\"{key}\" is not a field of {}", place_name(place, shot)), fix).path(format!("/{place}{}{key}", if place.is_empty() { "" } else { "/" })));
         }
     };
     look("", raw, FILM_KEYS);
@@ -1152,6 +1226,25 @@ impl Project {
         VoiceSpec { name: own.or_else(|| self.film.voice.name.clone()), style: line.style.clone().or_else(|| self.film.voice.style.clone()), ..self.film.voice.clone() }
     }
 
+    // Whether a line's own voice is here, like the engines' `can_voice`: a Kokoro voice (af_heart) needs that model, and
+    // the expressive one does not help.
+    fn can_say(&self, line: &Line, engines: &Engines) -> Value {
+        let can = (engines.can_voice)();
+        let voice = self.voice_of(line);
+        let plain = voice.engine.as_deref() == Some("kokoro") || voice.name.as_deref().is_some_and(|name| voice::voice(name).is_some());
+        // ("expressive" is said by the real engines, not by a stand-in.)
+        if plain && (!installed(&can) || can.get("expressive").is_some() && !is_model_installed("kokoro")) {
+            return json!({ "installed": false, "engine": "kokoro", "install": format!("{CLI} install kokoro") });
+        }
+        can
+    }
+
+    // The first shot whose line has to be spoken and cannot be, with what its voice needs.
+    fn unspeakable(&self, engines: &Engines) -> Option<(&Shot, Value)> {
+        let lines = self.film.shots.iter().filter_map(|shot| Some((shot, shot.spoken().filter(|line| line.file.is_none() && !self.line_length(shot, line).1)?)));
+        lines.map(|(shot, line)| (shot, self.can_say(&line, engines))).find(|(_, can)| !installed(can))
+    }
+
     // How long a line lasts: (seconds, measured). Before it is spoken this is a guess from its words.
     fn line_length(&self, shot: &Shot, line: &Line) -> (f64, bool) {
         if let Some(file) = &line.file {
@@ -1165,7 +1258,7 @@ impl Project {
 
     // How long footage has a picture: its sound may go on after it. None: it cannot be read.
     fn footage_length(&self, clip: &str) -> Option<f64> {
-        Some(look::picture_length(&self.path(clip))).filter(|length| *length > 0.0)
+        Some(length_of_picture(&self.path(clip))).filter(|length| *length > 0.0)
     }
 
     // The length a shot asks for by itself. None: nothing says.
@@ -1422,6 +1515,7 @@ fn is_stock_palette(palette: &Palette) -> bool {
 
 // ---------- check: the plan's faults, before anything slow runs ----------
 
+const AMBIENCE_LUFS: f64 = -34.0; // a place made from words, when film.json gives no volume: 14 dB under a voice, so every place is as loud as the others (the models make rain 13 dB louder than a room)
 const LONG_TAKE: f64 = 6.0; // seconds a generated shot holds together
 const DEAD_TIME: f64 = 3.0; // seconds with nothing changing
 
@@ -1442,7 +1536,86 @@ fn plan_faults(project: &Project, engines: &Engines) -> Vec<Fault> {
     }
     pacing_faults(project, &time, &mut faults);
     engine_faults(project, engines, &mut faults);
+    movie_faults(project, &time, engines, &mut faults);
     faults
+}
+
+// What the movie engine would refuse (a layer, an effect, a transition, the captions' settings), said now and with the
+// shot's name, not after every line is spoken and every sound is made. Plain cards stand in for the pictures.
+fn movie_faults(project: &Project, time: &Timeline, engines: &Engines, faults: &mut Vec<Fault>) {
+    let film = &project.film;
+    let scenes: Vec<Value> = film.shots.iter().zip(&time.slots).map(|(shot, slot)| {
+        let mut scene = json!({ "duration": slot.length() + slot.under });
+        match shot.source() {
+            Source::Footage(clip) if project.footage_length(&clip).is_some() => {
+                scene["video"] = json!(clip);
+                fit_footage(shot, &mut scene);
+            }
+            _ => scene["color"] = json!("black"),
+        }
+        dress(shot, slot, &mut scene);
+        if let Some(layers) = &shot.layers {
+            scene["layers"] = json!(layers);
+        }
+        scene
+    }).collect();
+    let mut plan = json!({ "scenes": scenes });
+    if let Some(captions) = film.captions.as_ref().filter(|c| c.is_object()) {
+        plan["captions"] = captions.clone();
+        if captions["transcript"].is_null() {
+            plan["captions"]["transcript"] = json!("film.json"); // (any file: the film writes its lines' words itself)
+        }
+    }
+    // Captions are only drawn when a line is heard.
+    let lines = || film.shots.iter().filter_map(|shot| Some(project.line_length(shot, &shot.spoken()?).1));
+    let captions = lines().any(|spoken| spoken) || lines().count() > 0 && project.unspeakable(engines).is_none();
+    for error in movie::validate(&plan, &project.base).errors {
+        // How long a shot is, is a guess until its line is spoken.
+        if time.estimated && error.contains("the transition (") {
+            continue;
+        }
+        // "scene 3, layer 1: unknown blend \"x\". Blends: normal, ..." → the shot, where in it, what is wrong and what to do.
+        let (place, wrong) = error.split_once(": ").unwrap_or(("", &error));
+        let end = wrong.match_indices(". ").map(|(end, _)| end).find(|end| !wrong[..*end].ends_with("e.g"));
+        let (evidence, fix) = end.map_or((wrong.trim_end_matches('.'), ""), |end| (&wrong[..end], &wrong[end + 2..]));
+        let fix = if fix.is_empty() { format!("the settings: {CLI} guide movie") } else { fix.to_string() };
+        let mut parts = place.split(", ");
+        let shot = parts.next().and_then(|scene| scene.strip_prefix("scene ")).and_then(|n| n.parse::<usize>().ok()).map(|n| n - 1);
+        let mut path = shot.map(|n| format!("/shots/{n}")).unwrap_or_else(|| "/captions".into());
+        for part in parts {
+            // "layer 1" is layers/0.
+            path += &part.split_once(' ').and_then(|(list, k)| Some(format!("/{list}s/{}", k.parse::<usize>().ok()? - 1))).unwrap_or_else(|| format!("/{part}"));
+        }
+        let id = shot.map(|n| film.shots[n].id.as_str());
+        // A missing file or a transition of the wrong name can be a fault already.
+        let known = faults.iter().any(|f| f.shot.as_deref() == id && f.level == "P0" && f.path.as_deref().is_some_and(|known| known.starts_with(&path)));
+        if !known {
+            let found = fault("wrong-value", id, format!("{}{evidence}", shot.map_or("captions: ".into(), |_| place.split_once(", ").map(|(_, part)| format!("{part}: ")).unwrap_or_default())), fix).path(path);
+            faults.push(if shot.is_some() || captions { found } else { found.unsure() });
+        }
+    }
+}
+
+// How a shot is entered, and its effects.
+fn dress(shot: &Shot, slot: &Slot, scene: &mut Value) {
+    if let Some((name, seconds, set)) = &slot.enter {
+        let name = if shot.cut_name() == "whip" { "whip-left" } else { name };
+        scene["transition"] = json!({ "type": name, "duration": seconds });
+        if let Some(set) = set {
+            scene["transition"]["set"] = json!(set);
+        }
+    }
+    if let Some(fx) = &shot.fx {
+        scene["fx"] = fx.clone();
+    }
+}
+
+fn fit_footage(shot: &Shot, scene: &mut Value) {
+    for (key, value) in [("reframe", &shot.reframe), ("fit", &shot.fit)] {
+        if let Some(value) = value {
+            scene[key] = json!(value);
+        }
+    }
 }
 
 fn film_faults(project: &Project, time: &Timeline, faults: &mut Vec<Fault>) {
@@ -1482,6 +1655,12 @@ fn film_faults(project: &Project, time: &Timeline, faults: &mut Vec<Fault>) {
     if let Some(music) = &film.sound.music {
         missing_file(project, None, music.file.as_deref(), "/sound/music/file", faults);
         missing_file(project, None, music.score.as_deref(), "/sound/music/score", faults);
+        // A score is read as it will be played: a typing mistake in it is said now.
+        let written = music.score.as_deref().filter(|_| music.file.is_none()).map(|score| project.path(score)).filter(|score| Path::new(score).is_file());
+        if let Some(Err(error)) = written.map(|score| music::check(&score)) {
+            faults.push(fault("music-missing", None, first_line(&error), format!("correct the score: {CLI} music check says more")).path("/sound/music/score"));
+        }
+        unreadable_sound(project, None, "music-missing", music.file.as_deref(), "/sound/music/file", faults);
         for (key, id) in [("in", &music.enters), ("out", &music.out), ("back", &music.back)] {
             if let Some(id) = id.as_deref().filter(|id| project.shot(id).is_none()) {
                 faults.push(unknown_name(None, id, "shot", &shot_names(film)).path(format!("/sound/music/{key}")));
@@ -1493,6 +1672,7 @@ fn film_faults(project: &Project, time: &Timeline, faults: &mut Vec<Fault>) {
             faults.push(unknown_name(None, place, "place", &film.places.keys().map(String::as_str).collect::<Vec<_>>()).path(format!("/sound/ambience/{place}")));
         }
         missing_file(project, None, Some(sound_words(sound).0).filter(|s| is_own_sound(s)), &format!("/sound/ambience/{place}"), faults);
+        unreadable_sound(project, None, "sound-missing", Some(sound_words(sound).0), &format!("/sound/ambience/{place}"), faults);
     }
     if is_stock_palette(palette) && phrase_in(&film.request, &["purple", "violet"]).is_none() {
         faults.push(fault("stock-look", None, "near-black with a violet accent is what every generated film looks like", "take the three colors from the place and its light").path("/look/palette"));
@@ -1527,6 +1707,14 @@ fn missing_file(project: &Project, shot: Option<&str>, name: Option<&str>, path:
     let Some(name) = name.filter(|name| !name.is_empty() && !Path::new(&project.path(name)).is_file()) else { return false };
     faults.push(fault("file-missing", shot, format!("{name} is not there"), format!("put it at {}, or correct the name (names start from the film's folder)", project.path(name))).path(path));
     true
+}
+
+// A sound file that is there and has no sound that can be read.
+fn unreadable_sound(project: &Project, shot: Option<&str>, code: &str, name: Option<&str>, path: &str, faults: &mut Vec<Fault>) {
+    let Some(name) = name.filter(|name| has_extension(name, sound::SOUND_FILES) && Path::new(&project.path(name)).is_file()) else { return };
+    if sound::info(&project.path(name)).is_err() {
+        faults.push(fault(code, shot, format!("{name} has no sound that can be read"), "give it another file").path(path));
+    }
 }
 
 // A shot's id names its files.
@@ -1579,6 +1767,18 @@ fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults
         }
     }
     match shot.source() {
+        Source::Image(image) if Path::new(&project.path(&image)).is_file() && video::info(&project.path(&image)).is_ok_and(|picture| picture.width == 0) && open_picture(&project.path(&image)).is_err() => {
+            faults.push(value("image", format!("{image} is not a picture that can be read"), "give it another file"));
+        }
+        // (One that listens to the film's music cannot be drawn before there is any.)
+        Source::Canvas(script) if Path::new(&project.path(&script)).is_file() && !(film.sound.music.is_some() && movie::listens(&project.path(&script))) => {
+            if let Err(wrong) = project.first_drawing(shot, slot, time) {
+                let found = value("canvas", wrong, &format!("correct {script}. One frame of it: {CLI} graphics canvas {} try.png", quoted(&project.path(&script))));
+                // Its length is a guess until the lines are spoken, and chance can draw otherwise next time.
+                let unsure = time.estimated && movie::mentions(&project.path(&script), &["duration", "shot"]) || movie::mentions(&project.path(&script), &["random", "Date"]);
+                faults.push(if unsure { found.unsure() } else { found });
+            }
+        }
         Source::Footage(clip) if Path::new(&project.path(&clip)).is_file() => {
             let length = project.footage_length(&clip).unwrap_or(0.0);
             let from = match shot.from {
@@ -1660,8 +1860,15 @@ fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults
     // What is heard.
     if let Some(line) = shot.spoken() {
         missing_file(project, id, line.file.as_deref(), &at("line/file"), faults);
+        unreadable_sound(project, id, "line-missing", line.file.as_deref(), &at("line/file"), faults);
         if let Some(name) = line.by.as_deref().filter(|name| !film.cast.contains_key(*name)) {
             faults.push(unknown_name(id, name, "cast member", &film.cast.keys().map(String::as_str).collect::<Vec<_>>()).path(at("line/by")));
+        }
+        // A voice of the wrong name, or an engine.
+        if line.file.is_none() && !project.line_length(shot, &line).1 && let Err(error) = voice::choose_engine(&line.says, &project.voice_of(&line).options()) {
+            let error = first_line(&error);
+            let (evidence, fix) = error.split_once(". ").unwrap_or((&error, "use a voice of `joedit voice voices`"));
+            faults.push(fault("line-missing", id, evidence, fix).path(at("line")));
         }
         if let Some(found) = phrase_in(&line.says, STOCK_WORDS) {
             faults.push(fault("stock-words", id, format!("the line says \"{found}\""), "say the plain fact instead").path(at("line")));
@@ -1678,6 +1885,10 @@ fn shot_faults(project: &Project, time: &Timeline, n: usize, shot: &Shot, faults
     }
     for (k, cue) in shot.cues.iter().enumerate() {
         missing_file(project, id, Some(cue.sound.as_str()).filter(|s| is_own_sound(s)), &at(&format!("cues/{k}/sound")), faults);
+        unreadable_sound(project, id, "sound-missing", Some(&cue.sound), &at(&format!("cues/{k}/sound")), faults);
+        if let Some(volume) = cue.volume.filter(|volume| !(0.0..=10.0).contains(volume)) {
+            faults.push(value("cues", format!("\"{}\" has the volume {volume}", cue.sound), "0 (silent) to 10; 1 is the sound as it is"));
+        }
         match shot.cue_at(cue) {
             None => faults.push(unknown_name(id, &when_text(cue), "event", &shot.events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>()).path(at(&format!("cues/{k}/at")))),
             Some(when) if when > slot.length() || slot.start + when < 0.0 => {
@@ -1824,9 +2035,32 @@ fn engine_faults(project: &Project, engines: &Engines, faults: &mut Vec<Fault>) 
     if !moving.is_empty() && !installed(&can) {
         faults.push(fault("stills-only", None, format!("no video engine is installed for {}", moving.join(", ")), can["install"].as_str().unwrap_or("their stills get a camera move").to_string()));
     }
-    let line = film.shots.iter().find(|s| s.spoken().is_some_and(|line| line.file.is_none()));
-    if let Some(shot) = line.filter(|_| !installed(&(engines.can_voice)())) {
-        faults.push(fault("engine-missing", Some(&shot.id), "no voice is installed to speak the lines", format!("{}, or give each line a recording: \"line\": {{\"says\": \"...\", \"file\": \"line.wav\"}}", (engines.can_voice)()["install"].as_str().unwrap_or("record them"))));
+    if let Some((shot, can)) = project.unspeakable(engines) {
+        faults.push(fault("engine-missing", Some(&shot.id), "no voice is installed to speak the lines", format!("{}, or give each line a recording: \"line\": {{\"says\": \"...\", \"file\": \"line.wav\"}}", can["install"].as_str().unwrap_or("record them"))));
+    }
+    if let Some(shot) = film.shots.iter().find(|s| matches!(s.source(), Source::Html(_)))
+        && let Err(error) = graphics::find_chrome()
+    {
+        faults.push(fault("engine-missing", Some(&shot.id), "an `html` shot is drawn by Chrome, which is not on this computer", format!("{}, or draw it with `canvas`", first_line(&error))));
+    }
+    // What would be heard and cannot be made here.
+    let to_make = |words: &str, seconds: f64| !is_own_sound(words) && !words.trim().is_empty() && project.made_sound(&sound_recipe(words, seconds)).is_none();
+    let cue = film.shots.iter().find_map(|s| s.cues.iter().find(|cue| to_make(&cue.sound, cue.duration.unwrap_or(CUE_SECONDS))).map(|cue| (Some(s.id.as_str()), cue.sound.clone())));
+    let own = || film.shots.iter().find_map(|s| project.own_sound(s).map(|(words, _)| (Some(s.id.as_str()), words)));
+    let place = || film.sound.ambience.values().map(sound_words).find(|(words, _)| to_make(words, AMBIENCE_SECONDS)).map(|(words, _)| (None, words.to_string()));
+    if !installed(&(engines.can_sound)())
+        && let Some((shot, words)) = cue.or_else(own).or_else(place)
+    {
+        faults.push(Fault { shot: shot.map(str::to_string), ..no_sound("", &words, engines) });
+    }
+    if let Some(music) = film.sound.music.as_ref().filter(|music| music.file.is_none()) {
+        let can = (engines.can_music)();
+        let played = music.score.as_ref().and_then(|score| read_json(&project.path(score)).ok()).is_some_and(|score| project.made_sound(&fingerprint(&score)).is_some());
+        if music.score.is_some() && !played && !is_asset_installed("instruments") {
+            faults.push(no_music(music, &format!("{CLI} install instruments")));
+        } else if music.score.is_none() && music.prompt.is_some() && !installed(&can) {
+            faults.push(no_music(music, can["install"].as_str().unwrap_or("leave it out")));
+        }
     }
 }
 
@@ -1840,6 +2074,7 @@ pub fn check(folder: &str, engines: &Engines) -> Result<Answer> {
     let time = project.timeline();
     let shots: Vec<Value> = project.film.shots.iter().zip(&time.slots).map(|(shot, slot)| json!({ "shot": shot.id, "start": round(slot.start), "end": round(slot.end), "beat": shot.beat })).collect();
     let mut out = answer(json!({ "counts": counts(&faults), "faults": faults, "length": round(time.length), "shots": shots, "unseen": PLAN_UNSEEN }))?;
+    out.extend(not_read());
     if time.estimated {
         out.insert("estimated".into(), json!("some lines are not spoken yet, so their lengths are guesses"));
     }
@@ -1952,6 +2187,14 @@ fn clip_prompt(shot: &Shot) -> String {
 
 // ---------- Sound: the lines, the cues, the places and the music ----------
 
+// How long joEdit makes a sound from words: a cue without a `duration`, and a place's ambience.
+const CUE_SECONDS: f64 = 2.0;
+const AMBIENCE_SECONDS: f64 = 10.0;
+
+fn sound_recipe(source: &str, seconds: f64) -> String {
+    fingerprint(&json!([source, round(seconds)]))
+}
+
 fn is_own_sound(text: &str) -> bool {
     has_extension(text, sound::SOUND_FILES) || is_script(text)
 }
@@ -1977,7 +2220,7 @@ impl Project {
             if line.file.is_some() || self.line_length(&shot, &line).1 {
                 continue;
             }
-            let can = (engines.can_voice)();
+            let can = self.can_say(&line, engines);
             if !installed(&can) {
                 faults.push(fault("line-missing", Some(&shot.id), format!("\"{}\" is not spoken: no voice is installed", line.says), can["install"].as_str().unwrap_or("record it and give the line a \"file\"")));
                 continue;
@@ -2019,9 +2262,9 @@ impl Project {
         }
         let script = is_script(sound);
         let source = if script { fs::read_to_string(self.path(sound)).with_context(|| format!("{sound} is not there"))? } else { sound.to_string() };
-        let recipe = fingerprint(&json!([source, round(seconds)]));
-        if let Some(made) = self.state.sounds.get(&recipe).filter(|made| Path::new(&self.path(&made.file)).is_file()) {
-            return Ok(Some(made.file.clone()));
+        let recipe = sound_recipe(&source, seconds);
+        if let Some(file) = self.made_sound(&recipe) {
+            return Ok(Some(file));
         }
         if !script && !installed(&(engines.can_sound)()) {
             return Ok(None);
@@ -2046,19 +2289,25 @@ impl Project {
         Ok(Some(name))
     }
 
-    // The music's file, at least `seconds` long.
+    // The file of a sound or score that was made before, while it is there.
+    fn made_sound(&self, recipe: &str) -> Option<String> {
+        self.state.sounds.get(recipe).map(|made| made.file.clone()).filter(|file| Path::new(&self.path(file)).is_file())
+    }
+
+    // The music's file, made for a film of `seconds`.
     fn music_file(&mut self, seconds: f64, engines: &Engines) -> Result<Option<String>> {
         let Some(music) = self.film.sound.music.clone() else { return Ok(None) };
         if let Some(file) = music.file {
             return Ok(Path::new(&self.path(&file)).is_file().then_some(file));
         }
+        let asked = music::film_song(seconds);
         let (recipe, engine) = match (&music.score, &music.prompt) {
             (Some(score), _) => (fingerprint(&read_json(&self.path(score))?), "score"),
-            (None, Some(prompt)) if installed(&(engines.can_music)()) => (fingerprint(&json!([prompt, (seconds / 10.0).ceil()])), "song model"),
+            (None, Some(prompt)) if installed(&(engines.can_music)()) => (fingerprint(&json!([prompt, (asked / 10.0).ceil()])), "song model"),
             _ => return Ok(None),
         };
-        if let Some(made) = self.state.sounds.get(&recipe).filter(|made| Path::new(&self.path(&made.file)).is_file()) {
-            return Ok(Some(made.file.clone()));
+        if let Some(file) = self.made_sound(&recipe) {
+            return Ok(Some(file));
         }
         let name = format!("sound/music-{}.wav", &recipe[..4]);
         let file = self.path(&name);
@@ -2072,7 +2321,7 @@ impl Project {
                 music::compose(&self.path(score), &file, None)?;
             }
             (None, Some(prompt)) => {
-                (engines.music)(&file, prompt, ((seconds / 10.0).ceil() * 10.0).max(20.0))?;
+                (engines.music)(&file, prompt, ((asked / 10.0).ceil() * 10.0).max(20.0))?;
             }
             _ => return Ok(None),
         }
@@ -2083,20 +2332,33 @@ impl Project {
         Ok(Some(name))
     }
 
-    // A sound at least this long: itself, or repeated (kept in the cache).
-    fn long_enough(&self, name: &str, seconds: f64) -> Result<String> {
+    // A sound at least this long: itself, or repeated (kept in the cache). Music and the agent's own sounds repeat exactly,
+    // so a loop keeps its beat; steady: an ambience joEdit made, whose end melts into its beginning.
+    fn long_enough(&self, name: &str, seconds: f64, steady: bool) -> Result<String> {
         let file = self.path(name);
         if sound::info(&file)?.duration >= seconds {
             return Ok(name.to_string());
         }
         let stats = fs::metadata(&file)?;
-        let long = format!(".joedit-cache/long-{}.wav", fingerprint(&json!([name, stats.len(), modified_ms(&stats), seconds.ceil()])));
+        let long = format!(".joedit-cache/{}-{}.wav", if steady { "melted" } else { "long" }, fingerprint(&json!([name, stats.len(), modified_ms(&stats), seconds.ceil()])));
         let output = self.path(&long);
         if !Path::new(&output).is_file() {
             make_folder(&output)?;
-            ffmpeg(&strings!["-stream_loop", "-1", "-i", file, "-t", seconds.ceil(), "-ar", "48000", output])?;
+            let written = temporary_sibling(&output);
+            if steady {
+                sound::lengthen(&file, &written, seconds.ceil())?;
+            } else {
+                ffmpeg(&strings!["-stream_loop", "-1", "-i", file, "-t", seconds.ceil(), "-ar", "48000", written])?;
+            }
+            move_into_place(&written, &output, || same_bytes(&written, &output))?;
         }
         Ok(long)
+    }
+
+    // The volume that brings a sound to a loudness (LUFS).
+    fn volume_for(&self, name: &str, lufs: f64) -> Result<f64> {
+        let heard = listen::loudness(&self.path(name))?.lufs;
+        Ok(round_to(10f64.powf((lufs - heard) / 20.0).clamp(0.1, 1.0), 2))
     }
 
     // The quiet of a room, for a place whose ambience cannot be made: never dead air under a line or a cue.
@@ -2128,7 +2390,7 @@ impl Project {
             }
             for cue in &shot.cues {
                 let Some(at) = shot.cue_at(cue) else { continue };
-                match self.sound_file(&cue.sound, cue.duration.unwrap_or(2.0), engines) {
+                match self.sound_file(&cue.sound, cue.duration.unwrap_or(CUE_SECONDS), engines) {
                     Ok(Some(file)) => {
                         let hit = self.state.sounds.values().find(|made| made.file == file).map_or(0.0, |made| made.hit);
                         let at = at - hit;
@@ -2162,7 +2424,7 @@ impl Project {
             let length = slot.length() + slot.under;
             match self.sound_file(&words, (length * 2.0).ceil().clamp(2.0, 20.0) / 2.0, engines) {
                 Ok(Some(file)) => {
-                    let file = self.long_enough(&file, length)?;
+                    let file = self.long_enough(&file, length, false)?;
                     let fade = round_to((length * 0.2).min(0.2), 3);
                     tracks.push(json!({ "file": file, "at": round_to(slot.start, 3), "duration": round_to(length.min(time.length - slot.start), 3), "volume": volume, "role": "effect", "fadeIn": 0.05, "fadeOut": fade }));
                 }
@@ -2176,7 +2438,7 @@ impl Project {
                 Ok(Some(file)) => {
                     let start_of = |id: &Option<String>| id.as_ref().and_then(|id| shots.iter().position(|s| s.id == *id)).map(|n| time.slots[n].start);
                     let enters = start_of(&music.enters).unwrap_or(0.0);
-                    let file = self.long_enough(&file, time.length - enters)?;
+                    let file = self.long_enough(&file, time.length - enters, false)?;
                     let speech = shots.iter().any(|s| s.spoken().is_some());
                     let volume = music.volume.unwrap_or(if speech { 0.3 } else { 0.8 });
                     let out = start_of(&music.out);
@@ -2189,7 +2451,10 @@ impl Project {
                         tracks.push(part(back, time.length, 0.3, 1.5f64.min((time.length - back) / 2.0)));
                     }
                 }
-                Ok(None) => faults.push(fault("music-missing", None, "nothing here can make the music", format!("write it as a score (\"score\": \"music.json\", {CLI} music compose), give a \"file\", or {}", (engines.can_music)()["install"].as_str().unwrap_or("leave it out"))).path("/sound/music")),
+                Ok(None) => {
+                    let install = if music.score.is_some() { format!("{CLI} install instruments") } else { (engines.can_music)()["install"].as_str().unwrap_or("leave it out").to_string() };
+                    faults.push(no_music(&music, &install));
+                }
                 Err(error) => faults.push(fault("music-missing", None, first_line(&error), "correct `sound.music`").path("/sound/music")),
             }
         }
@@ -2211,7 +2476,11 @@ impl Project {
             // It runs a little over the cuts at both ends, as sound does.
             let (from, to) = ((time.slots[first].start - 0.25).max(0.0), (time.slots[n - 1].end + 0.25).min(time.length));
             let (words, volume) = sound_words(&ambience);
-            let (file, volume) = match self.sound_file(words, 10.0, engines) {
+            let (file, volume) = match self.sound_file(words, AMBIENCE_SECONDS, engines) {
+                Ok(Some(file)) if volume.is_none() && !is_own_sound(words) => {
+                    let volume = self.volume_for(&file, AMBIENCE_LUFS)?;
+                    (file, volume)
+                }
                 Ok(Some(file)) => (file, volume.unwrap_or(0.35)),
                 found => {
                     if !faults.iter().any(|f| f.path.as_deref() == Some(&format!("/sound/ambience/{place}"))) {
@@ -2225,7 +2494,7 @@ impl Project {
                     (self.room_tone(&place)?, 0.5)
                 }
             };
-            let file = self.long_enough(&file, to - from)?;
+            let file = self.long_enough(&file, to - from, !is_own_sound(words))?;
             tracks.push(json!({ "file": file, "at": round_to(from, 3), "duration": round_to(to - from, 3), "volume": volume, "role": "ambience", "fadeIn": if from > 0.0 { 0.4 } else { 0.05 }, "fadeOut": 0.4 }));
         }
         Ok((tracks, faults))
@@ -2275,13 +2544,22 @@ impl Project {
             return None;
         }
         let stats = fs::metadata(file).ok()?;
-        let kept = self.path(&format!(".joedit-cache/words-{}.json", fingerprint(&json!([file, stats.len(), modified_ms(&stats)]))));
+        let kept = self.path(&format!(".joedit-cache/words-{}.json", fingerprint(&json!([file, stats.len(), modified_ms(&stats), listen::hearing_model("")]))));
         if !Path::new(&kept).is_file() {
             make_folder(&kept).ok()?;
-            listen::transcribe(file, &kept, "base", "").ok()?;
+            listen::transcribe(file, &kept, "", "").ok()?;
         }
         listen::transcript_words(&read_json(&kept).ok()?, &kept).ok().filter(|words| !words.is_empty())
     }
+}
+
+// The music cannot be made here: a score needs its instruments, words need the song engine.
+fn no_music(music: &Music, install: &str) -> Fault {
+    if music.score.is_some() {
+        return fault("music-missing", None, "the instruments that play the score are not installed", install).path("/sound/music");
+    }
+    let fix = format!("{install}, write it as a score (\"score\": \"music.json\", {CLI} guide music), or give a \"file\"");
+    fault("music-missing", None, "nothing here makes music from words", fix).path("/sound/music")
 }
 
 fn no_sound(shot: &str, sound: &str, engines: &Engines) -> Fault {
@@ -2353,16 +2631,7 @@ impl Project {
             if kind == "still" && shot.wants_clip() && can_video {
                 out.faults.push(fault("still-not-animated", Some(&shot.id), "it shows its still with a camera move", format!("{CLI} film shoot {} {}", quoted(&self.folder), shot.id)).at(slot.start));
             }
-            if let Some((name, seconds, set)) = &slot.enter {
-                let name = if shot.cut_name() == "whip" { "whip-left" } else { name };
-                scene["transition"] = json!({ "type": name, "duration": seconds });
-                if let Some(set) = set {
-                    scene["transition"]["set"] = json!(set);
-                }
-            }
-            if let Some(fx) = &shot.fx {
-                scene["fx"] = fx.clone();
-            }
+            dress(shot, slot, &mut scene);
             if kind == "card" {
                 scene["look"] = json!({}); // a storyboard card is not graded
             }
@@ -2449,11 +2718,7 @@ impl Project {
                         scene[key] = json!(value);
                     }
                 }
-                for (key, value) in [("reframe", &shot.reframe), ("fit", &shot.fit)] {
-                    if let Some(value) = value {
-                        scene[key] = json!(value);
-                    }
-                }
+                fit_footage(shot, scene);
                 return Ok("footage");
             }
             Source::Image(image) if there(&image) => {
@@ -2522,6 +2787,25 @@ impl Project {
         scene["image"] = json!(card);
         scene["motion"] = json!("none");
         Ok("card")
+    }
+
+    // Draw the first frame of a shot's drawing: what is wrong in its script is said before the voices and sounds are made.
+    // (Drawn once in a run while nothing changes.)
+    fn first_drawing(&self, shot: &Shot, slot: &Slot, time: &Timeline) -> Result<(), String> {
+        static DRAWN: Mutex<BTreeMap<String, Result<(), String>>> = Mutex::new(BTreeMap::new());
+        let script = self.path(shot.canvas.as_deref().unwrap_or(""));
+        let data = self.drawing_data(&self.film, shot, slot);
+        let duration = slot.length() + slot.under;
+        let key = format!("{script}:{}:{data}:{duration}:{}x{}", stamp_of(&script), time.width, time.height);
+        if let Some(known) = DRAWN.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return known.clone();
+        }
+        // (The brand is the one the render gives it. A folder that cannot be written to gets no answer.)
+        let Ok(brand) = self.write_brand(&self.film).and_then(|()| load_brand(Some(&self.path(".joedit-cache/brand.json")))) else { return Ok(()) };
+        let options = graphics::CanvasOptions { width: time.width, height: time.height, fps: time.fps, duration, data: Some(data), brand: Some(brand), ..Default::default() };
+        let drawn = graphics::canvas_frames(&script, &options, &|_| Ok(false)).map(|_| ()).map_err(|error| first_line(&error));
+        DRAWN.lock().unwrap_or_else(PoisonError::into_inner).insert(key, drawn.clone());
+        drawn
     }
 
     // What a drawing or a page is told: its own data, the film's colors, and when its events happen.
@@ -2682,7 +2966,7 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
     // A fault that would break the engine stops here, by name. The others are said and rendered.
     let plan = plan_faults(&project, engines);
     let breaks = ["wrong-value", "two-pictures", "unknown-name"];
-    if let Some(first) = plan.iter().find(|f| breaks.contains(&f.code.as_str())) {
+    if let Some(first) = plan.iter().find(|f| f.level == "P0" && breaks.contains(&f.code.as_str())) {
         bail!("film.json cannot be rendered: {}{}. Fix: {}. See everything: {CLI} film check {}", first.shot.as_ref().map(|s| format!("shot \"{s}\": ")).unwrap_or_default(), first.evidence, first.fix, quoted(&project.folder));
     }
     let (_, mut faults) = project.speak_lines(engines)?;
@@ -2695,7 +2979,9 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
     let (id, key) = (random_id(8), project.plan_key());
     // A name of its own (a movie.json here is the agent's), beside film.json, so its paths start there too.
     let movie_file = project.path(MOVIE_FILE);
-    fs::write(&movie_file, json_pretty(&compiled.movie))?;
+    let written = temporary_sibling(&movie_file); // (another render of this film never reads half of it)
+    fs::write(&written, json_pretty(&compiled.movie))?;
+    move_into_place(&written, &movie_file, || same_bytes(&written, &movie_file))?;
 
     let output = if output.is_empty() { project.path(if draft { "draft.mp4" } else { "film.mp4" }) } else { path_string(std::path::absolute(output)?) };
     make_folder(&output)?;
@@ -2704,26 +2990,26 @@ pub fn render(folder: &str, output: &str, draft: bool, engines: &Engines) -> Res
     {
         bail!("The film is made of {name}: give the film another name.");
     }
-    // Written aside: a failed render never replaces the last good film.
-    let aside = path_string(Path::new(&output).with_file_name(format!(".joedit-{}.{}", random_id(6), extension(&output))));
-    let rendered = movie::render_movie(&movie_file, &aside, &movie::RenderOptions { draft, ..Default::default() });
-    let rendered = match rendered {
-        Ok(rendered) => rendered,
-        Err(error) => {
-            let _ = fs::remove_file(&aside);
-            return Err(error);
-        }
-    };
-    fs::rename(&aside, &output).with_context(|| format!("Could not write {output}"))?;
+    // Written aside: a failed render never replaces the last good film. The folder beside it is taken away with all that is
+    // in it, also when the render fails or is stopped, or another program holds the last film open.
+    let beside = Path::new(&output).parent().unwrap_or(Path::new("."));
+    let rendered = with_temp_dir_in(beside, ".joedit-", |temp| {
+        let aside = file_in(temp, &format!("film.{}", extension(&output)));
+        let rendered = movie::render_movie(&movie_file, &aside, &movie::RenderOptions { draft, ..Default::default() })?;
+        move_into_place(&aside, &output, || same_bytes(&aside, &output))?;
+        Ok(rendered)
+    })?;
+    compress_later(&output);
 
-    let placed: Vec<Placed> = project.film.shots.iter().zip(&time.slots).zip(&compiled.pictures).map(|((shot, slot), picture)| Placed { id: shot.id.clone(), start: round_to(slot.start, 4), end: round_to(slot.end, 4), picture: picture.clone() }).collect();
+    let placed: Vec<Placed> = project.film.shots.iter().zip(&time.slots).zip(&compiled.pictures).map(|((shot, slot), picture)| Placed { id: shot.id.clone(), start: round_to(slot.start, 4), end: round_to(slot.end, 4), under: round_to(slot.under, 4), picture: picture.clone() }).collect();
     let (faults, _) = without_allowed(&project.film, faults);
     let record = Rendered { id, stamp: stamp_of(&output), file: output.clone(), draft, plan: key, length: round(time.length), shots: placed, faults: faults.clone(), at: iso_now(), review: None };
     write_json_file(project.rendered_plan(&record.id), &project.raw)?;
-    let last = project.state.render.as_ref().map(|render| project.rendered_plan(&render.id));
-    project.change(|state| state.render = Some(record))?;
+    // (The one before is read with the record: another render may have ended meanwhile.)
+    let mut last = None;
+    project.change(|state| last = state.render.replace(record))?;
     if let Some(last) = last {
-        let _ = fs::remove_file(last);
+        let _ = fs::remove_file(project.rendered_plan(&last.id));
     }
 
     let mut kinds: IndexMap<&str, usize> = IndexMap::new();
@@ -2779,8 +3065,16 @@ impl Project {
     // its script, and the length, shape and frame rate it is rendered at.
     fn clip_recipe(&self, shot: &Shot, time: &Timeline) -> String {
         if let Source::Scene3d(script) = shot.source() {
-            let need = self.film.shots.iter().zip(&time.slots).find(|(s, _)| s.id == shot.id).map(|(_, slot)| round(slot.length() + slot.under));
-            return fingerprint(&json!([self.named(&script), need, self.film.shape, time.fps]));
+            let slot = self.film.shots.iter().zip(&time.slots).find(|(s, _)| s.id == shot.id).map(|(_, slot)| slot.length() + slot.under);
+            let frames = js_round(slot.unwrap_or(0.0) * time.fps);
+            let made = |length: Value| fingerprint(&json!([self.named(&script), length, self.film.shape, time.fps]));
+            let recipe = made(json!(format!("{frames} frames")));
+            // 4.0 wrote seconds with two decimals, and 87 frames at 24 a second (3.625 s) came out as 3.62 or 3.63 by
+            // chance: a render of either is this scene as it is, and keeps its recipe.
+            let same = [recipe.clone(), made(json!(round(frames / time.fps - 1e-6))), made(json!(round(frames / time.fps + 1e-6)))];
+            let clips = self.state.shots.get(&shot.id).map(|s| s.clips.as_slice()).unwrap_or_default();
+            let known = self.take(&shot.id, true).into_iter().chain(clips.iter().rev()).find(|take| same.contains(&take.recipe));
+            return known.map_or(recipe, |take| take.recipe.clone());
         }
         let start = self.clip_start(shot, time).map(|(file, at)| json!([self.named(&file), at]));
         let line = shot.spoken().filter(|_| shot.speaks).map(|line| {
@@ -2984,6 +3278,7 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
     }
     let board = project.board()?;
     let mut out = answer(json!({ "made": made, "board": board }))?;
+    out.extend(not_read());
     if !choose.is_empty() {
         let mut pairs = Vec::new();
         for id in &choose {
@@ -3009,6 +3304,11 @@ pub fn stills(folder: &str, wanted: &[String], takes: u32, engines: &Engines) ->
     }
     out.insert("next".into(), json!(next_step(&project, engines)));
     Ok(out)
+}
+
+// The words in stills, takes and the film are only checked with the reading model: an answer without it says so.
+fn not_read() -> Option<(String, Value)> {
+    look::reading_left_out().map(|why| ("notRead".to_string(), json!(why)))
 }
 
 // What can be measured about a still.
@@ -3391,6 +3691,7 @@ pub fn shoot(folder: &str, wanted: &[String], takes: u32, engines: &Engines) -> 
         }
     }
     let mut out = answer(json!({ "made": made, "lines": spoken }))?;
+    out.extend(not_read());
     if !faults.is_empty() {
         out.insert("faults".into(), json!(faults));
     }
@@ -3538,7 +3839,7 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
             let words: Vec<String> = shot.texts().into_iter().map(|t| t.words).collect();
             // A plain card holds its words: that is dead time only after DEAD_TIME, as in check.
             let hold = if placed.picture == "color" { Some(shot.hold.unwrap_or(0.0).max(DEAD_TIME)) } else { shot.hold };
-            ReviewShot { id: placed.id.clone(), start: placed.start, end: placed.end, see: shot.see, hold, text: Some(words.join("\n")).filter(|t| !t.is_empty()) }
+            ReviewShot { id: placed.id.clone(), start: placed.start, end: placed.end + placed.under, see: shot.see, hold, text: Some(words.join("\n")).filter(|t| !t.is_empty()) }
         })
         .collect();
     job_progress("film: measuring the cut");
@@ -3588,7 +3889,7 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
     }
     let aside = format!("{kept}.part");
     fs::copy(&render.file, &aside)?;
-    fs::rename(&aside, &kept).with_context(|| format!("Could not write {kept}"))?;
+    move_into_place(&aside, &kept, || same_bytes(&aside, &kept))?;
 
     let this = Reviewed { round, draft: render.draft, folder: format!("review/round-{round}"), p0: count(&faults, "P0"), p1: count(&faults, "P1"), p2: count(&faults, "P2") };
     let before = project.state.reviews.iter().rev().find(|r| r.round < round).cloned();
@@ -3616,7 +3917,7 @@ pub fn review(folder: &str, engines: &Engines) -> Result<Answer> {
         let worse = (this.p0, this.p1) > (before.p0, before.p1);
         let mut compared = json!({ "round": before.round, "counts": { "P0": before.p0, "P1": before.p1, "P2": before.p2 }, "worse": worse });
         if worse && Path::new(&project.path(&format!("{}/film.json", before.folder))).is_file() {
-            compared["goBack"] = json!(format!("copy {}/film.json over film.json if that cut was better", project.path(&before.folder)));
+            compared["goBack"] = json!(format!("copy {} over film.json if that cut was better", project.path(&format!("{}/film.json", before.folder))));
         }
         out.insert("before".into(), compared);
     }
@@ -3765,7 +4066,11 @@ pub fn status(folder: &str, engines: &Engines) -> Result<Answer> {
     if !project.state.reviews.is_empty() {
         out.insert("reviews".into(), json!(project.state.reviews));
     }
-    out.insert("engines".into(), engine_list(engines));
+    let mut list = engine_list(engines);
+    if let Some((_, can)) = project.unspeakable(engines) {
+        list["voice"] = json!({ "installed": false, "install": can["install"] });
+    }
+    out.insert("engines".into(), list);
     out.insert("next".into(), json!(next_step(&project, engines)));
     Ok(out)
 }
@@ -3895,7 +4200,7 @@ fn next_step(project: &Project, engines: &Engines) -> String {
         return format!("give {} a picture: `canvas`, `image`, `video` or `scene3d` in film.json, or {}{install}. Then: {}", names(&bare), command(&format!("pick {folder} {} <your file> --why \"...\"", bare[0].id)), command(&format!("render {folder} --draft")));
     }
     let last = state.reviews.last().cloned().unwrap_or_default();
-    let findings = file_in(&project.folder, &format!("{}/findings.json", last.folder));
+    let findings = native(Path::new(&project.folder).join(&last.folder).join("findings.json"));
     if last.p0 > 0 && last.draft {
         return match current {
             Some(_) => format!("fix the {} P0 in {findings}, then: {}", last.p0, command(&format!("render {folder} --draft"))),
@@ -3973,6 +4278,32 @@ fn kind_in(request: &str) -> Option<&'static str> {
     kinds.into_iter().find(|(list, _)| has(list)).map(|(_, kind)| kind)
 }
 
+// The length a request names, in seconds: "a 20 second story", "a 2-minute explainer", "30 seconds long". Only said this
+// way is it the film's own length ("5 minutes from the station" is not). None: it does not say.
+fn length_in(request: &str) -> Option<f64> {
+    static LENGTH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(\d+(?:\.\d+)?|one)[ -]?(?:(sec|second|min|minute)\b|(seconds|minutes) long\b)").expect("length pattern"));
+    // "A 10 minute talk cut to 45 seconds": what it is cut to counts, and how long the recording is does not.
+    static CUT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:cut|down|trimmed|trim|shortened|shorten|edited|edit|turned|turn|condensed|condense)\b[^.]*?\b(?:in)?to (?:a |an )?(\d+(?:\.\d+)?|one)[ -]?(?:(sec|second|min|minute)\b|(seconds|minutes)\b)").expect("cut pattern"));
+    static RECORDING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^\W*(?:long )?(?:talk|interview|lecture|speech|podcast|recording|meeting|webinar|call)\b").expect("recording pattern"));
+    let found = CUT.captures(request).or_else(|| LENGTH.captures_iter(request).find(|found| !RECORDING.is_match(&request[found.get(0).map_or(0, |all| all.end())..])))?;
+    let number = if found[1].eq_ignore_ascii_case("one") { 1.0 } else { found[1].parse().ok()? };
+    let unit = found.get(2).or(found.get(3))?.as_str().to_lowercase();
+    Some(if unit.starts_with("min") { number * 60.0 } else { number }).filter(|length| (3.0..=600.0).contains(length))
+}
+
+// The shape a request names. None: it does not say.
+fn shape_in(request: &str) -> Option<&'static str> {
+    static SHAPE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(vertical|portrait|phone|square) (?:video|film|ad|movie|clip|format)\b").expect("shape pattern"));
+    // "9:16", but not in "11:15", "4:30" or "at 9:16 pm".
+    static RATIO: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[^\d:.])(\d+:\d+)(?:$|[^\d:])\s*([ap]\.?m)?").expect("ratio pattern"));
+    for ratio in RATIO.captures_iter(request).filter(|ratio| ratio.get(2).is_none()) {
+        if let Some((shape, ..)) = SHAPES.iter().find(|(shape, ..)| *shape == &ratio[1]) {
+            return Some(shape);
+        }
+    }
+    SHAPE.captures(request).map(|found| if found[1].eq_ignore_ascii_case("square") { "1:1" } else { "9:16" })
+}
+
 /// Start a film: its folder, and a film.json with the request, the shots' jobs and their lengths. What is seen, the look
 /// and the words are left empty: they are the agent's to write.
 pub fn new_film(folder: &str, request: &str, kind: Option<&str>, shape: Option<&str>, length: Option<f64>, engines: &Engines) -> Result<Answer> {
@@ -3985,11 +4316,11 @@ pub fn new_film(folder: &str, request: &str, kind: Option<&str>, shape: Option<&
         let near = closest(kind, KINDS).map(|near| format!(" Did you mean \"{near}\"?")).unwrap_or_default();
         bail!("Unknown kind \"{kind}\".{near} Kinds: {}", KINDS.join(", "));
     }
-    let shape = shape.unwrap_or(if kind == "social" { "9:16" } else { "16:9" });
+    let shape = shape.or_else(|| shape_in(request)).unwrap_or(if kind == "social" { "9:16" } else { "16:9" });
     if frame_size(&Film { shape: shape.into(), ..Default::default() }).is_none() {
         bail!("Unknown shape \"{shape}\". Use {} or a size like 1920x1080.", SHAPES.iter().map(|s| s.0).collect::<Vec<_>>().join(", "));
     }
-    let length = length.unwrap_or(match kind {
+    let length = length.or_else(|| length_in(request)).unwrap_or(match kind {
         "ad" | "product" => 20.0,
         "social" => 15.0,
         "explainer" => 45.0,
@@ -4049,7 +4380,7 @@ pub fn new_film(folder: &str, request: &str, kind: Option<&str>, shape: Option<&
 /// `joedit install film`: everything a film needs on this computer, one after another. What cannot be installed here is
 /// said, and the rest goes on.
 pub fn install_film(engines: &Engines) -> Result<Answer> {
-    let mut names: Vec<String> = ["kokoro", "depth", "read", "whisper", "vision", "instruments"].map(String::from).to_vec();
+    let mut names: Vec<String> = ["kokoro", "depth", "read", "speech", "vision", "instruments"].map(String::from).to_vec();
     for can in [engines.can_picture, engines.can_video, engines.can_talk, engines.can_voice, engines.can_sound, engines.can_music] {
         // Each engine says its own install command: "joedit install videogen --extra 14b".
         if let Some(name) = can()["install"].as_str().and_then(|install| install.split(" install ").nth(1)).map(str::to_string)

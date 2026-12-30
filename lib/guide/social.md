@@ -32,7 +32,7 @@ middle. Shoot closer than you would for a big screen: a medium shot is a phone's
 
 **Captions** are part of the design, not an afterthought. One style through the film, two to four words at a time, placed at
 about 60 to 65% of the height, never over the mouth. `karaoke` for talk, `bold` for energy, `minimal` for calm:
-`"captions": {"style": "bold", "maxChars": 18, "margin": 0.35}` in a movie file, or `video captions` on a finished clip. Fix names and jargon in
+`"captions": {"style": "bold", "maxChars": 18, "margin": 0.35}` in film.json or a movie file, or `video captions` on a finished clip. Fix names and jargon in
 the transcript first.
 
 **From a wide video:** `video reframe talk.mp4 tall.mp4 --aspect 9:16 --follow --width 1080` keeps the subject in frame. Two people

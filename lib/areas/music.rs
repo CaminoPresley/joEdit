@@ -3472,20 +3472,25 @@ fn soundfont(sounds: Option<&str>) -> Result<String> {
     Ok(path_string(file))
 }
 
-// The instrument sounds, read once per file.
+// The instrument sounds, read once per file (and, for a compressed .sf3, once per set of instruments).
 static SOUND_BANKS_READ: LazyLock<Mutex<HashMap<String, Arc<rustysynth::SoundFont>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn sound_bank(file: &str) -> Result<Arc<rustysynth::SoundFont>> {
+// The sounds in a SoundFont file for these (bank, program)s.
+fn sound_bank(file: &str, programs: &[(u16, u16)]) -> Result<Arc<rustysynth::SoundFont>> {
     let mut banks = SOUND_BANKS_READ.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(bank) = banks.get(file) {
+    let some = format!("{file} {programs:?}");
+    if let Some(bank) = banks.get(file).or_else(|| banks.get(&some)) {
         return Ok(Arc::clone(bank));
     }
-    let bytes = std::fs::read(file)?;
-    // rustysynth reads .sf2; a .sf3 (samples compressed as Ogg Vorbis) is unpacked to .sf2 first.
-    let bytes = if is_sf3(&bytes) { sf3_to_sf2(&bytes).with_context(|| format!("Could not unpack the sounds in {file}"))? } else { bytes };
+    let (mut name, mut bytes) = (file.to_string(), std::fs::read(file)?);
+    // rustysynth reads .sf2; a .sf3 (samples compressed as Ogg Vorbis) is unpacked to .sf2 first, only the
+    // instruments that play (all of MuseScore General is 200 MB).
+    if is_sf3(&bytes) {
+        (name, bytes) = (some, sf3_to_sf2(&bytes, programs).with_context(|| format!("Could not unpack the sounds in {file}"))?);
+    }
     let bank = rustysynth::SoundFont::new(&mut Cursor::new(bytes)).map_err(|error| anyhow!("Could not read the sounds in {file} ({error})."))?;
     let bank = Arc::new(bank);
-    banks.insert(file.to_string(), Arc::clone(&bank));
+    banks.insert(name, Arc::clone(&bank));
     Ok(bank)
 }
 
@@ -3501,17 +3506,6 @@ fn riff_chunks(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
         at = end + (size & 1);
     }
     chunks
-}
-
-// A RIFF chunk: id, size, data (padded to an even size).
-fn riff_chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let mut out = id.to_vec();
-    out.extend((data.len() as u32).to_le_bytes());
-    out.extend(data);
-    if data.len() % 2 == 1 {
-        out.push(0);
-    }
-    out
 }
 
 // A SoundFont's LIST chunks: each one's type and its inner chunks (id, data).
@@ -3567,11 +3561,39 @@ fn decode_vorbis(ogg: &[u8]) -> Result<Vec<i16>> {
     Ok(samples)
 }
 
+// The samples these (bank, program)s of a SoundFont play, by number: each preset's zones name instruments, whose zones
+// name samples. rustysynth itself says which preset a program plays (two can have the same number, and a program that is
+// missing plays another in its place).
+fn samples_of(pdta: &[([u8; 4], &[u8])], programs: &[(u16, u16)]) -> std::collections::HashSet<usize> {
+    const INSTRUMENT: u16 = 41;
+    const SAMPLE: u16 = 53;
+    let list = |kind: &[u8; 4]| pdta.iter().find(|(id, _)| id == kind).map(|(_, data)| *data).unwrap_or_default();
+    let number = |data: &[u8], at: usize| data.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+    // What the zones of preset (or instrument) `n` name: `names` holds its first zone at `at` in records of `size`.
+    let named = |names: &[u8], size: usize, at: usize, zones: &[u8], settings: &[u8], kind: u16, n: usize| -> Vec<usize> {
+        let zone = |n: usize| usize::from(number(names, n * size + at));
+        let first = |zone: usize| usize::from(number(zones, zone * 4));
+        (first(zone(n))..first(zone(n + 1))).filter(|k| number(settings, k * 4) == kind).map(|k| usize::from(number(settings, k * 4 + 2))).collect()
+    };
+    let presets = list(b"phdr");
+    let count = (presets.len() / 38).saturating_sub(1); // the last one only marks the end
+    let choice = rustysynth::PresetChoice::new((0..count).map(|n| (i32::from(number(presets, n * 38 + 22)), i32::from(number(presets, n * 38 + 20)))));
+    let mut samples = std::collections::HashSet::new();
+    for &(bank, program) in programs {
+        let n = choice.choose(i32::from(bank), i32::from(program));
+        for instrument in named(presets, 38, 24, list(b"pbag"), list(b"pgen"), INSTRUMENT, n) {
+            samples.extend(named(list(b"inst"), 22, 20, list(b"ibag"), list(b"igen"), SAMPLE, instrument));
+        }
+    }
+    samples
+}
+
 // Unpack a .sf3 into a .sf2: decode each sample, lay them one after another (46 silent samples between, as the
 // SoundFont format asks), and point the sample headers at them. A .sf3 can also keep some samples uncompressed (16-bit
 // PCM, as in a .sf2): those are copied as they are and moved with the others. A compressed sample's start and end count
 // bytes and its loop points count from its start; an uncompressed one counts 16-bit samples from the data's start.
-fn sf3_to_sf2(bytes: &[u8]) -> Result<Vec<u8>> {
+// Samples that none of the (bank, program)s play are left out.
+fn sf3_to_sf2(bytes: &[u8], programs: &[(u16, u16)]) -> Result<Vec<u8>> {
     let lists = soundfont_lists(bytes);
     let list = |kind: &[u8; 4]| lists.iter().find(|(k, _)| k == kind).map(|(_, chunks)| chunks);
     let (Some(sdta), Some(pdta)) = (list(b"sdta"), list(b"pdta")) else { bail!("not a SoundFont") };
@@ -3579,6 +3601,7 @@ fn sf3_to_sf2(bytes: &[u8]) -> Result<Vec<u8>> {
     let headers = pdta.iter().find(|(id, _)| id == b"shdr").map(|(_, data)| *data).unwrap_or_default();
 
     let word = |data: &[u8], at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+    let wanted = samples_of(pdta, programs);
     let compressed = |record: &[u8]| u16::from_le_bytes([record[44], record[45]]) & 0x10 != 0;
     // Decode the samples on every processor core at once (there are thousands): each core takes the next one in turn.
     let records: Vec<&[u8]> = headers.chunks_exact(46).collect();
@@ -3594,7 +3617,7 @@ fn sf3_to_sf2(bytes: &[u8]) -> Result<Vec<u8>> {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(record) = records.get(k) else { return Ok(done) };
                         let (start, end) = (word(record, 20) as usize, word(record, 24) as usize);
-                        if compressed(record) && start < end && end <= ogg.len() {
+                        if wanted.contains(&k) && compressed(record) && start < end && end <= ogg.len() {
                             done.push((k, decode_vorbis(&ogg[start..end])?));
                         }
                     }
@@ -3609,16 +3632,46 @@ fn sf3_to_sf2(bytes: &[u8]) -> Result<Vec<u8>> {
         Ok(())
     })?;
 
-    let mut wave: Vec<i16> = Vec::new();
+    // The unpacked .sf2 as it grows: the samples can be hundreds of MB, so they are written into it once, in place.
+    let mut out = b"RIFF\0\0\0\0sfbk".to_vec();
+    out.reserve(decoded.iter().flatten().map(|samples| 2 * samples.len() + 92).sum::<usize>() + bytes.len() - ogg.len());
+    // The size of a chunk that started at `at`, now that its data is written (padded to an even size).
+    let close = |out: &mut Vec<u8>, at: usize| {
+        let size = (out.len() - at - 8) as u32;
+        out[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+        if size % 2 == 1 {
+            out.push(0);
+        }
+    };
+    // A list copied as it is, with the new sample headers in it.
+    let copy = |out: &mut Vec<u8>, wanted: &[u8; 4], new_headers: &[u8]| {
+        for (kind, chunks) in lists.iter().filter(|(kind, _)| kind == wanted) {
+            let list_at = out.len();
+            out.extend(b"LIST\0\0\0\0");
+            out.extend(kind);
+            for (id, data) in chunks {
+                let at = out.len();
+                out.extend(id);
+                out.extend([0u8; 4]);
+                out.extend(if id == b"shdr" { new_headers } else { data });
+                close(out, at);
+            }
+            close(out, list_at);
+        }
+    };
+    copy(&mut out, b"INFO", &[]);
+    let sdta_at = out.len();
+    out.extend(b"LIST\0\0\0\0sdtasmpl\0\0\0\0");
+    let (smpl_at, wave_at) = (sdta_at + 12, out.len());
     let mut new_headers = headers.to_vec();
-    for (record, samples) in new_headers.chunks_exact_mut(46).zip(decoded) {
+    for (k, (record, samples)) in new_headers.chunks_exact_mut(46).zip(decoded).enumerate() {
         let kind = u16::from_le_bytes([record[44], record[45]]);
         let (loop_start, loop_end) = (word(record, 28), word(record, 32));
         let (start, end) = (word(record, 20), word(record, 24));
         // The sample's 16-bit numbers, and its loop points counted from its start.
         let sample = match samples {
             Some(samples) => Some((samples, loop_start, loop_end)),
-            None if kind & 0x10 == 0 && start < end && end as usize * 2 <= ogg.len() => {
+            None if wanted.contains(&k) && kind & 0x10 == 0 && start < end && end as usize * 2 <= ogg.len() => {
                 let pcm = ogg[start as usize * 2..end as usize * 2].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
                 Some((pcm, loop_start.saturating_sub(start), loop_end.saturating_sub(start)))
             }
@@ -3626,58 +3679,49 @@ fn sf3_to_sf2(bytes: &[u8]) -> Result<Vec<u8>> {
         };
         let mut place = [0u32; 4]; // start, end, loop start, loop end in the new sample data
         if let Some((samples, loop_start, loop_end)) = sample {
-            let first = wave.len() as u32;
+            let first = ((out.len() - wave_at) / 2) as u32;
             let last = first + samples.len() as u32;
-            wave.extend(samples);
-            wave.extend([0i16; 46]);
+            out.extend(samples.into_iter().flat_map(i16::to_le_bytes));
+            out.extend([0u8; 92]); // the 46 silent samples the format asks for
             place = [first, last, (first + loop_start).min(last), (first + loop_end).min(last)];
         }
-        for (k, value) in place.iter().enumerate() {
-            record[20 + 4 * k..24 + 4 * k].copy_from_slice(&value.to_le_bytes());
+        for (n, value) in place.iter().enumerate() {
+            record[20 + 4 * n..24 + 4 * n].copy_from_slice(&value.to_le_bytes());
         }
         record[44..46].copy_from_slice(&(kind & !0x10).to_le_bytes()); // no longer compressed
     }
-    if wave.is_empty() {
-        wave.extend([0i16; 46]);
+    if out.len() == wave_at {
+        out.extend([0u8; 92]);
     }
-
-    let samples: Vec<u8> = wave.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let mut body = b"sfbk".to_vec();
-    for (kind, chunks) in &lists {
-        let mut inner = kind.to_vec();
-        match kind {
-            b"sdta" => inner.extend(riff_chunk(b"smpl", &samples)),
-            _ => {
-                for (id, data) in chunks {
-                    inner.extend(riff_chunk(id, if id == b"shdr" { &new_headers } else { data }));
-                }
-            }
-        }
-        body.extend(riff_chunk(b"LIST", &inner));
-    }
-    Ok(riff_chunk(b"RIFF", &body))
+    close(&mut out, smpl_at);
+    close(&mut out, sdta_at);
+    copy(&mut out, b"pdta", &new_headers);
+    close(&mut out, 0);
+    Ok(out)
 }
 
-// Play MIDI with the instrument sounds (SoundFont) and return the left and right channels.
+// Play MIDI with the instrument sounds (SoundFont) and add it to `out` (left and right).
 // Uses rustysynth, a SoundFont synthesizer written in Rust (no outside program needed). It keeps the silence before
 // the first note, so a part that comes in later stays in time.
-fn synthesize(midi: &[u8], seconds: f64, sounds: Option<&str>) -> Result<sound::Channels> {
-    let bank = sound_bank(&soundfont(sounds)?)?;
+fn synthesize(midi: &[u8], bank: &Arc<rustysynth::SoundFont>, out: &mut sound::Channels) -> Result<()> {
+    const BLOCK: usize = 4096;
     let mut settings = rustysynth::SynthesizerSettings::new(RATE as i32);
-    settings.maximum_polyphony = 256; // voices ready at the start
+    settings.maximum_polyphony = 64; // voices ready at the start
     settings.auto_allocate_voices = true; // more are added when needed: no limit on notes playing at once
     settings.enable_reverb_and_chorus = false; // the song's own space does that
-    let synthesizer = rustysynth::Synthesizer::new(&bank, &settings)?;
+    let synthesizer = rustysynth::Synthesizer::new(bank, &settings)?;
     let song = Arc::new(rustysynth::MidiFile::new(&mut Cursor::new(midi))?);
     let mut sequencer = rustysynth::MidiFileSequencer::new(synthesizer);
     sequencer.play(&song, false);
-    let total = (f64::from(RATE) * seconds).ceil() as usize;
-    let mut left = vec![0f32; total];
-    let mut right = vec![0f32; total];
-    sequencer.render(&mut left, &mut right);
-    Ok(vec![left, right])
+    let (mut left, mut right) = ([0f32; BLOCK], [0f32; BLOCK]);
+    let (out_left, out_right) = out.split_at_mut(1);
+    for (l, r) in out_left[0].chunks_mut(BLOCK).zip(out_right[0].chunks_mut(BLOCK)) {
+        sequencer.render(&mut left[..l.len()], &mut right[..r.len()]);
+        l.iter_mut().zip(&left).for_each(|(a, b)| *a += b);
+        r.iter_mut().zip(&right).for_each(|(a, b)| *a += b);
+    }
+    Ok(())
 }
-
 
 // ---------- MIDI file writer ----------
 
@@ -3904,9 +3948,17 @@ pub fn score_to_midi(score: &Score) -> Result<Midi> {
     midi_of(score, &arrange(score)?)
 }
 
+/// How many beats a score lasts: what `compose` answers as `beats`, without playing it (for a sound that is there).
+pub fn score_beats(score: &Score) -> Result<f64> {
+    Ok(round(length_in_beats(score, &arrange(score)?)?))
+}
+
+fn length_in_beats(score: &Score, arranged: &Arranged) -> Result<f64> {
+    Ok((arranged.bars * bar_beats(score)?).max(arranged.beats))
+}
+
 fn midi_of(score: &Score, arranged: &Arranged) -> Result<Midi> {
-    let beats_per_bar = score.beats_per_bar.unwrap_or(4.0);
-    let beats = (arranged.bars * beats_per_bar).max(arranged.beats);
+    let beats = length_in_beats(score, arranged)?;
     let drums = perform_drums(score, &arranged.drums)?;
     if arranged.parts.iter().all(|p| p.events.is_empty()) && drums.is_empty() {
         bail!("The score has no notes. Add \"tracks\" (notes, melody or chords) or \"drums\".");
@@ -4045,40 +4097,58 @@ fn blep(phase: f64, step: f64) -> f64 {
     }
 }
 
-// A resonant lowpass (state variable, zero-delay feedback): stable while its cutoff moves.
-#[derive(Default, Clone, Copy)]
+// A resonant lowpass (state variable, zero-delay feedback): stable while its cutoff moves. `set` tunes it, `run`
+// filters one sample on each side.
+#[derive(Default)]
 struct Lowpass {
-    a: f64,
-    b: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
+    sides: [(f64, f64); 2],
 }
 
 impl Lowpass {
-    fn run(&mut self, x: f64, cutoff: f64, q: f64) -> f64 {
+    fn set(&mut self, cutoff: f64, q: f64) {
         let g = (std::f64::consts::PI * cutoff.clamp(20.0, 20000.0) / f64::from(RATE)).tan();
-        let k = 1.0 / q.max(0.3);
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
-        let v3 = x - self.b;
-        let v1 = a1 * self.a + a2 * v3;
-        let v2 = self.b + a2 * self.a + a3 * v3;
-        self.a = 2.0 * v1 - self.a;
-        self.b = 2.0 * v2 - self.b;
+        self.a1 = 1.0 / (1.0 + g * (g + 1.0 / q.max(0.3)));
+        self.a2 = g * self.a1;
+        self.a3 = g * self.a2;
+    }
+    fn run(&mut self, side: usize, x: f64) -> f64 {
+        let (a, b) = self.sides[side];
+        let v3 = x - b;
+        let v1 = self.a1 * a + self.a2 * v3;
+        let v2 = b + self.a2 * a + self.a3 * v3;
+        self.sides[side] = (2.0 * v1 - a, 2.0 * v2 - b);
         v2
     }
 }
 
 // Play a part on a built-in synth: each note through the patch (one voice at a time for mono patches, sliding
-// between overlapping notes). Answers stereo.
-fn synth(kind: &str, events: &[Event], tempo: f64, seconds: f64, seed: f64) -> sound::Channels {
+// between overlapping notes), added to `out`; its own stereo is kept, `pan` moves its balance. What moves slowly (the pitch and the filter) is worked out every 16
+// samples and the pitch glides in between.
+fn synth(kind: &str, events: &[Event], tempo: f64, seed: f64, pan: f64, out: &mut sound::Channels) {
+    const CONTROL: usize = 16;
+    let tau = std::f64::consts::TAU;
     let p = patch(kind);
     let rate = f64::from(RATE);
-    let size = (seconds * rate).ceil() as usize;
-    let mut out = vec![vec![0f32; size], vec![0f32; size]];
+    let size = out[0].len();
+    let (pan_left, pan_right) = pan_gains(pan);
     let mut notes: Vec<Event> = events.to_vec();
     notes.sort_by(|a, b| a.beat.total_cmp(&b.beat));
     let seconds_per_beat = 60.0 / tempo;
     let mut noise = Noise::new(seed + 11.0);
+    // The unison voices: how far each is tuned from the note, and its left and right gain.
+    let voices = p.voices.max(1);
+    let unison: Vec<(f64, f64, f64)> = (0..voices)
+        .map(|v| {
+            let spread = if voices > 1 { v as f64 / (voices - 1) as f64 * 2.0 - 1.0 } else { 0.0 };
+            (2f64.powf(spread * p.detune / 2.0 / 12.0), (1.0 - spread * 0.6).min(1.0), (1.0 + spread * 0.6).min(1.0))
+        })
+        .collect();
+    let falls = |time: f64| (-1.0 / (time * rate)).exp(); // what is left after one sample of an exponential fall
+    let (decay, release) = (falls(p.decay / 3.0), falls(p.release / 4.0));
+    let edge = (0.003 * rate) as usize;
     for (k, e) in notes.iter().enumerate() {
         let start = (e.beat * seconds_per_beat * rate).round() as usize;
         let held = (e.length * seconds_per_beat * rate).round().max(1.0) as usize;
@@ -4088,7 +4158,7 @@ fn synth(kind: &str, events: &[Event], tempo: f64, seconds: f64, seed: f64) -> s
         if p.mono {
             if let Some(next) = notes.get(k + 1) {
                 let next_start = (next.beat * seconds_per_beat * rate).round() as usize;
-                stop = stop.min(next_start.saturating_sub(start) + (0.003 * rate) as usize);
+                stop = stop.min(next_start.saturating_sub(start) + edge);
             }
             if k > 0 {
                 let before = notes[k - 1];
@@ -4099,88 +4169,97 @@ fn synth(kind: &str, events: &[Event], tempo: f64, seconds: f64, seed: f64) -> s
         }
         let velocity = e.velocity / 127.0;
         let amp = p.level * (0.35 + 0.65 * velocity.powf(1.2)) / (p.voices as f64).sqrt();
-        let voices = p.voices.max(1);
         let mut phases: Vec<f64> = (0..voices).map(|_| if voices > 1 { noise.next() } else { 0.0 }).collect();
         let mut sub_phase = 0.0;
         let mut mod_phase = 0.0;
-        let mut filters = [Lowpass::default(), Lowpass::default()];
-        let mut level: f64 = 0.0;
-        let mut released_at: f64 = 0.0;
-        for i in 0..stop {
-            let at = start + i;
-            if at >= size {
-                break;
-            }
-            let t = i as f64 / rate;
-            // Amp envelope: attack, decay to sustain while held, then release from wherever it is.
-            let target = if i < held {
-                if t < p.attack { t / p.attack } else { p.sustain + (1.0 - p.sustain) * (-(t - p.attack) / (p.decay / 3.0)).exp() }
-            } else {
-                if released_at == 0.0 {
-                    released_at = level.max(1e-6);
-                }
-                released_at * (-((i - held) as f64 / rate) / (p.release / 4.0)).exp()
-            };
-            level = target;
-            let fade = if i + (0.003 * rate) as usize >= stop { (stop - i) as f64 / (0.003 * rate) } else { 1.0 };
-            // Pitch: a slide from the note before, the 808's drop, delayed vibrato.
+        let mut filter = Lowpass::default();
+        // The note's frequency: a slide from the note before, the 808's drop, delayed vibrato.
+        let moves = from_pitch != e.pitch || p.drop > 0.0 || p.vibrato > 0.0;
+        let frequency = |t: f64| {
             let mut pitch = e.pitch;
             if from_pitch != e.pitch {
-                pitch = e.pitch + (from_pitch - e.pitch) * (-t / (p.glide / 3.0)).exp();
+                pitch += (from_pitch - e.pitch) * (-t / (p.glide / 3.0)).exp();
             }
             if p.drop > 0.0 {
                 pitch += p.drop * (-t / 0.012).exp();
             }
             if p.vibrato > 0.0 && t > 0.3 {
-                pitch += p.vibrato / 100.0 * ((t - 0.3) * 3.0).min(1.0) * (2.0 * std::f64::consts::PI * 5.5 * t).sin();
+                pitch += p.vibrato / 100.0 * ((t - 0.3) * 3.0).min(1.0) * (tau * 5.5 * t).sin();
             }
-            let f = hz(pitch);
-            let cutoff = p.cutoff + p.envelope * velocity * (-t / p.filter_time.max(0.01)).exp();
+            hz(pitch)
+        };
+        let mut f = frequency(0.0);
+        let mut glide = 0.0; // what the frequency moves by each sample
+        let mut level = 0.0;
+        let mut above_sustain = 1.0 - p.sustain;
+        let mut depth = 0.0; // the FM index
+        let mut depth_falls = 1.0;
+        if let Osc::Fm(_, index, fall) = p.osc {
+            depth = index * (0.25 + 0.75 * velocity);
+            depth_falls = falls(fall);
+        }
+        for i in 0..stop.min(size.saturating_sub(start)) {
+            if i % CONTROL == 0 {
+                let t = i as f64 / rate;
+                if moves {
+                    glide = (frequency(t + CONTROL as f64 / rate) - f) / CONTROL as f64;
+                }
+                filter.set(p.cutoff + p.envelope * velocity * (-t / p.filter_time.max(0.01)).exp(), p.resonance);
+            }
+            // Amp envelope: attack, decay to sustain while held, then release from wherever it is.
+            if i >= held {
+                level *= release;
+            } else if (i as f64) < p.attack * rate {
+                level = i as f64 / (p.attack * rate);
+            } else {
+                level = p.sustain + above_sustain;
+                above_sustain *= decay;
+            }
+            let fade = if i + edge >= stop { (stop - i) as f64 / edge as f64 } else { 1.0 };
             let mut left = 0.0;
             let mut right = 0.0;
-            for (v, phase) in phases.iter_mut().enumerate() {
-                let spread = if voices > 1 { v as f64 / (voices - 1) as f64 * 2.0 - 1.0 } else { 0.0 };
-                let step = f * 2f64.powf(spread * p.detune / 2.0 / 12.0) / rate;
+            for (phase, (tuned, left_gain, right_gain)) in phases.iter_mut().zip(&unison) {
+                let step = f * tuned / rate;
                 let value = match p.osc {
                     Osc::Saw => 2.0 * *phase - 1.0 - blep(*phase, step),
                     Osc::Square => {
-                        let mut s = if *phase < 0.5 { 1.0 } else { -1.0 };
-                        s += blep(*phase, step);
-                        s -= blep((*phase + 0.5) % 1.0, step);
-                        s
+                        let half = if *phase < 0.5 { *phase + 0.5 } else { *phase - 0.5 };
+                        (if *phase < 0.5 { 1.0 } else { -1.0 }) + blep(*phase, step) - blep(half, step)
                     }
-                    Osc::Sine => (2.0 * std::f64::consts::PI * *phase).sin(),
-                    Osc::Fm(ratio, index, fall) => {
-                        mod_phase = (mod_phase + f * ratio / rate) % 1.0;
-                        let depth = index * (0.25 + 0.75 * velocity) * (-t / fall).exp() + 0.15;
-                        (2.0 * std::f64::consts::PI * *phase + depth * (2.0 * std::f64::consts::PI * mod_phase).sin()).sin()
+                    Osc::Sine => (tau * *phase).sin(),
+                    Osc::Fm(ratio, ..) => {
+                        mod_phase = (mod_phase + f * ratio / rate).fract();
+                        (tau * *phase + (depth + 0.15) * (tau * mod_phase).sin()).sin()
                     }
                 };
-                *phase = (*phase + step) % 1.0;
-                let pan = spread * 0.6;
-                left += value * (1.0 - pan).min(1.0);
-                right += value * (1.0 + pan).min(1.0);
+                *phase += step;
+                if *phase >= 1.0 {
+                    *phase = phase.fract();
+                }
+                left += value * left_gain;
+                right += value * right_gain;
             }
+            depth *= depth_falls;
             if p.sub > 0.0 {
-                sub_phase = (sub_phase + f / 2.0 / rate) % 1.0;
-                let s = p.sub * (2.0 * std::f64::consts::PI * sub_phase).sin();
+                sub_phase = (sub_phase + f / 2.0 / rate).fract();
+                let s = p.sub * (tau * sub_phase).sin();
                 left += s;
                 right += s;
             }
+            f += glide;
             if p.cutoff < 18000.0 {
-                left = filters[0].run(left, cutoff, p.resonance);
-                right = filters[1].run(right, cutoff, p.resonance);
+                left = filter.run(0, left);
+                right = filter.run(1, right);
             }
             if p.drive > 0.0 {
                 left = (p.drive * left).tanh() / p.drive.tanh();
                 right = (p.drive * right).tanh() / p.drive.tanh();
             }
             let gain = amp * level * fade;
-            out[0][at] += (left * gain) as f32;
-            out[1][at] += (right * gain) as f32;
+            out[0][start + i] += (left * gain * pan_left) as f32;
+            out[1][start + i] += (right * gain * pan_right) as f32;
         }
     }
-    out
 }
 
 // ---------- Plucked strings ----------
@@ -4189,9 +4268,11 @@ fn synth(kind: &str, events: &[Event], tempo: f64, seconds: f64, seed: f64) -> s
 // each time round, which is how a real string rings and dies away. The loop is tuned exactly (the averaging filter's
 // half sample is counted and the fraction left over goes in an allpass), the pick sits near the bridge (a comb on the
 // burst), and higher strings ring shorter. Palm-muted notes (muted: the "chug") die quickly and sound darker.
-fn pluck(events: &[Event], tempo: f64, seconds: f64, seed: f64, muted_rhythm: bool) -> Vec<f32> {
+// How bright the burst is follows how hard the string is plucked, as a finger or pick does. Added to `out` at `pan`.
+fn pluck(events: &[Event], tempo: f64, seed: f64, muted_rhythm: bool, pan: f64, out: &mut sound::Channels) {
     let rate = f64::from(RATE);
-    let mut out = vec![0f32; (seconds * rate).ceil() as usize];
+    let size = out[0].len();
+    let (left, right) = pan_gains(pan);
     let seconds_per_beat = 60.0 / tempo;
     let mut noise = Noise::new(seed);
     for e in events {
@@ -4210,37 +4291,34 @@ fn pluck(events: &[Event], tempo: f64, seconds: f64, seed: f64, muted_rhythm: bo
         // How much survives each trip round the loop: about 3 s of ring on a low string, 1.2 s up high.
         let ring = if muted { 0.12 } else { 3.0 * (110.0 / f).powf(0.45) };
         let keep = 10f64.powf(-3.0 / (ring * f));
-        let mut line = vec![0f64; n];
+        let velocity = e.velocity / 127.0;
+        // A soft pluck is rounder: its burst loses more top end (made up in level: the velocity alone says how loud).
+        let softness = if muted { 0.75 } else { (0.95 - 0.76 * velocity).clamp(0.2, 0.85) };
+        let level = if muted { 1.0 } else { (0.65 / 1.35 * (1.0 + softness) / (1.0 - softness)).sqrt() };
         let mut soft = 0.0;
         let burst: Vec<f64> = (0..n)
             .map(|_| {
-                soft = if muted { 0.75 } else { 0.35 } * soft + noise.signed() * if muted { 0.25 } else { 0.65 };
-                soft * (e.velocity / 127.0)
+                soft = softness * soft + noise.signed() * (1.0 - softness);
+                soft * velocity * level
             })
             .collect();
         let pick = ((0.18 * n as f64).round() as usize).max(1);
-        for (i, value) in line.iter_mut().enumerate() {
-            *value = burst[i] - if i >= pick { 0.6 * burst[i - pick] } else { 0.0 };
-        }
-        let length = n;
+        let mut line: Vec<f64> = (0..n).map(|i| burst[i] - if i >= pick { 0.6 * burst[i - pick] } else { 0.0 }).collect();
         let mut at = 0usize; // line[at] is the oldest sample: y[i - n]
         let (mut x1, mut y1) = (0.0, 0.0);
-        let mut i = 0;
-        while i < held + release && start + i < out.len() {
-            let oldest = line[at];
-            let older = line[(at + 1) % length];
-            let averaged = keep * 0.5 * (oldest + older);
+        for i in 0..(held + release).min(size.saturating_sub(start)) {
+            let next = if at + 1 == n { 0 } else { at + 1 };
+            let averaged = keep * 0.5 * (line[at] + line[next]);
             let y = c * averaged + x1 - c * y1;
             x1 = averaged;
             y1 = y;
             line[at] = y;
-            at = (at + 1) % length;
+            at = next;
             let value = if i < held { y } else { y * (1.0 - (i - held) as f64 / release as f64) };
-            out[start + i] += value as f32;
-            i += 1;
+            out[0][start + i] += (value * left) as f32;
+            out[1][start + i] += (value * right) as f32;
         }
     }
-    out
 }
 
 // ---------- A synthesized drum machine ----------
@@ -4248,7 +4326,7 @@ fn pluck(events: &[Event], tempo: f64, seconds: f64, seed: f64, muted_rhythm: bo
 // The six square waves of an 808/909 cymbal (Hz): metallic because they are not in tune with each other.
 const METAL: [f64; 6] = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0];
 
-// One drum machine hit, mono: (samples, pan, level).
+// One drum machine hit, mono: (samples, pan, level). Each sound rings until it is 60 dB down or `choke` stops it.
 fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noise: &mut Noise, choke: Option<usize>) -> (Vec<f64>, f64, f64) {
     let rate = f64::from(RATE);
     let tau = std::f64::consts::TAU;
@@ -4265,7 +4343,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
     let (samples, pan, level): (Vec<f64>, f64, f64) = match name {
         "kick" | "kick2" if eight_o_eight => {
             // The 808 boom: a sine tuned to the key, dropping into its note, with a long decay and a little drive.
-            let n = length(1.3);
+            let n = length(3.8);
             let s = (0..n)
                 .map(|i| {
                     let t = i as f64 / rate;
@@ -4278,7 +4356,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
         }
         "kick" | "kick2" => {
             // The 909 punch: a sine sweeping from 180 to 50 Hz, a short decay, and a click on the attack.
-            let n = length(0.55);
+            let n = length(1.9);
             let s = (0..n)
                 .map(|i| {
                     let t = i as f64 / rate;
@@ -4292,7 +4370,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
             (s, 0.0, 1.0)
         }
         "snare" | "snare2" => {
-            let n = length(0.3);
+            let n = length(0.75);
             let rattle = filtered((0..n).map(|i| noise.signed() * (-(i as f64 / rate) / 0.11).exp()).collect(), "highpass", 1400.0);
             let s = (0..n)
                 .map(|i| {
@@ -4305,7 +4383,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
         }
         "clap" => {
             // A few hands a hair apart, then the room.
-            let n = length(0.4);
+            let n = length(0.7);
             let raw: Vec<f64> = (0..n)
                 .map(|i| {
                     let t = i as f64 / rate;
@@ -4330,7 +4408,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
                 "pedalhat" => 0.025,
                 _ => 0.04,
             };
-            let n = length(decay * 4.0);
+            let n = length(decay * 7.0);
             let raw: Vec<f64> = (0..n).map(|i| {
                 let t = i as f64 / rate;
                 (0.7 * metal(t, 1.0) + 0.3 * noise.signed()) * (-t / decay).exp()
@@ -4339,7 +4417,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
         }
         "crash" | "splash" | "china" => {
             let decay = if name == "splash" { 0.4 } else { 1.0 };
-            let n = length(decay * 3.0);
+            let n = length(decay * 7.0);
             let raw: Vec<f64> = (0..n).map(|i| {
                 let t = i as f64 / rate;
                 (0.5 * metal(t, 1.7) + 0.6 * noise.signed()) * (-t / decay).exp()
@@ -4347,7 +4425,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
             (filtered(raw, "highpass", 4200.0), -0.3, 0.32)
         }
         "ride" | "ridebell" => {
-            let n = length(1.6);
+            let n = length(3.1);
             let bell = if name == "ridebell" { 0.6 } else { 0.18 };
             let raw: Vec<f64> = (0..n).map(|i| {
                 let t = i as f64 / rate;
@@ -4362,7 +4440,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
                 "midtom" => (123.0, -0.1),
                 _ => (147.0, -0.3),
             };
-            let n = length(0.6);
+            let n = length(1.7);
             let s = (0..n).map(|i| {
                 let t = i as f64 / rate;
                 phase += base * (1.0 + 0.5 * (-t / 0.05).exp()) / rate;
@@ -4372,7 +4450,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
         }
         "shaker" | "tambourine" => {
             let decay = if name == "shaker" { 0.04 } else { 0.1 };
-            let n = length(decay * 4.0);
+            let n = length(decay * 7.0);
             let raw: Vec<f64> = (0..n).map(|i| {
                 let t = i as f64 / rate;
                 let swell = (t / 0.006).min(1.0);
@@ -4381,7 +4459,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
             (filtered(raw, "highpass", 5000.0), 0.35, 0.22)
         }
         "cowbell" => {
-            let n = length(0.4);
+            let n = length(0.8);
             let raw: Vec<f64> = (0..n).map(|i| {
                 let t = i as f64 / rate;
                 let square = |f: f64| if (t * f).fract() < 0.5 { 1.0 } else { -1.0 };
@@ -4400,7 +4478,7 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
                 "triangle" => (4200.0, 0.8),
                 _ => (600.0, 0.06),
             };
-            let n = length(decay * 5.0);
+            let n = length(decay * 7.0);
             let s = (0..n).map(|i| {
                 let t = i as f64 / rate;
                 phase += f * (1.0 + 0.15 * (-t / 0.01).exp()) / rate;
@@ -4415,11 +4493,10 @@ fn machine_hit(name: &str, velocity: f64, eight_o_eight: bool, kick_hz: f64, noi
 // The drums played on a synthesized drum machine ("kit": "synth", or "synth808" with a long 808 kick tuned to the
 // key): a 909-style kick with its pitch sweep and click, a noise snare with a tone body, a clap of several hands,
 // metallic hats (an open hat stops at the next closed one), cymbals, toms and percussion. Seeded: the same score
-// sounds the same.
-fn synth_kit(events: &[Event], tempo: f64, seconds: f64, seed: f64, eight_o_eight: bool, tonic: i32) -> sound::Channels {
+// sounds the same. Added to `out`.
+fn synth_kit(events: &[Event], tempo: f64, seed: f64, eight_o_eight: bool, tonic: i32, out: &mut sound::Channels) {
     let rate = f64::from(RATE);
-    let size = (seconds * rate).ceil() as usize;
-    let mut out = vec![vec![0f32; size], vec![0f32; size]];
+    let size = out[0].len();
     let mut noise = Noise::new(seed + 23.0);
     let mut sorted = events.to_vec();
     sorted.sort_by(|a, b| a.beat.total_cmp(&b.beat));
@@ -4430,11 +4507,14 @@ fn synth_kit(events: &[Event], tempo: f64, seconds: f64, seed: f64, eight_o_eigh
         kick_note += 12;
     }
     let kick_hz = hz(f64::from(kick_note));
-    let closed: Vec<usize> = sorted.iter().filter(|e| e.pitch == drum("hat") || e.pitch == drum("pedalhat")).map(|e| at(e.beat)).collect();
-    for e in &sorted {
+    for (n, e) in sorted.iter().enumerate() {
         let Some((name, _)) = DRUM_SOUNDS.iter().find(|(_, note)| f64::from(*note) == e.pitch) else { continue };
         let start = at(e.beat);
-        let choke = if *name == "openhat" { closed.iter().find(|c| **c > start).map(|c| c - start) } else { None };
+        // As on the machine, a sound plays once at a time: its next hit (for a hat, any hat) stops it. Of two hats on one
+        // step only the later one in the pattern sounds, as with the sampled kits.
+        let hat = |pitch: f64| ["hat", "pedalhat", "openhat"].iter().any(|name| drum(name) == pitch);
+        let stops = |next: &&Event| next.pitch == e.pitch || (hat(e.pitch) && hat(next.pitch));
+        let choke = sorted[n + 1..].iter().filter(stops).map(|next| at(next.beat)).find(|next| *next > start || hat(e.pitch)).map(|next| next - start);
         let (samples, pan, level) = machine_hit(name, (e.velocity / 127.0).clamp(0.0, 1.0), eight_o_eight, kick_hz, &mut noise, choke);
         let (left, right) = pan_gains(pan);
         let (left, right) = (left * level, right * level);
@@ -4450,20 +4530,12 @@ fn synth_kit(events: &[Event], tempo: f64, seconds: f64, seed: f64, eight_o_eigh
             out[1][k] += (v * right * edge) as f32;
         }
     }
-    out
 }
 
 // The left and right gains that place a sound at `pan` (-1 left .. 1 right) with equal loudness wherever it is.
 fn pan_gains(pan: f64) -> (f64, f64) {
     let angle = ((pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::PI) / 4.0;
     (angle.cos() * std::f64::consts::SQRT_2, angle.sin() * std::f64::consts::SQRT_2)
-}
-
-// A mono sound placed left or right (pan_gains in f32).
-fn placed(mono: &[f32], pan: f64) -> sound::Channels {
-    let angle = ((pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::PI) / 4.0;
-    let (left, right) = (angle.cos() as f32 * std::f32::consts::SQRT_2, angle.sin() as f32 * std::f32::consts::SQRT_2);
-    vec![mono.iter().map(|v| v * left).collect(), mono.iter().map(|v| v * right).collect()]
 }
 
 // Average loudness (root mean square).
@@ -4575,15 +4647,13 @@ fn role_processing(channels: &mut [Vec<f32>], role: Role) {
 
 // A lowpass that moves over time (cutoff in Hz for each moment, from the part's "filter").
 fn sweep(channels: &mut [Vec<f32>], cutoff: impl Fn(f64) -> f64) {
-    let rate = f64::from(RATE);
-    for channel in channels.iter_mut() {
-        let mut filter = Lowpass::default();
-        let mut hz_now = cutoff(0.0);
-        for (i, v) in channel.iter_mut().enumerate() {
-            if i % 64 == 0 {
-                hz_now = cutoff(i as f64 / rate);
-            }
-            *v = filter.run(f64::from(*v), hz_now, 0.8) as f32;
+    let mut filter = Lowpass::default();
+    for i in 0..channels[0].len() {
+        if i % 64 == 0 {
+            filter.set(cutoff(i as f64 / f64::from(RATE)), 0.8);
+        }
+        for (side, channel) in channels.iter_mut().enumerate() {
+            channel[i] = filter.run(side, f64::from(channel[i])) as f32;
         }
     }
 }
@@ -4632,21 +4702,60 @@ fn space_echo(room: sound::Room, seed: f64) -> sound::Channels {
         .collect()
 }
 
-// Render the reverb return: what was sent, low and high cut (a clean tail), through the room.
-fn reverb_return(sends: &[Vec<f32>], room: sound::Room, seed: f64, seconds: f64) -> Result<sound::Channels> {
-    let mut input = sends.to_vec();
-    eq(&mut input, &[("highpass", 250.0, 0.7, 0.0), ("lowpass", 9000.0, 0.7, 0.0)]);
-    let echo = space_echo(room, seed);
-    sound::render_audio(seconds, |ctx| {
-        let mut source = ctx.create_buffer_source();
-        source.set_buffer(sound::audio_buffer(ctx, &input));
-        source.start();
-        let mut room = ctx.create_convolver();
-        room.set_buffer(sound::audio_buffer(ctx, &echo));
-        source.connect(&room);
-        room.connect(&ctx.destination());
-        Ok(())
-    })
+// The reverb return: what was sent, low and high cut (a clean tail), through the room.
+fn reverb_return(mut sends: sound::Channels, room: sound::Room, seed: f64) -> sound::Channels {
+    eq(&mut sends, &[("highpass", 250.0, 0.7, 0.0), ("lowpass", 9000.0, 0.7, 0.0)]);
+    convolve(&sends, &space_echo(room, seed))
+}
+
+// A stereo sound through a room's stereo echo, as long as the sound: big FFT blocks (overlap-add), with the left
+// channel as the real part and the right as the imaginary part, so one transform does both. The echo is scaled to its
+// power, as a Web Audio convolver does.
+fn convolve(channels: &[Vec<f32>], echo: &[Vec<f32>]) -> sound::Channels {
+    use rustfft::num_complex::Complex32;
+    let size = channels[0].len();
+    let echo_size = echo[0].len();
+    let power = (echo.iter().flatten().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / (2 * echo_size) as f64).sqrt().max(0.000125);
+    let gain = 0.00125 * 44100.0 / f64::from(RATE) / power;
+    let fft_size = (4 * echo_size).next_power_of_two();
+    let block = fft_size - echo_size + 1;
+    let mut planner = rustfft::FftPlanner::new();
+    let (forward, back) = (planner.plan_fft_forward(fft_size), planner.plan_fft_inverse(fft_size));
+    let mut scratch = vec![Complex32::default(); forward.get_inplace_scratch_len().max(back.get_inplace_scratch_len())];
+    // A pair of real signals in one spectrum, taken apart: the left and the right spectrum at k.
+    let apart = |z: &[Complex32], k: usize| {
+        let (a, b) = (z[k], z[(fft_size - k) % fft_size].conj());
+        ((a + b) * 0.5, (a - b) * Complex32::new(0.0, -0.5))
+    };
+    let mut room = vec![Complex32::default(); fft_size];
+    for (i, z) in room.iter_mut().enumerate().take(echo_size) {
+        *z = Complex32::new(echo[0][i], echo[1][i]) * (gain / fft_size as f64) as f32;
+    }
+    forward.process_with_scratch(&mut room, &mut scratch);
+    let mut out = vec![vec![0f32; size], vec![0f32; size]];
+    let mut sound = vec![Complex32::default(); fft_size];
+    let mut wet = vec![Complex32::default(); fft_size];
+    for start in (0..size).step_by(block) {
+        let end = (start + block).min(size);
+        sound.fill(Complex32::default());
+        for (z, i) in sound.iter_mut().zip(start..end) {
+            *z = Complex32::new(channels[0][i], channels[1][i]);
+        }
+        if sound.iter().all(|z| z.re == 0.0 && z.im == 0.0) {
+            continue;
+        }
+        forward.process_with_scratch(&mut sound, &mut scratch);
+        for (k, z) in wet.iter_mut().enumerate() {
+            let ((left, right), (room_left, room_right)) = (apart(&sound, k), apart(&room, k));
+            *z = left * room_left + right * room_right * Complex32::i();
+        }
+        back.process_with_scratch(&mut wet, &mut scratch);
+        for (z, i) in wet.iter().zip(start..size) {
+            out[0][i] += z.re;
+            out[1][i] += z.im;
+        }
+    }
+    out
 }
 
 // The song's tempo delay: a dotted 8th, ping-ponging left and right, darker and thinner on each repeat.
@@ -4746,20 +4855,13 @@ fn part_effects(channels: &[Vec<f32>], fx: &PartFxSetting, seconds: f64, seed: f
             let bands = [("lowshelf", 200.0, eq.low.or(Some(0.0)), None), ("peaking", 1000.0, eq.mid.or(Some(0.0)), Some(0.8)), ("highshelf", 4000.0, eq.high.or(Some(0.0)), None)];
             filters(ctx, &mut chain, &bands);
         }
-        let destination = ctx.destination();
-        let last = chain.last().expect("the sound");
-        last.connect(&destination);
-        if let Some(room) = room {
-            let mut echo = ctx.create_convolver();
-            echo.set_buffer(sound::audio_buffer(ctx, &space_echo(room, seed)));
-            let wet = ctx.create_gain();
-            wet.gain().set_value(effects.mix.unwrap_or(0.2) as f32);
-            last.connect(&echo);
-            echo.connect(&wet);
-            wet.connect(&destination);
-        }
+        chain.last().expect("the sound").connect(&ctx.destination());
         Ok(())
     })?;
+    if let Some(room) = room {
+        let wet = convolve(&result, &space_echo(room, seed));
+        add_into(&mut result, &wet, effects.mix.unwrap_or(0.2) as f32);
+    }
     let gain = rms(channels) / rms(&result).max(1e-9);
     scale(&mut result, gain);
     Ok(result)
@@ -4800,39 +4902,28 @@ fn double_cents(plan: &Plan) -> f64 {
     }
 }
 
-// The part's sound on its own: the SoundFont, the plucked string or a built-in synth (a double is a second,
-// separately played take on the other side).
-fn part_sound(score: &Score, played: &Played, pan: f64, seconds: f64, palm_mute: bool) -> Result<sound::Channels> {
+// The part's sound on its own, `size` samples long: the SoundFont, the plucked string or a built-in synth (a double
+// is a second, separately played take on the other side).
+fn part_sound(score: &Score, played: &Played, pan: f64, size: usize, palm_mute: bool, instrument_sounds: impl Fn() -> Result<Arc<rustysynth::SoundFont>>) -> Result<sound::Channels> {
     let tempo = score.tempo.unwrap_or(120.0);
     let plan = &played.plan;
     let (double, wide_pad) = plays_twice(plan);
-    let take = |n: usize, side: f64| -> Result<sound::Channels> {
+    let side = if !wide_pad { 0.8 } else if plan.role == Role::Pad { 0.75 } else { 0.45 };
+    let takes = if double { vec![-side, side] } else { vec![pan] };
+    let mut out = vec![vec![0f32; size], vec![0f32; size]];
+    for (n, pan) in takes.into_iter().enumerate() {
         let (events, controls) = perform(score, played, n)?;
         let seed = score.seed.unwrap_or(1.0) * 101.0 + plan.seed + n as f64 * 7919.0;
-        Ok(match &plan.source {
-            Source::Pluck => placed(&pluck(&events, tempo, seconds, seed, palm_mute), side),
-            Source::Synth(kind) => {
-                // A synth keeps its stereo (unison voices spread): the pan moves its balance.
-                let mut stereo = synth(kind, &events, tempo, seconds, seed);
-                let (left, right) = pan_gains(side);
-                stereo[0].iter_mut().for_each(|v| *v *= left as f32);
-                stereo[1].iter_mut().for_each(|v| *v *= right as f32);
-                stereo
-            }
+        match &plan.source {
+            Source::Pluck => pluck(&events, tempo, seed, palm_mute, pan, &mut out),
+            Source::Synth(kind) => synth(kind, &events, tempo, seed, pan, &mut out),
             Source::Program(program) => {
                 let cents = if double { double_cents(plan) * if n == 0 { -1.0 } else { 1.0 } } else { 0.0 };
-                synthesize(&part_midi(score, *program, side, &events, &controls, cents), seconds, score.sounds.as_deref())?
+                synthesize(&part_midi(score, *program, pan, &events, &controls, cents), &instrument_sounds()?, &mut out)?;
             }
-        })
-    };
-    if double {
-        let side = if wide_pad { if plan.role == Role::Pad { 0.75 } else { 0.45 } } else { 0.8 };
-        let mut left = take(0, -side)?;
-        add_into(&mut left, &take(1, side)?, 1.0);
-        Ok(left)
-    } else {
-        take(0, pan)
+        }
     }
+    Ok(out)
 }
 
 // Add one sound into another, sample by sample.
@@ -4960,15 +5051,20 @@ fn render_stems(score: &Score, arranged: &Arranged, seconds: f64) -> Result<(Vec
     let size = (seconds * f64::from(RATE)).ceil() as usize;
     let has_lead = arranged.parts.iter().any(|p| p.plan.role == Role::Lead && !p.events.is_empty());
     let wet = space_scale(score);
-    let mut stems = Vec::new();
-    for played in &arranged.parts {
+    // The SoundFont, with the instruments this song plays (only read when one does: a song of synths needs none).
+    let mut programs: Vec<(u16, u16)> = arranged.parts.iter().filter_map(|p| if let Source::Program(n) = p.plan.source { Some((0, u16::from(n))) } else { None }).collect();
+    if !arranged.drums.is_empty() && !kit_name(score)?.starts_with("synth") {
+        programs.push((128, u16::from(kit_number(score)?)));
+    }
+    programs.sort();
+    programs.dedup();
+    let instrument_sounds = || sound_bank(&soundfont(score.sounds.as_deref())?, &programs);
+    // Every part at once, each on its own processor core.
+    let part = |played: &Played| -> Result<Stem> {
         let plan = &played.plan;
-        if played.events.is_empty() {
-            continue;
-        }
         let pan = default_pan(plan, &arranged.parts);
         let palm_mute = plan.part.rhythm.as_ref().is_some_and(|r| r.values().iter().any(|v| v.as_str() == "chug"));
-        let mut channels = part_sound(score, played, pan, seconds, palm_mute)?;
+        let mut channels = part_sound(score, played, pan, size, palm_mute, instrument_sounds)?;
         if let Some(fx) = &plan.part.fx {
             channels = part_effects(&channels, fx, seconds, score.seed.unwrap_or(1.0) + plan.seed)?;
         }
@@ -4993,7 +5089,7 @@ fn render_stems(score: &Score, arranged: &Arranged, seconds: f64) -> Result<(Vec
         let (send, delay) = role_send(plan.role);
         let duck = matches!(plan.role, Role::Bass | Role::Chords | Role::Pad | Role::Fx);
         let locks = plan.role == Role::Bass && plan.part.rhythm.as_ref().is_some_and(|r| r.values().iter().all(|v| ["lock", "bass", "808", "root-8ths"].contains(&v.as_str())));
-        stems.push(Stem {
+        Ok(Stem {
             name: plan.name.clone(),
             role: role_name(plan.role).to_string(),
             channels,
@@ -5001,16 +5097,20 @@ fn render_stems(score: &Score, arranged: &Arranged, seconds: f64) -> Result<(Vec
             delay: plan.part.delay.unwrap_or(delay * wet).clamp(0.0, 1.0),
             duck,
             locks,
-        });
-    }
-    let drums = perform_drums(score, &arranged.drums)?;
-    if !drums.is_empty() {
+        })
+    };
+    let drummer = || -> Result<Option<Stem>> {
+        let drums = perform_drums(score, &arranged.drums)?;
+        if drums.is_empty() {
+            return Ok(None);
+        }
         let kit = kit_name(score)?;
-        let mut channels = if kit.starts_with("synth") {
-            synth_kit(&drums, tempo, seconds, score.seed.unwrap_or(1.0) * 37.0 + 11.0, kit == "synth808", tonic_of(score))
+        let mut channels = vec![vec![0f32; size], vec![0f32; size]];
+        if kit.starts_with("synth") {
+            synth_kit(&drums, tempo, score.seed.unwrap_or(1.0) * 37.0 + 11.0, kit == "synth808", tonic_of(score), &mut channels);
         } else {
-            synthesize(&drums_midi(score, kit_number(score)?, &drums), seconds, score.sounds.as_deref())?
-        };
+            synthesize(&drums_midi(score, kit_number(score)?, &drums), &instrument_sounds()?, &mut channels)?;
+        }
         // The drum bus: a little glue (2:1 on the loudest hits), then its level.
         let peak = channels.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
         compress(&mut channels, f64::from(peak) * 0.4, 2.0, 0.008, 0.12);
@@ -5020,8 +5120,12 @@ fn render_stems(score: &Score, arranged: &Arranged, seconds: f64) -> Result<(Vec
             scale(&mut channels, 10f64.powf((target - measured).clamp(-40.0, 40.0) / 20.0));
         }
         section_dynamics(&mut channels, arranged, tempo);
-        stems.push(Stem { name: "drums".to_string(), role: "drums".to_string(), channels, send: 0.08 * wet, delay: 0.0, duck: false, locks: false });
-    }
+        Ok(Some(Stem { name: "drums".to_string(), role: "drums".to_string(), channels, send: 0.08 * wet, delay: 0.0, duck: false, locks: false }))
+    };
+    let playing: Vec<&Played> = arranged.parts.iter().filter(|p| !p.events.is_empty()).collect();
+    let (stems, drums) = rayon::join(|| playing.par_iter().map(|p| part(p)).collect::<Result<Vec<Stem>>>(), drummer);
+    let mut stems = stems?;
+    stems.extend(drums?);
     lift_melodies(&mut stems, score, arranged, tempo, size);
     // The song's space: one room everything shares (front to back by how much each part sends), and a delay. The
     // room is rendered per group (the melody, the band, the drums) so the result can say how wet each one sits.
@@ -5036,19 +5140,22 @@ fn render_stems(score: &Score, arranged: &Arranged, seconds: f64) -> Result<(Vec
     if let Some(room) = room {
         let mut reverb = vec![vec![0f32; size], vec![0f32; size]];
         for (group, roles) in groups {
-            let mut dry = vec![vec![0f32; size], vec![0f32; size]];
-            let mut send = vec![vec![0f32; size], vec![0f32; size]];
-            for stem in stems.iter().filter(|s| roles.contains(&s.role.as_str())) {
-                add_into(&mut dry, &stem.channels, 1.0);
-                add_into(&mut send, &stem.channels, stem.send as f32);
-            }
+            // This group's stems added up, each at the level `of` gives it.
+            let sum = |of: fn(&Stem) -> f32| {
+                let mut sum = vec![vec![0f32; size], vec![0f32; size]];
+                for stem in stems.iter().filter(|s| roles.contains(&s.role.as_str())) {
+                    add_into(&mut sum, &stem.channels, of(stem));
+                }
+                sum
+            };
+            let send = sum(|s| s.send as f32);
             if rms(&send) <= 1e-7 {
                 continue;
             }
-            let mut wet_group = reverb_return(&send, room, score.seed.unwrap_or(1.0) * 31.0 + 5.0, seconds)?;
-            wet_group.iter_mut().for_each(|c| c.resize(size, 0.0));
+            let mut wet_group = reverb_return(send, room, score.seed.unwrap_or(1.0) * 31.0 + 5.0);
             scale(&mut wet_group, REVERB_GAIN);
-            space.insert(group.to_string(), json!(round_to(lufs(&wet_group) - lufs(&dry), 1)));
+            let (wet_level, dry_level) = rayon::join(|| lufs(&wet_group), || lufs(&sum(|_| 1.0)));
+            space.insert(group.to_string(), json!(round_to(wet_level - dry_level, 1)));
             add_into(&mut reverb, &wet_group, 1.0);
         }
         if rms(&reverb) > 1e-7 {
@@ -5109,8 +5216,9 @@ fn duck_under(music: &mut [Vec<f32>], kicks: &[f64], db: f64, tempo: f64) {
 }
 
 /// Changes whenever compose makes a different sound from the same score, so movies do not reuse music they cached
-/// before (2: the master in memory instead of FFmpeg's).
-pub const COMPOSE_VERSION: u32 = 2;
+/// before (2: the master in memory instead of FFmpeg's; 3: instruments answer to how hard they are played, clearer
+/// sample playback, drum machines ring out).
+pub const COMPOSE_VERSION: u32 = 3;
 
 /// Play a score.json into a sound (.wav/.mp3) or write its .mid. stems: also save each part in this folder.
 /// Answers what was made: `beats`, `seconds` (the music) and `duration` (with the tail), each stem's measured
@@ -5137,7 +5245,7 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
     }
     let tempo = score.tempo.unwrap_or(120.0);
     let arranged = arrange(&score)?;
-    let beats = (arranged.bars * bar_beats(&score)?).max(arranged.beats);
+    let beats = length_in_beats(&score, &arranged)?;
     let seconds = round((beats * 60.0) / tempo);
     let mut result = json!({ "tempo": tempo, "beats": round(beats), "seconds": seconds });
     if let Some(sections) = section_times(&score)? {
@@ -5196,9 +5304,10 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
             *s *= level.clamp(0.0, 1.0) as f32;
         }
     }
-    // The end: the final chord and the space ring through the tail and only its last third fades away ("fade": the
-    // music fades out over its last four bars and the tail).
-    let fade_from = if ending_of(&score)? == "fade" { (seconds - 4.0 * bar_beats(&score)? * 60.0 / tempo).max(seconds / 2.0) } else { seconds + 0.7 * tail };
+    // The end: the final chord and the space ring through the tail and its second half fades away, so a chord that is
+    // held (strings, organ, synths) dies down like a struck one ("fade": the music fades out over its last four bars
+    // and the tail).
+    let fade_from = if ending_of(&score)? == "fade" { (seconds - 4.0 * bar_beats(&score)? * 60.0 / tempo).max(seconds / 2.0) } else { seconds + 0.5 * tail };
     let fade_start = ((fade_from * rate).floor() as usize).min(size);
     for (i, s) in shape.iter_mut().enumerate().skip(fade_start) {
         let t = 1.0 - (i - fade_start) as f32 / (size - fade_start).max(1) as f32;
@@ -5250,23 +5359,36 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
     let level = lufs(&channels);
     let gain = if level > -90.0 { 10f64.powf((-20.0 - level) / 20.0) } else { 1.0 };
     scale(&mut channels, gain);
-    with_temp_dir(|folder| match &master {
-        Some(master) => master_mix(&channels, output, master, folder),
-        None => {
-            let raw = file_in(folder, "raw.wav");
-            sound::write_wav(&raw, &channels, RATE)?;
-            sound::normalize(&raw, output).map(|_| ())
+    let finish = |output: &str| {
+        with_temp_dir(|temporary| match &master {
+            Some(master) => master_mix(channels, output, master, temporary),
+            None => {
+                let raw = file_in(temporary, "raw.wav");
+                sound::write_wav(&raw, &channels, RATE)?;
+                sound::normalize(&raw, output).map(|_| ())
+            }
+        })
+    };
+    let Some(folder) = stems else {
+        drop(parts); // the master needs only the mix
+        finish(output)?;
+        return answer(result);
+    };
+    // The stems wait in a hidden folder inside theirs until the master is done, then all get their names together: a
+    // compose that fails leaves the master, the stems and the stems.json of the last one as they were.
+    let is_new = !Path::new(folder).exists();
+    std::fs::create_dir_all(folder)?;
+    let made = with_temp_dir_in(Path::new(folder), ".joedit-", |waiting| {
+        let mut files: Vec<String> = parts.iter().map(|stem| format!("{}.wav", stem.name)).collect();
+        if let Some(file) = files.iter().find(|file| same_place(&Path::new(folder).join(file), Path::new(&final_output(output)))) {
+            bail!("The song and its part \"{file}\" would be the same file: give the song another name, or --stems another folder.");
         }
-    })?;
-    if let Some(folder) = stems {
-        std::fs::create_dir_all(folder)?;
-        let mut files = Vec::new();
+        parts.par_iter_mut().zip(&files).try_for_each(|(stem, file)| {
+            scale(&mut stem.channels, gain);
+            sound::write_wav(&file_in(waiting, file), &stem.channels, RATE)
+        })?;
         let mut manifest = Vec::new();
         for (stem, (_, level)) in parts.iter().zip(&levels) {
-            let file = path_string(Path::new(folder).join(format!("{}.wav", stem.name)));
-            let mut out = stem.channels.clone();
-            scale(&mut out, gain);
-            sound::write_wav(&file, &out, RATE)?;
             let mut entry = json!({ "file": format!("{}.wav", stem.name), "role": stem.role, "level": round_to(*level, 1), "locks": stem.locks });
             // A melody's written notes (seconds, MIDI note), so review can check its rhythm and its notes exactly.
             if stem.role == "lead"
@@ -5276,12 +5398,20 @@ pub fn compose(score_file: &str, output: &str, stems: Option<&str>) -> Result<An
                 entry["notes"] = json!(notes);
             }
             manifest.push(entry);
-            files.push(file);
         }
         let notes = "These add up to the mix before the master (the master's compressor, tone and limiter come after). level: each stem's measured loudness (LUFS) in the mix before gain staging.";
-        write_json_file(Path::new(folder).join("stems.json"), &json!({ "tempo": tempo, "beatsPerBar": bar_beats(&score)?, "stems": manifest, "notes": notes }))?;
-        result["stems"] = json!(files);
+        write_json_file(waiting.join("stems.json"), &json!({ "tempo": tempo, "beatsPerBar": bar_beats(&score)?, "stems": manifest, "notes": notes }))?;
+        drop(parts); // the master needs only the mix
+        files.push("stems.json".to_string());
+        let stems: Vec<_> = files.iter().map(|file| (waiting.join(file), Path::new(folder).join(file))).collect();
+        replace_together(output, finish, &stems)?;
+        Ok(files)
+    });
+    if made.is_err() && is_new {
+        let _ = std::fs::remove_dir(folder); // only when it is empty
     }
+    let stems: Vec<String> = made?.iter().filter(|file| *file != "stems.json").map(|file| path_string(Path::new(folder).join(file))).collect();
+    result["stems"] = json!(stems);
     answer(result)
 }
 
@@ -5398,8 +5528,7 @@ fn check_eq(score: &Value) -> Result<()> {
 // Glue, tone and loudness, in memory: shelves, a slow compressor, then a limiter that runs at 4x the sample rate (so
 // peaks between samples are caught too) and brings the song to the target loudness. FFmpeg only encodes what is not a
 // .wav (.mp3, .m4a ...).
-fn master_mix(mix: &[Vec<f32>], output: &str, master: &Master, folder: &Path) -> Result<()> {
-    let mut glued = mix.to_vec();
+fn master_mix(mut glued: sound::Channels, output: &str, master: &Master, folder: &Path) -> Result<()> {
     eq(&mut glued, &[("lowshelf", 100.0, 0.7, master.low), ("highshelf", 8000.0, 0.7, master.high)]);
     master_compress(&mut glued, master.threshold, master.ratio);
     // What the limited sound must measure: the master's loudness, true peaks under -1.2 dB on this meter (the ebur128
@@ -6535,7 +6664,7 @@ pub fn review(input: &str, reference: Option<&str>, genre: Option<&str>, stems: 
 
     // Harmony: the same short progression all the way through (the loop that makes music sound generated).
     if length >= 30.0
-        && let Ok(beats) = listen::beats(input, 4)
+        && let Ok(beats) = listen::beats(input, 0)
         && beats.downbeats.len() >= 16
     {
         let profiles = chroma(&mono, &beats.downbeats);
@@ -6784,8 +6913,25 @@ pub fn instruments() -> Result<Answer> {
 
 // ---------- Songs (song pack, ACE-Step 1.5) ----------
 
-/// The song pack's models.
-pub const SONG_MODELS: &[&str] = &["turbo", "sft", "base", "xl"];
+/// The song pack's models, each with its folder in the pack's checkpoints (as in packs/song/run.py).
+pub const SONG_MODELS: &[(&str, &str)] = &[("turbo", "acestep-v15-turbo"), ("sft", "acestep-v15-sft"), ("base", "acestep-v15-base"), ("xl", "acestep-v15-xl-sft")];
+
+/// The longest song in seconds: what ACE-Step makes.
+pub const LONGEST_SONG: f64 = 600.0;
+
+/// The song to ask for a film of `seconds`. One longer than the longest song repeats its music: that is made short enough
+/// to get an ending (song_length), so there is no silence before it comes again.
+pub fn film_song(seconds: f64) -> f64 {
+    if seconds > LONGEST_SONG { 580.0 } else { seconds }
+}
+
+/// How long a song is made for the seconds asked: 3 s and a fiftieth longer. ACE-Step takes the length
+/// it is told for the whole recording: its plan of a song closes with silence, usually 2 to 4 s of it (0 to 9 s in 48
+/// songs, longer in long ones). So about half of the songs end by themselves close to the length asked for; end_at
+/// fades the others out there.
+fn song_length(seconds: f64) -> f64 {
+    (seconds + 3.0 + seconds / 50.0).round()
+}
 
 /// Options for song, sing, repaint and produce (lyrics: the words themselves, not a file).
 #[derive(Debug, Clone, Default)]
@@ -6820,8 +6966,13 @@ fn genre_tempo(prompt: &str) -> Option<f64> {
 // The song pack's arguments that every task shares.
 fn song_args(folder: &Path, prompt: &str, options: &SongOptions) -> Result<Vec<String>> {
     let model = options.model.as_deref().unwrap_or("");
-    if !model.is_empty() && !SONG_MODELS.contains(&model) {
-        bail!("--model must be one of: {}", SONG_MODELS.join(", "));
+    let Some((name, weights)) = SONG_MODELS.iter().find(|(name, _)| *name == model || model.is_empty()) else {
+        bail!("--model must be one of: {}", SONG_MODELS.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", "));
+    };
+    // Said here, before the pack loads its models to find out.
+    if is_pack_installed("song") && !PACK_ENVIRONMENTS.join("song").join("checkpoints").join(weights).exists() {
+        let extra = if *name == "turbo" { String::new() } else { format!(" --extra {name}") };
+        bail!("The \"{name}\" song model is not installed. Run: {CLI} install song{extra}");
     }
     let most = if model.is_empty() || model == "turbo" { 20.0 } else { 100.0 };
     if options.steps.is_some_and(|s| !(s.fract() == 0.0 && s >= 1.0 && s <= most)) {
@@ -6832,7 +6983,7 @@ fn song_args(folder: &Path, prompt: &str, options: &SongOptions) -> Result<Vec<S
         args.extend(strings!["--lyrics", lyrics]);
     }
     if let Some(bpm) = options.bpm.filter(|b| *b != 0.0) {
-        args.extend(strings!["--bpm", js(bpm)]);
+        args.extend(strings!["--bpm", js(bpm.round())]); // (ACE-Step takes whole numbers)
     }
     if let Some(steps) = options.steps.filter(|s| *s != 0.0) {
         args.extend(strings!["--steps", js(steps)]);
@@ -6883,48 +7034,118 @@ fn take_file(output: &str, n: usize) -> String {
 
 // Make `takes` versions (seeds seed, seed+1, … or random ones). With more than one, every take is kept next to the
 // output (song-take1.wav …) with what review hears in it, for the agent to listen and choose; the output is the take
-// with the fewest problems review names (mix first, then music; the first take wins a tie): a named rule, not a score.
-// make(seed) runs one take and returns the pack's result with its file; finish(file, path) writes a take to a path.
+// with music to its end and the fewest problems review names (mix first, then music; the first take wins a tie): a named
+// rule, not a score.
+// make(seed) runs one take and returns the pack's result with its file, and with what to warn of if this take is the
+// output ("silence"); finish(file, path) writes a take to a path.
 fn best_take(takes: f64, seed: Option<f64>, output: &str, mut make: impl FnMut(Option<f64>) -> Result<Value>, finish: impl Fn(&str, &str) -> Result<()>) -> Result<Value> {
     if !(takes.fract() == 0.0 && (1.0..=8.0).contains(&takes)) {
         bail!("--takes is 1 to 8.");
     }
-    let mut heard: Vec<(Value, String, Value, Value)> = Vec::new(); // seed, kept file, review, result
+    let mut heard: Vec<(Value, String, Value, Value, Option<String>)> = Vec::new(); // seed, kept file, review, result, silence
     for n in 0..takes as usize {
         let mut result = make(seed.map(|s| s + n as f64))?;
         let file = match result.as_object_mut().and_then(|r| r.shift_remove("file")) {
             Some(Value::String(file)) => file,
             _ => bail!("The song pack did not say which file it made."),
         };
+        let silence = result.as_object_mut().and_then(|r| r.shift_remove("silence")).and_then(|text| text.as_str().map(String::from));
         if takes == 1.0 {
             finish(&file, output)?;
+            silence.iter().for_each(|text| warn(text));
             return Ok(result);
         }
         let kept = take_file(output, n + 1);
         finish(&file, &kept)?;
         let heard_in = Value::Object(review(&kept, None, None, None)?);
-        heard.push((result["seed"].clone(), kept, heard_in, result));
+        heard.push((result["seed"].clone(), kept, heard_in, result, silence));
     }
     let problems = |review: &Value, area: &str| -> Vec<Value> { review[area]["issues"].as_array().into_iter().flatten().map(|i| i["problem"].clone()).collect() };
-    let rank = |review: &Value| (problems(review, "mix").len(), problems(review, "music").len());
+    let rank = |take: &(Value, String, Value, Value, Option<String>)| (take.4.is_some(), problems(&take.2, "mix").len(), problems(&take.2, "music").len());
     let mut best = 0;
     for (k, take) in heard.iter().enumerate() {
-        if rank(&take.2) < rank(&heard[best].2) {
+        if rank(take) < rank(&heard[best]) {
             best = k;
         }
     }
     std::fs::copy(&heard[best].1, output)?;
+    heard[best].4.iter().for_each(|text| warn(text));
     let mut result = heard[best].3.clone();
-    result["takes"] = Value::Array(heard.iter().map(|(seed, file, review, _)| json!({ "seed": seed, "file": file, "mix": problems(review, "mix"), "music": problems(review, "music") })).collect());
+    result["takes"] = Value::Array(heard.iter().map(|(seed, file, review, _, silence)| {
+        let music: Vec<Value> = silence.iter().map(|text| json!(text)).chain(problems(review, "music")).collect();
+        json!({ "seed": seed, "file": file, "mix": problems(review, "mix"), "music": music })
+    }).collect());
     result["kept"] = heard[best].0.clone();
-    result["choose"] = json!("Every take is saved: listen to them and copy the one you like over the output. The output is the take with the fewest problems review names (mix, then music), not a judgement of which sounds best.");
+    result["choose"] = json!("Every take is saved: listen to them and copy the one you like over the output. The output is the take with music to its end and the fewest problems review names (mix, then music), not a judgement of which sounds best.");
     Ok(result)
+}
+
+/// Music that was made longer than asked, cut to exactly `seconds` with an ending. Where it has ended by itself, its last
+/// ring only gets a short fade. Where it still plays, it fades out: for as long as it would have gone on, at most a tenth
+/// of the song (1 to 4 s).
+/// Answers how it ends, and how many seconds of silence follow it.
+pub fn end_at(made: &str, output: &str, seconds: f64) -> Result<(String, f64)> {
+    let rate = f64::from(RATE);
+    let mut sound = sound::decode(made, 0.0, None)?;
+    let length = (seconds * rate).round() as usize;
+    let mut audible = sound.clone(); // (a low rumble after the end is not music)
+    eq(&mut audible, &[("highpass", 100.0, 0.7, 0.0)]);
+    let song = rms(&stretch(&audible, 0, length));
+    // The last moment (a twentieth of a second) that is less than `under` dB quieter than the song, before the sample `to`.
+    let block = (0.05 * rate) as usize;
+    let last_over = |under: f64, to: usize| {
+        let blocks = to.min(audible.first().map_or(0, Vec::len)).div_ceil(block);
+        let last = (0..blocks).rev().find(|n| rms(&stretch(&audible, n * block, ((n + 1) * block).min(to))) > song * 10f64.powf(-under / 20.0));
+        last.map_or(0.0, |n| (n + 1) as f64 * 0.05)
+    };
+    let silent = (seconds - last_over(30.0, length)).max(0.0);
+    // How long the music goes on. What comes after a silence that is kept is not its ending.
+    let playing = last_over(12.0, if silent > 1.0 { length } else { usize::MAX });
+    let fade = (playing - seconds).clamp(0.5, (seconds / 10.0).clamp(1.0, 4.0)).min(seconds);
+    let start = length - (fade * rate) as usize;
+    for channel in sound.iter_mut() {
+        channel.resize(length, 0.0);
+        for (n, v) in channel[start..].iter_mut().enumerate() {
+            *v *= (0.5 + 0.5 * (std::f64::consts::PI * n as f64 / (length - start) as f64).cos()) as f32;
+        }
+    }
+    sound::save_sound(&sound, output)?;
+    let ending = if playing <= seconds { "by itself".into() } else { format!("faded out over the last {} s", js(round_to(fade, 1))) };
+    Ok((ending, silent))
 }
 
 // The real length of what was made (the pack only knows what it was asked for).
 fn with_duration(mut result: Value, output: &str) -> Result<Value> {
     result["duration"] = json!(round(sound::info(output)?.duration));
     Ok(result)
+}
+
+// A take of the song pack with music for all of `seconds`: make(length, seed) makes it longer, end_at ends it. When the
+// music is over more than a second early all the same (1 song in 7), it is made once more, that much longer. `most` is
+// the longest it can make.
+fn ended_take(folder: &Path, seconds: f64, most: f64, seed: Option<f64>, make: impl Fn(f64, Option<f64>) -> Result<Value>) -> Result<Value> {
+    let ended = file_in(folder, &format!("ended-{}.wav", random_id(6)));
+    let end = |take: &mut Value| -> Result<f64> {
+        let (ending, silent) = end_at(take["file"].as_str().unwrap_or_default(), &ended, seconds)?;
+        take["ending"] = json!(ending);
+        take["file"] = json!(ended);
+        Ok(silent)
+    };
+    let length = song_length(seconds).min(most);
+    let mut take = make(length, seed)?;
+    let mut silent = end(&mut take)?;
+    let longer = (length + silent + 5.0).ceil().min(most);
+    if silent > 1.0 && longer > length {
+        eprintln!("The music was over {} s too early: making it once more, longer.", js(round(silent)));
+        let first = take["seconds"].as_f64().unwrap_or(0.0);
+        take = make(longer, take["seed"].as_f64())?;
+        take["seconds"] = json!(round_to(first + take["seconds"].as_f64().unwrap_or(0.0), 1));
+        silent = end(&mut take)?;
+    }
+    if silent > 1.0 {
+        take["silence"] = json!(format!("The music is over at {} s: the last {} s are silent. Take another --seed.", js(round(seconds - silent)), js(round(silent))));
+    }
+    Ok(take)
 }
 
 /// A whole song (with singing if there are lyrics) from a description (song pack). Answers the pack's result
@@ -6936,17 +7157,19 @@ pub fn song(output: &str, prompt: &str, options: &SongOptions) -> Result<Answer>
         bail!("Describe the music with --prompt, e.g. --prompt \"upbeat indie pop, female vocals, guitar\".");
     }
     let mut options = options.clone();
-    if options.bpm.is_none() {
-        options.bpm = genre_tempo(prompt);
+    options.bpm = options.bpm.or_else(|| genre_tempo(prompt)).map(f64::round);
+    let seconds = options.duration.unwrap_or(30.0);
+    if !(1.0..=LONGEST_SONG).contains(&seconds) {
+        bail!("--duration is 1 to 600 seconds.");
     }
     with_temp_dir(|folder| {
-        let mut args = song_args(folder, prompt, &options)?;
-        args.extend(strings!["--duration", js(options.duration.unwrap_or(30.0))]);
+        let args = song_args(folder, prompt, &options)?;
+        let make = |length: f64, seed| run_pack("song", &with_seed(&[args.as_slice(), &strings!["--duration", js(length)]].concat(), seed));
         let result = best_take(
             options.takes.unwrap_or(1.0),
             options.seed,
             output,
-            |seed| run_pack("song", &with_seed(&args, seed)),
+            |seed| ended_take(folder, seconds, LONGEST_SONG, seed, make),
             |file, to| sound::normalize(file, to).map(|_| ()),
         )?;
         let mut result = with_duration(result, output)?;
@@ -7016,57 +7239,75 @@ pub fn repaint(input: &str, output: &str, start: f64, end: f64, prompt: &str, op
         bail!("--start is after the end of the song ({} s).", js(round(length)));
     }
     let end = end.min(length);
+    // A new part that ends the song is made a little longer and ended there, as a whole song is.
+    let last = end > length - 0.25;
     with_temp_dir(|folder| {
         let source = file_in(folder, "source.wav");
         sound::normalize(input, &source)?;
         let mut args = song_args(folder, prompt, options)?;
-        args.extend(strings!["--task", "repaint", "--source", &source, "--start", js(start), "--end", js(end), "--duration", js(round(length))]);
+        args.extend(strings!["--task", "repaint", "--source", &source, "--start", js(start), "--duration", js(round(length))]);
+        let make = |end: f64, seed| run_pack("song", &with_seed(&[args.as_slice(), &strings!["--end", js(end)]].concat(), seed));
         let result = best_take(
             options.takes.unwrap_or(1.0),
             options.seed,
             output,
-            |seed| run_pack("song", &with_seed(&args, seed)),
-            |file, to| splice(&source, file, start, end, to),
+            |seed| if last { ended_take(folder, length, f64::INFINITY, seed, make) } else { make(end, seed) },
+            |file, to| splice(input, &source, file, start, end, to),
         )?;
         answer(with_duration(result, output)?)
     })
 }
 
-// The original outside start..end and the new take inside it, matched in level, with quarter-second crossfades.
-fn splice(original: &str, new: &str, start: f64, end: f64, output: &str) -> Result<()> {
-    let old = sound::decode(original, 0.0, None)?;
-    let take = sound::decode(new, 0.0, None)?;
+/// The new take inside start..end and the original itself outside it, with quarter-second crossfades. The take is
+/// matched in level: `source` is the original as the song pack got it (at its own loudness).
+pub fn splice(original: &str, source: &str, new: &str, start: f64, end: f64, output: &str) -> Result<()> {
+    let mut out = sound::decode(original, 0.0, None)?;
+    let mut take = sound::decode(new, 0.0, None)?;
     let rate = f64::from(RATE);
-    let fade = 0.25 * rate;
     let (from, to) = ((start * rate) as usize, (end * rate) as usize);
-    // Level: compare the two around the edges, where both have the same music.
+    // Level: back from the source's to the original's, then compare the two around the edges, where both have the same
+    // music.
+    let (loud, given) = (rms(&out), rms(&sound::decode(source, 0.0, None)?));
+    let back = if loud > 1e-9 && given > 1e-9 { loud / given } else { 1.0 };
     let span = (1.5 * rate) as usize;
     let edges = [(from.saturating_sub(span), from), (to, to + span)];
     let (mut a, mut b) = (0.0, 0.0);
     for (x, y) in edges {
-        a += rms(&stretch(&old, x, y));
+        a += rms(&stretch(&out, x, y));
         b += rms(&stretch(&take, x, y));
     }
-    let gain = if b > 1e-9 && a > 1e-9 { (a / b).clamp(0.25, 4.0) } else { 1.0 };
-    let mut out = old.clone();
-    for (c, channel) in out.iter_mut().enumerate() {
-        for (i, v) in channel.iter_mut().enumerate() {
-            let i_f = i as f64;
-            let mix = if i_f < from as f64 - fade || i_f > to as f64 + fade {
-                0.0
-            } else if i_f < from as f64 {
-                1.0 - (from as f64 - i_f) / fade
-            } else if i_f > to as f64 {
-                1.0 - (i_f - to as f64) / fade
+    let gain = if b > 1e-9 && a > 1e-9 { (a / b).clamp(0.25 * back, 4.0 * back) } else { back };
+    // A take that would clip at that level is limited: to the original's own peak, or -1.5 dB when that is lower.
+    let peak = |sound: &[Vec<f32>]| sound.iter().flatten().fold(0f32, |most, v| most.max(v.abs()));
+    let ceiling = peak(&out).clamp(0.84, 0.99);
+    if peak(&take) * gain as f32 > ceiling {
+        take = limit(&take, 20.0 * gain.log10(), 20.0 * f64::from(ceiling).log10())?;
+    } else {
+        scale(&mut take, gain);
+    }
+    // In a crossfade both play the same music, more or less in step: how much (0 to 1) says how far their sum would
+    // stick out, and that much is taken off, so the level holds through the seam.
+    let fade = (0.25 * rate) as usize;
+    let alike = |x: usize, y: usize| {
+        let (old, new) = (stretch(&out, x, y), stretch(&take, x, y));
+        let both: f64 = old.iter().flatten().zip(new.iter().flatten()).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
+        let size = (old.len() * old[0].len()) as f64;
+        (both / (size * rms(&old) * rms(&new)).max(1e-9)).clamp(0.0, 1.0)
+    };
+    let (alike_in, alike_out) = (alike(from.saturating_sub(fade), from), alike(to, to + fade));
+    for (channel, new) in out.iter_mut().zip(&take) {
+        let stop = (to + fade).min(channel.len());
+        for (i, v) in channel.iter_mut().enumerate().take(stop).skip(from.saturating_sub(fade)) {
+            let (mix, alike) = if i < from {
+                (1.0 - (from - i) as f64 / fade as f64, alike_in)
+            } else if i > to {
+                (1.0 - (i - to) as f64 / fade as f64, alike_out)
             } else {
-                1.0
+                (1.0, 0.0)
             };
-            if mix > 0.0 {
-                let new = take[c].get(i).copied().unwrap_or(0.0) as f64 * gain;
-                // Equal-power crossfade.
-                let angle = mix * std::f64::consts::FRAC_PI_2;
-                *v = (f64::from(*v) * angle.cos() + new * angle.sin()) as f32;
-            }
+            let new = new.get(i).copied().map_or(0.0, f64::from);
+            let (old_part, new_part) = ((1.0 - mix) * std::f64::consts::FRAC_PI_2).sin_cos();
+            *v = ((f64::from(*v) * old_part + new * new_part) / (1.0 + 2.0 * alike * old_part * new_part).sqrt()) as f32;
         }
     }
     sound::save_sound(&out, output)
@@ -7085,6 +7326,9 @@ pub fn produce(input: &str, output: &str, prompt: &str, options: &SongOptions) -
         bail!("--strength is 0 to 1 (how closely it keeps the source).");
     }
     let length = sound::info(input)?.duration;
+    if length > LONGEST_SONG {
+        bail!("produce takes a track of at most {LONGEST_SONG} s, and this one has {} s. Trim it first (sound trim), or produce it in parts.", js(round(length)));
+    }
     with_temp_dir(|folder| {
         let source = file_in(folder, "source.wav");
         sound::normalize(input, &source)?;
@@ -7094,7 +7338,14 @@ pub fn produce(input: &str, output: &str, prompt: &str, options: &SongOptions) -
             options.takes.unwrap_or(1.0),
             options.seed,
             output,
-            |seed| run_pack("song", &with_seed(&args, seed)),
+            |seed| {
+                // The pack makes whole steps of 0.04 s: the length is the track's own again.
+                let mut take = run_pack("song", &with_seed(&args, seed))?;
+                let whole = file_in(folder, &format!("whole-{}.wav", js_value(&take["seed"])));
+                ffmpeg(&strings!["-i", take["file"].as_str().unwrap_or_default(), "-af", format!("apad,atrim=0:{length}"), "-c:a", "pcm_f32le", &whole])?;
+                take["file"] = json!(whole);
+                Ok(take)
+            },
             |file, to| sound::normalize(file, to).map(|_| ()),
         )?;
         answer(with_duration(result, output)?)
@@ -7558,7 +7809,7 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
                         { "name": "outro", "bars": 4, "chords": "Abmaj9 | Gm7 | Fm9 | Ebmaj9", "drums": false, "energy": 2 }
                     ],
                     "tracks": [
-                        { "id": "rhodes", "instrument": "rhodes", "role": "chords", "rhythm": { "intro": "pad", "outro": "pad", "default": "neo-soul" } },
+                        { "id": "rhodes", "instrument": "rhodes", "role": "chords", "rhythm": { "intro": "pad", "outro": "pad", "default": "neo-soul" }, "double": true },
                         { "id": "bass", "instrument": "finger bass", "rhythm": "lock", "sections": ["verse", "chorus", "verse2", "chorus2"] },
                         { "id": "pad", "instrument": "synth:pad", "role": "pad", "sections": ["chorus", "chorus2"], "volume": 0.6 },
                         { "id": "guitar", "instrument": "clean guitar", "role": "lead", "sections": ["verse", "chorus", "verse2", "chorus2"], "melody": {
@@ -7588,7 +7839,7 @@ static STARTER_SCORES: LazyLock<IndexMap<&'static str, (&'static str, &'static s
                     "tracks": [
                         { "id": "choir", "instrument": "choir", "role": "pad", "octave": 4 },
                         { "id": "808", "instrument": "synth:808", "rhythm": "808", "sections": ["hook", "verse", "hook2"] },
-                        { "id": "bell", "instrument": "synth:bell", "role": "lead", "sections": ["intro", "hook", "hook2", "outro"], "melody": {
+                        { "id": "bell", "instrument": "synth:bell", "role": "lead", "double": true, "sections": ["intro", "hook", "hook2", "outro"], "melody": {
                             "intro": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1",
                             "outro": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 C6:2 F5:2",
                             "hook2": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1 F6:0.75 C6:0.75 Ab5:0.5 Bb5:0.75 C6:0.75 G5:0.5 Ab5:1.5 F5:0.5 Db6:2 Db6:0.75 F6:0.75 Db6:0.5 Bb5:0.75 Ab5:0.75 F5:0.5 G5:2 E5:1 C5:1", "default": "C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 F5:1.5 C5:0.5 Db5:1 -:1 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 E5:1.5 G5:0.5 Bb5:1 Db6:1 C6:0.75 Ab5:0.75 F5:0.5 G5:0.75 Ab5:0.75 Eb5:0.5 Ab5:1.5 F5:0.5 C5:2 Db6:0.75 Bb5:0.75 F5:0.5 Ab5:0.75 Bb5:0.75 F5:0.5 C6:2 -:2" } },

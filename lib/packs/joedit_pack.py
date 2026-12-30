@@ -6,6 +6,8 @@
 #   load()                        loads the models; returns whatever make() needs
 #   make(models, args, progress)  does one job and returns its result (a dict). It may call
 #                                 progress(step, total) or progress(phase="...") now and then.
+#                                 A request it can't do (a model that is not installed, a wrong setting) is refused with
+#                                 raise SystemExit("why"): the worker stays. Any other error is a crash, and ends it.
 #
 # run.py then works three ways:
 #   python run.py --download        install the models
@@ -28,6 +30,7 @@
 # An idle worker leaves as soon as another pack has a job waiting, which frees the GPU for it.
 # A worker holds .packs/<pack>/worker.lock for as long as it runs, so there is never more than one per pack, even when
 # many joEdits start one at the same moment (the extra ones leave at once). Its process id is in worker.pid too.
+import gc
 import json
 import os
 import sys
@@ -88,6 +91,77 @@ def download_model(pack, sources):
         snapshot_download(source["repo"], revision=source["revision"], allow_patterns=list(source["files"]), cache_dir=os.path.join(PACKS, pack, "models", "hub"))
         if _missing(folder, source["files"]):
             raise SystemExit(f"{source['repo']} did not arrive whole. Run the install again.")
+
+
+# ---------- Sharing a small card ----------
+
+
+class Turns:
+    """The parts of a pack's models take turns on a small NVIDIA card. The weights of a part that waits stay in its files:
+    the system reads them from there when its turn comes, and keeps them in memory only while there is room to spare.
+    (Copied back into memory after every turn, as the libraries do it, they take seconds and fill the RAM.)"""
+
+    def __init__(self):
+        self.parts = {}  # name: [(what holds a weight, its field, the weight as it waits)]
+        self.there = []  # the parts on the card now
+
+    def add(self, name, model, folder):
+        """A model whose .safetensors files are in this folder. It waits from now on."""
+        import torch
+        from safetensors.torch import load_file
+
+        files = {}
+        for file in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            if file.endswith(".safetensors"):
+                files.update(load_file(os.path.join(folder, file)))
+        weights = []
+        for key, weight in model.named_parameters():
+            weights.append((weight, "data", key))
+            if getattr(weight, "quant_state", None):  # 4-bit weights have their scales beside them
+                weights.append((weight.quant_state, "absmax", f"{key}.absmax"))
+        waiting = []
+        for holder, field, key in weights:
+            now, kept = getattr(holder, field), files.get(key)
+            same = kept is not None and kept.dtype == now.dtype and kept.shape == now.shape
+            waiting.append((holder, field, kept if same else now.cpu()))
+        for module in model.modules():  # these are small: they stay on the card
+            for key, value in module._buffers.items():
+                if value is not None:
+                    module._buffers[key] = value.to("cuda")
+        self.parts[name] = waiting
+        self._leave(name)
+        gc.collect()  # what loading left behind would hold on to the card's memory
+        torch.cuda.empty_cache()
+
+    def _leave(self, name):
+        for holder, field, waiting in self.parts[name]:
+            setattr(holder, field, waiting)
+
+    def give(self, name, beside=None):
+        """Put this part on the card. The others leave it, unless this many GB would still be free beside them all."""
+        import torch
+
+        if name in self.there:
+            return
+        size = sum(waiting.nbytes for _, _, waiting in self.parts[name])
+        if beside is None or torch.cuda.mem_get_info()[0] < size + beside * 1024**3:
+            self.clear()
+        self.there.append(name)
+        try:
+            for holder, field, waiting in self.parts[name]:
+                setattr(holder, field, waiting.to("cuda"))
+        except BaseException:  # the card is full: what is there already must not stay
+            self.clear()
+            raise
+
+    def clear(self):
+        """Everybody leaves the card."""
+        import torch
+
+        for name in self.there:
+            self._leave(name)
+        self.there = []
+        torch.cuda.empty_cache()
 
 
 # ---------- Measuring ----------
@@ -283,6 +357,14 @@ def _free_gpu():
         _gpu_file = None
 
 
+def _tidy_card():
+    """Give back the card's memory that a job which was stopped halfway worked in: PyTorch would keep it for the next one."""
+    torch = sys.modules.get("torch")
+    if torch and torch.cuda.is_available():
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
 # ---------- Progress ----------
 
 
@@ -353,6 +435,7 @@ def _requester_gone(path):
 
 def _serve(pack, parser, load, make):
     os.makedirs(QUEUE, exist_ok=True)
+    parser.error = sys.exit  # what is wrong with a job's arguments is its answer
     me = os.path.join(PACKS, pack, "worker.json")
     # One worker per pack: the one that holds worker.lock. (While this one starts, joEdit's file names only the "starter".)
     worker_lock = _take_worker_lock(pack)
@@ -427,14 +510,16 @@ def _do(make, models, parser, request, base, load_seconds):
         outcome = {"ok": True, "result": result}
     except Cancelled:
         outcome = None  # whoever asked has stopped waiting: no answer to leave behind
-    except SystemExit as error:  # run.py stops with a message, or argparse rejects the arguments
-        outcome = {"ok": False, "error": str(error) if not isinstance(error.code, int) else "the pack refused its arguments (see .packs/worker.log)"}
+    except SystemExit as error:  # run.py or argparse refuses the request
+        outcome = {"ok": False, "error": str(error)}
     except BaseException as error:
         traceback.print_exc()
         outcome = {"ok": False, "error": f"{type(error).__name__}: {error}"}
         broken = True
     finally:
         os.chdir(home)
+    if outcome is None or not outcome["ok"]:
+        _tidy_card()
     if outcome is not None and not _requester_gone(base):
         _write_json(base + ".result.json", outcome)
     for leftover in (base + ".running", cancel, base + ".progress.json"):

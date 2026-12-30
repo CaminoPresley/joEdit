@@ -5,21 +5,22 @@
 `joedit install <name>`. Tell the user how big a download is, and ask before a large one. `install`, `setup` and `update` are the only commands that go online: after an install, everything runs offline.
 | For | Add |
 |---|---|
-| **a film from an idea** | `film`: all of `image`, `videogen` with `14b`, `song`, `sfx`, `expressive`, `talk`, `kokoro`, `depth`, `read`, `whisper`, `vision` and `instruments`, in one go: about 60 GB on a Mac, 95 GB with an NVIDIA GPU. What can't run here is named, and the rest goes on |
+| **a film from an idea** | `film`: all of `image`, `videogen` with `14b`, `song`, `sfx`, `expressive`, `talk`, `kokoro`, `depth`, `read`, `speech`, `vision` and `instruments`, in one go: about 60 GB on a Mac, 95 GB with an NVIDIA GPU. What can't run here is named, and the rest goes on |
 | edited video, films from footage and drawings, sound, podcasts, pictures, titles; looks, effects, transitions, particles | nothing more |
 | pictures from words and references, edits by instruction | `image` (FLUX.2 klein: 5 GB on a Mac, about 25 GB with NVIDIA). `--extra z-image` adds a model for candid photos from words alone; `--extra upscale` adds SeedVR2, the better enlarger for photos (Apple Silicon) |
 | clips from a still or from words | `videogen` (Wan 2.2: 14 GB on a Mac, 24 GB or more with NVIDIA), best with `--extra 14b` (21 GB more), which stays true to a still and can end on a chosen picture |
 | sound effects and ambience from words | `sfx` (4 GB, about half a minute a sound), or `stable-audio` (1.7 GB, seconds a sound, up to 2 minutes long, stereo; its licence has conditions) |
 | songs from words | `song` (about 10 GB) |
 | composed music | `instruments` |
-| captions, transcripts, cutting by what is said, filler removal | `whisper` (`whisper-tiny`, `whisper-small`, `whisper-turbo` for other speeds) |
+| captions, transcripts, cutting by what is said, filler removal | `speech` (880 MB with the `whisper` it brings; 25 European languages). Other languages: `whisper` alone is enough, `whisper-turbo` is better |
 | voice-overs; a voice that takes direction, laughs and speaks 7 languages | `kokoro` (330 MB); `expressive` (1.7 GB) |
 | a photo that speaks a recording, with consent | `talk` (195 MB) |
 | cloned voices, with consent | `clone` (brings `watermark`) |
 | cut-outs; depth and depth moves on photos | `cutout`; `depth` |
 | searching footage, tracking, reframing, blurring faces, reading text in pictures | `vision`, `objects`, `faces`, `read` |
-| searching and naming sounds; who speaks when | `sounds`; `speakers` |
+| searching and naming sounds; who speaks when; beats and bars of any music | `sounds`; `speakers`; `beats` |
 | splitting music into vocals, drums, bass and other | `stems` |
+| a voice out of rain, traffic, a crowd or music | `denoise` (15 MB) |
 | bigger pictures and video; smoother or slower motion | `upscaler` (Real-ESRGAN); `interpolator` (RIFE) |
 | 3D | Blender (`doctor` says how to install it), and `3d`: a starter set of models, surfaces, skies and people (390 MB); one more by name, `3d:sofa_02,marble_01` (`joedit 3d assets <words>` finds them) |
 | HTML pages as video; 3D in those pages | Chrome, or `browser`; `three` |
@@ -27,7 +28,7 @@
 
 `image`, `videogen` and `song` are Python packs: they need `uv` (`doctor` says how to add it) and Apple Silicon or an NVIDIA GPU with 8 GB or more. Nothing else needs `uv`.
 
-- `joedit packs` lists everything with its licence, whether it is `installed`, and whether it is `supported` on this system. `joedit doctor` shows the whole computer: tools, memory, GPU, free disk, and the command for anything missing.
+- `joedit packs` lists everything with its licence (and `credit`: whom to name, where a licence asks for it), whether it is `installed`, and whether it is `supported` on this system. `joedit doctor` shows the whole computer: tools, memory, GPU, free disk, and the command for anything missing.
 - Models whose licence has conditions print their terms and wait for `--accept-licence`. Show the terms to the user: it is their agreement.
 - Models bring the add-on that runs them: `onnxruntime`, or `audio` (audio.cpp, for `sfx`, `stable-audio`, `expressive` and `talk`; there is none for Linux on ARM). Add-ons live in `libs/` (`ffmpeg`, `onnxruntime`, `audio`, `raylib`, `three`), models in `.models/`, assets in `.assets/`, packs in `.packs/`.
 
@@ -40,8 +41,15 @@ Everything works the same on all three; `doctor` gives each fix for this system.
   through CUDA when there is one. On GPUs under 20 GB, `picture generate` uses 4-bit weights (made from the full model in its first run) and keeps only the part at work on the GPU; about 5 GB waits in main memory. `song` uses ACE-Step's settings for the GPU's memory (what waits in main memory, which
   language model) and runs its language model on PyTorch. Both report `seconds` and `vramGb` (peak GPU memory). Blender and Chrome or Edge are found in their usual folders.
 - **Linux:** the picture of a film, looks, effects and `parallax` need a Vulkan driver and no display, so they run on a server too. Without a graphics card, Mesa's software driver draws the same pictures, slowly (`apt install mesa-vulkan-drivers`).
-- **Which chip does what:** films, looks and effects are drawn on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can, and the processor when they can't;
-  `JOEDIT_AI_CPU=1` keeps the first five on the processor. The other models run on the processor.
+- **Which chip does what:** films, looks and effects are drawn on the graphics chip (Metal, Vulkan or DirectX 12). Depth, objects, reading text, transcripts, speakers, sounds from words, the expressive voice and talking photos use it too when they can (on Windows: an NVIDIA card, which also finds pictures and sounds by meaning and splits stems), and the processor when they can't;
+  `JOEDIT_AI_CPU=1` keeps the first five, searches and stems on the processor. The other models run on the processor.
+- **Who writes the video:** the finished H.264 of `video` and `fx` commands, `picture animate` and `picture parallax` is written by the video hardware where there is some, as sharp as x264 or sharper, with the processor free: Apple's media engine on Macs with Apple Silicon (files mostly 20 to 95% bigger), NVIDIA's encoder on Windows and Linux (about a third bigger).
+  Films (`movie`, `film`) use NVIDIA's encoder too, for H.264 and HEVC (`--codec hevc`, two thirds bigger), and x264 and x265 on Macs. x264 also writes what it does better or quicker: drawings (`graphics`), talking photos, small pictures (under 640 pixels wide on Macs, 240 with NVIDIA) and those over 4096, on Macs strong moving grain (the `grain` effect, `--grain` from 0.5) and a few seconds of lighter grain, and with NVIDIA a few seconds of video without grain.
+  If the hardware fails, the processor does the same work again by itself. `JOEDIT_VIDEO_CPU=1` leaves all video to the processor. Videos are always read by the processor.
+- **Big files get smaller by themselves:** you have nothing to do and nothing to wait for. When a video from the video hardware (H.264, in an .mp4, .mov or .mkv) was left alone for 10 minutes, joEdit writes it again with x264 in the background, about as small as without the hardware and as sharp to the eye, and puts it in the big one's place: same name, same length, same sound.
+  It has the lowest priority, holds still while any joEdit command works, waits for the charger on a laptop, and ends when no file is left. A file is only replaced by one that has every frame, looks the same and is at least 10% smaller; one that was edited, moved or deleted meanwhile is left alone. Films keep their cached scenes and their review.
+  HEVC, ProRes and films with a `--quality` of their own stay as they are. `jobs list` names the videos still to come (`compressLater`). Need the small file now, to send it? `video compress <file or folder>`.
+  `JOEDIT_COMPRESS=0` turns it off (another number: the minutes to wait), `JOEDIT_COMPRESS_ON_BATTERY=1` does not wait for the charger.
 
 ## Long work
 - **Background:** `--background` on any command answers `{"job": id}` at once. `jobs wait <id>` returns the command's normal result when it is done; `jobs list` shows every job, a running one with its `progress`
@@ -53,8 +61,8 @@ Everything works the same on all three; `doctor` gives each fix for this system.
 - **How fast is this computer?** `bench` runs one fixed job per pack (and for `clone`) twice: cold (loading the models) and warm. Use it before planning heavy work. Measured on a 24 GB Mac with an M5 Pro: a 768x768 picture 8 s cold and 6 s warm, a
   1920x1080 one with one to three references 29 to 64 s, an edit at 1024x1024 21 s, a 5 s clip from a still 8 to 10 minutes with the 14B model (`--draft` 2.5 minutes), one from words with the 5B model 104 s (`--draft` 37 s), a sound 26 to 32 s, a line in the expressive
   voice 6 to 14 s, a talking face 1 to 1.5 s for each second of speech. With joEdit 3.2 on a 24 GB Apple Silicon laptop: a 30 s song 98 s cold and 47 s warm, a cloned sentence 8 s cold and 4 s warm.
-  On a Windows PC with an NVIDIA RTX 4060 (8 GB) and 32 GB of RAM: a 1280x720 picture 9 s, a 1920x1080 one 17 s (27 s from two references), a line in the expressive voice 6 s, a generated sound 20 s, a talking face 17 s for 6 s of speech,
-  a 5 s clip 107 s with the 5B model, and with the 14B model 3.2 minutes for 2.5 s, 6.6 minutes for 4.8 s (1280x720, drawn at 480p). Models there take about 25 GB for pictures and 51 GB for video with `--extra 14b`.
+  On a Windows PC with an NVIDIA RTX 4060 (8 GB) and 32 GB of RAM: a 1280x720 picture 7 s (10 s from a reference), a 1920x1080 one 16 s, a 30 s song 13 s, a line in the expressive voice 6 s, a generated sound 20 s, a talking face 17 s for 6 s of speech,
+  a 5 s clip 30 s with the 5B model (starting a pack adds 15 to 30 s), and with the 14B model 3.2 minutes for 2.5 s, 6.6 minutes for 4.8 s (1280x720, drawn at 480p). Models there take about 25 GB for pictures and 51 GB for video with `--extra 14b`.
 
 ```
 doctor                                      tools, libraries, machine (RAM, GPU memory, free disk), and what can be added
@@ -64,7 +72,7 @@ packs                                       add-ons, AI models, assets and packs
 install <name> [--extra 14b] [--accept-licence]   add one, everything for films (`install film`), or 3D things by name (`install 3d:sofa_02`). --extra adds a pack's other models:
                                             videogen 14b; image z-image,upscale; song sft,base,xl
 bench [--only image,song] [--save bench.json]  time, RAM and GPU memory of each installed pack, cold and warm
-jobs list | wait <id> [--timeout 3600] | cancel <id> | stop   background jobs (--background) and loaded packs
+jobs list | wait <id> [--timeout 3600] | cancel <id> | stop   background jobs (--background), loaded packs, and videos that get smaller later
 update [--check]                            the newest joEdit, in place
 guide [topic ...]                           these pages
 --version                                   joEdit X.Y.Z
@@ -74,7 +82,7 @@ guide [topic ...]                           these pages
 - **Answers:** one line of JSON, often with extra facts (times, sizes, scores). A command that makes a file also describes it under `made`: `{"ok":true,"output":"out.mp4","made":{"duration":8,"width":1920,"height":1080,"hasAudio":true,"size":"4.1 MB"}}`.
   When something turned out differently than asked without failing (a font that is not installed, a size that had to shrink), it is listed under `warnings` (also on stderr). Errors exit with code 1 and print `Error: ...` and the correct usage to stderr.
 - **Files:** the output's extension picks the format (`.mp4 .mov .webm .gif .png .jpg .webp .mp3 .wav` ...). Missing folders in the output path are created. The output can be the input itself (`video trim a.mp4 a.mp4 ...`, a hard link to it counts too):
-  the edit is made on a copy that then replaces it. Every output is written under a temporary name and renamed when the command succeeds, so a failed command leaves no broken file and keeps the old one. A format joEdit cannot write (`.heic` ...) is
+  the edit is made on a copy that then replaces it. The output is written under a temporary name and renamed when the command succeeds (it keeps the permissions of the file it replaces), so a failed command leaves no broken file and keeps the old one. A format joEdit cannot write (`.heic` ...) is
   refused before any work.
 - **Flags:** `--width 100` or `--width=100`. A flag a command doesn't have is refused with the closest match, so a typo never passes silently. A command in the wrong area says where it lives.
 - **Colour:** video is BT.709, the HD standard, and tagged as such, so colours stay the same through any number of edits and look right in players and editors. H.264 files are 8-bit 4:2:0 (they play everywhere) and start playing while they download; `movie render --codec hevc10` or `prores` keeps 10 bits. Films, looks and effects are worked out in 16-bit float light in between. HDR

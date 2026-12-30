@@ -6,7 +6,7 @@
 use joedit::areas::{fx, graphics, three_d};
 use joedit::core::shared::{FFMPEG, LIB, is_asset_installed, is_model_installed, probe};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 /// Where test files go: a fresh folder per test run (inside the build folder).
@@ -16,6 +16,11 @@ pub static DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     std::fs::create_dir_all(&dir).expect("test folder");
     dir
 });
+
+/// True on machines where finished H.264 has to come from Apple's media engine, asked without joEdit.
+pub fn has_media_engine() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && Command::new("sysctl").args(["-n", "kern.hv_vmm_present"]).output().is_ok_and(|o| o.stdout.starts_with(b"0"))
+}
 
 /// A file in the test folder.
 pub fn file(name: &str) -> String {
@@ -45,6 +50,94 @@ pub fn cli(args: &[&str]) -> Run {
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 
+/// Run joEdit with more environment variables.
+pub fn cli_with(args: &[&str], env: &[(&str, &str)]) -> Run {
+    let output = Command::new(env!("CARGO_BIN_EXE_joedit")).args(args).env("JOEDIT_HOME", lib()).env("JOEDIT_JOBS", jobs_folder()).envs(env.iter().copied()).output().expect("run joedit");
+    Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
+}
+
+/// Run joEdit, which may not take longer than this: a command that waits for ever fails the test instead of holding it up.
+pub fn cli_within(seconds: u64, args: &[&str]) -> Run {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_joedit"));
+    command.args(args).env("JOEDIT_HOME", lib()).env("JOEDIT_JOBS", jobs_folder()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // A group of its own, so that what it started can be stopped with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let child = command.spawn().expect("run joedit");
+    let id = child.id();
+    let (ended, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || ended.send(child.wait_with_output()));
+    let Ok(output) = wait.recv_timeout(std::time::Duration::from_secs(seconds)) else {
+        let (program, stop) = if cfg!(windows) { ("taskkill", vec!["/F".into(), "/T".into(), "/PID".into(), id.to_string()]) } else { ("kill", vec!["-9".into(), "--".into(), format!("-{id}")]) };
+        let _ = Command::new(program).args(stop).status();
+        panic!("still not done after {seconds} seconds: {}", args.join(" "));
+    };
+    let output = output.expect("run joedit");
+    Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
+}
+
+/// A joEdit folder whose ffmpeg is tests/common/fake_program.rs. models: folders in .models it needs, where they are there.
+pub struct BadFfmpeg {
+    home: PathBuf,
+}
+
+impl BadFfmpeg {
+    pub fn new(name: &str, models: &[&str]) -> BadFfmpeg {
+        let home = DIR.join(name);
+        let programs = home.join("libs").join("ffmpeg");
+        std::fs::create_dir_all(&programs).expect("folder");
+        let exe = |name: &str| programs.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        link(Path::new(env!("CARGO_BIN_EXE_fake-program")), &exe("ffmpeg"));
+        link(Path::new(joedit::core::shared::FFPROBE.as_str()), &exe("ffprobe"));
+        let links = [(LIB.join("libs"), home.join("libs"), &["onnxruntime"][..]), (LIB.join(".models"), home.join(".models"), models)];
+        for (from, to, names) in links {
+            for name in names {
+                copy_folder(&from.join(name), &to.join(name));
+            }
+        }
+        BadFfmpeg { home }
+    }
+
+    /// Run joEdit with it. what: BAD_FFMPEG (see fake_program.rs).
+    pub fn cli(&self, what: &str, args: &[&str]) -> Run {
+        self.cli_with(what, args, &[])
+    }
+
+    /// The same with more environment variables.
+    pub fn cli_with(&self, what: &str, args: &[&str], env: &[(&str, &str)]) -> Run {
+        cli_with(args, &[&[("JOEDIT_HOME", &*self.home.to_string_lossy()), ("GOOD_FFMPEG", FFMPEG.as_str()), ("BAD_FFMPEG", what)], env].concat())
+    }
+}
+
+// The same file under another name, or a copy of it. (A name from before goes first: copying over it would empty the file itself.)
+fn link(from: &Path, to: &Path) {
+    let _ = std::fs::remove_file(to);
+    if std::fs::hard_link(from, to).is_err() {
+        std::fs::copy(from, to).expect("copy");
+    }
+}
+
+// A folder with all that is in it, linked (nothing when it does not exist).
+fn copy_folder(from: &Path, to: &Path) {
+    for entry in std::fs::read_dir(from).into_iter().flatten().flatten() {
+        std::fs::create_dir_all(to).expect("folder");
+        if entry.path().is_dir() {
+            copy_folder(&entry.path(), &to.join(entry.file_name()));
+        } else {
+            link(&entry.path(), &to.join(entry.file_name()));
+        }
+    }
+}
+
+/// How many frames a video has.
+pub fn frame_count(video: &str) -> usize {
+    let output = Command::new(joedit::core::shared::FFPROBE.as_str())
+        .args(["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "default=nk=1:nw=1", video])
+        .output()
+        .expect("run ffprobe");
+    String::from_utf8_lossy(&output.stdout).lines().next().and_then(|count| count.trim().parse().ok()).unwrap_or(0)
+}
+
 /// Run joEdit and fail the test if it did not succeed; returns what it printed.
 pub fn ok(args: &[&str]) -> String {
     let run = cli(args);
@@ -56,6 +149,22 @@ pub fn ok(args: &[&str]) -> String {
 pub fn ok_json(args: &[&str]) -> serde_json::Value {
     let out = ok(args);
     serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {out}"))
+}
+
+/// What a video shows, frame by frame, when every frame has one colour: "25 red, 25 green, 25 blue".
+pub fn colours(video: &str) -> String {
+    let filters = "scale=1:1:flags=area,format=rgb24";
+    let output = Command::new(FFMPEG.as_str()).args(["-loglevel", "error", "-i", video, "-map", "0:v", "-fps_mode", "passthrough", "-vf", filters, "-f", "rawvideo", "-"]).output().expect("run ffmpeg");
+    let mut runs: Vec<(usize, &str)> = Vec::new();
+    for pixel in output.stdout.chunks_exact(3) {
+        let brightest = pixel.iter().max().copied().unwrap_or(0);
+        let colour = if brightest < 60 { "black" } else { ["red", "green", "blue"][pixel.iter().position(|value| *value == brightest).unwrap_or(0)] };
+        match runs.last_mut() {
+            Some((count, last)) if *last == colour => *count += 1,
+            _ => runs.push((1, colour)),
+        }
+    }
+    runs.iter().map(|(count, colour)| format!("{count} {colour}")).collect::<Vec<_>>().join(", ")
 }
 
 /// Run joEdit's ffmpeg.
@@ -272,6 +381,13 @@ pub fn cli_in(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> R
     Run { code: output.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&output.stdout).into_owned(), stderr: String::from_utf8_lossy(&output.stderr).into_owned() }
 }
 
+/// A fake home that has the real ffmpeg and no AI models.
+pub fn fake_home_with_ffmpeg(name: &str) -> PathBuf {
+    let home = fake_home(name);
+    copy_folder(&lib().join("libs").join("ffmpeg"), &home.join("libs").join("ffmpeg"));
+    home
+}
+
 /// A stand-in audio engine with a model in a fake home (macOS and Linux: it is a shell script): every sound it is asked
 /// for is a copy of `sound`, and a talking photo is one second of black frames of `width` x `height`.
 #[cfg(unix)]
@@ -308,12 +424,74 @@ done
 /// It also notes where it ran (seen-from.txt, written to a relative path) and the file it was asked to make
 /// (asked-for.txt, in the home). None when uv cannot make an environment here.
 pub fn fake_image_pack(home: &Path) -> Option<()> {
-    let recipe = home.join("packs").join("image");
+    fake_pack(home, "image", FAKE_IMAGE_RUN)
+}
+
+/// A stand-in "song" pack in a fake home, with FFmpeg: a tone at the seconds its prompt gives for the seed, such as
+/// "1: 0-7 11.5-13, 2: 0-30" (all the time for a seed that is not there). A song asked longer than `--bpm` seconds is
+/// a tone all through. Notes what it was asked, a line each, in asked.txt in the home.
+pub fn fake_song_pack(home: &Path) -> Option<()> {
+    fake_pack(home, "song", FAKE_SONG_RUN)?;
+    std::fs::create_dir_all(home.join(".packs").join("song").join("checkpoints").join("acestep-v15-turbo")).ok()?;
+    let ffmpeg = home.join("libs").join("ffmpeg");
+    std::fs::create_dir_all(&ffmpeg).ok()?;
+    for file in std::fs::read_dir(lib().join("libs").join("ffmpeg")).ok()?.flatten().filter(|file| file.path().is_file()) {
+        let copy = ffmpeg.join(file.file_name());
+        std::fs::hard_link(file.path(), &copy).or_else(|_| std::fs::copy(file.path(), &copy).map(|_| ())).ok()?;
+    }
+    Some(())
+}
+
+const FAKE_SONG_RUN: &str = r#"import argparse, array, math, os, sys, wave
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import joedit_pack
+
+parser = argparse.ArgumentParser()
+parser.add_argument("folder")
+parser.add_argument("--prompt")
+parser.add_argument("--task", default="song")
+parser.add_argument("--source")
+for name in ("duration", "start", "end", "bpm"):
+    parser.add_argument("--" + name, type=float, default=0)
+parser.add_argument("--seed", type=int, default=1)
+
+
+def make(models, args, progress):
+    with open(os.path.join(joedit_pack.LIB, "asked.txt"), "a") as file:
+        file.write(f"{args.task} seed {args.seed} duration {args.duration:g} start {args.start:g} end {args.end:g}\n")
+    length = max(args.duration, args.end)
+    parts = dict(part.split(":") for part in args.prompt.split(",") if ":" in part)
+    spans = parts.get(str(args.seed), "").split()
+    if not spans or (args.bpm and length > args.bpm):
+        spans = [f"0-{length}"]
+    rate = 8000
+    tone = array.array("h", [round(9000 * math.sin(2 * math.pi * n / 20)) for n in range(20)]).tobytes()
+    sound = bytearray(int(length * rate) * 2)
+    for span in spans:
+        start, end = (min(float(at), length) for at in span.split("-"))
+        steps = int((end - start) * rate) // 20
+        at = int(start * rate) * 2
+        sound[at:at + steps * 40] = tone * steps
+    path = os.path.join(args.folder, f"made-{args.seed}-{length:g}.wav")
+    with wave.open(path, "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(rate)
+        file.writeframes(sound)
+    return {"file": path, "seed": args.seed}
+
+
+joedit_pack.main("song", parser, lambda: {}, lambda: {}, make)
+"#;
+
+// A pack in a fake home that needs nothing but Python.
+fn fake_pack(home: &Path, name: &str, run: &str) -> Option<()> {
+    let recipe = home.join("packs").join(name);
     std::fs::create_dir_all(&recipe).ok()?;
-    let toml = "[project]\nname = \"fake-image\"\nversion = \"0.1.0\"\ndescription = \"A stand-in image pack for tests.\"\nrequires-python = \">=3.8\"\ndependencies = []\n";
+    let toml = format!("[project]\nname = \"fake-{name}\"\nversion = \"0.1.0\"\ndescription = \"A stand-in {name} pack for tests.\"\nrequires-python = \">=3.8\"\ndependencies = []\n");
     std::fs::write(recipe.join("pyproject.toml"), toml).ok()?;
-    std::fs::write(recipe.join("run.py"), FAKE_IMAGE_RUN).ok()?;
-    let environment = home.join(".packs").join("image");
+    std::fs::write(recipe.join("run.py"), run).ok()?;
+    let environment = home.join(".packs").join(name);
     let made = Command::new("uv").args(["venv", "--quiet"]).arg(&environment).output().ok()?;
     if !made.status.success() {
         return None;
@@ -388,4 +566,39 @@ pub fn wait_until(seconds: f64, mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     done()
+}
+
+/// Files that cannot be replaced or deleted until this is dropped: what an open file is on Windows, and a locked one on a
+/// Mac. None on Linux, where only the system's owner can do that.
+pub struct Held {
+    #[cfg(windows)]
+    _open: Vec<std::fs::File>,
+    #[cfg(target_os = "macos")]
+    locked: Vec<String>,
+}
+
+pub fn hold(files: &[String]) -> Option<Held> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Shared for reading and writing, but not for deleting: as ffmpeg opens a file.
+        Some(Held { _open: files.iter().map(|file| std::fs::OpenOptions::new().read(true).share_mode(3).open(file).expect("open")).collect() })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(Command::new("chflags").arg("uchg").args(files).status().expect("chflags").success());
+        Some(Held { locked: files.to_vec() })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = files;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = Command::new("chflags").arg("nouchg").args(&self.locked).status();
+    }
 }

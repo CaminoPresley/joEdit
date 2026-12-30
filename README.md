@@ -53,9 +53,9 @@ Editing, type, drawings, mixing, looks and effects run on any recent Mac with Ap
 
 | Measured, seconds | Mac, M5 Pro, 24 GB | Windows PC, RTX 4060 8 GB, 32 GB RAM |
 |---|---|---|
-| a still | 6 at 768x768, 30 to 60 at 1920x1080 with references | 9 at 1280x720, 12 to 15 with references |
+| a still | 6 at 768x768, 30 to 60 at 1920x1080 with references | 7 at 1280x720, 10 with a reference |
 | a 5 s clip from a still, 1280x720 (made at 832x480, then enlarged) | 500 to 630 | 400 |
-| a 5 s clip from words, 1280x704 (a smaller model, simpler looking) | 104 | 107 |
+| a 5 s clip from words, 1280x704 (a smaller model, simpler looking) | 104 | 30 |
 | a line in the expressive voice | 6 to 14 | 6 |
 | a sound effect | 26 to 32 | 20 |
 | cutting a 16 s ad from its clips: graded, titled, mixed | 3 | not measured |
@@ -75,4 +75,9 @@ Every command is `joedit <area> <command>` and prints one line of JSON. The guid
 
 ## License
 
-GPL-3.0-or-later (joEdit's ffmpeg add-on is a GPL build of FFmpeg). The built-in fonts are under the SIL Open Font License; each add-on (raylib: zlib, ONNX Runtime and Three.js: MIT, audio.cpp: Apache-2.0), model and pack shows its own license in `packs`.
+GPL-3.0-or-later (joEdit's ffmpeg add-on is a GPL build of FFmpeg). The built-in fonts are under the SIL Open Font License; the built-in list of how English words sound comes from Misaki (Apache-2.0); each add-on (raylib: zlib, ONNX Runtime and Three.js: MIT, audio.cpp: Apache-2.0), model and pack shows its own license in `packs`.
+
+Two optional models are under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and were converted to ONNX by others:
+
+- [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA (`install speech`), converted and reduced to 8 bits by [istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx).
+- [WeSpeaker ResNet34-LM](https://github.com/wenet-e2e/wespeaker) by the WeSpeaker project (`install speakers`), converted by [onnx-community](https://huggingface.co/onnx-community/wespeaker-voxceleb-resnet34-LM).

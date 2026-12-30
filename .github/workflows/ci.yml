@@ -18,9 +18,25 @@ jobs:
       fail-fast: false
       matrix:
         # Blacksmith's machines (its app is installed in the CaminoPresley organization): GitHub often has no Mac free.
-        os: [blacksmith-6vcpu-macos-26, blacksmith-4vcpu-ubuntu-2604, blacksmith-4vcpu-windows-2025]
+        # Windows draws in software there, 6 times slower than Linux does, so three machines share its tests.
+        include:
+          - os: blacksmith-6vcpu-macos-26
+          - os: blacksmith-4vcpu-ubuntu-2604
+          - os: blacksmith-4vcpu-windows-2025
+            part: films
+            tests: --test movie
+          - os: blacksmith-4vcpu-windows-2025
+            part: effects, pages and engine
+            tests: --test fx --test graphics --test engine
+          - os: blacksmith-4vcpu-windows-2025
+            part: the rest
+            tests: $(ls tests/*.rs | grep -vE '/(movie|fx|graphics|engine).rs' | sed -E 's|tests/(.*).rs|--test \1|')
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 30
+    env:
+      # The tests run the release build, so everything is compiled once; these two checks stay on, as in a debug build.
+      CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: true
+      CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: true
     steps:
       - uses: actions/checkout@v4
 
@@ -35,16 +51,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            lib
-            .
+          workspaces: . -> lib/target
+          cache-on-failure: true # a failed test must not cost the next run its cache
 
       - name: Build
-        run: cargo build --release --manifest-path lib/Cargo.toml
+        run: cargo test --release --no-run
 
       - name: Lint (no warnings allowed)
         if: runner.os == 'Linux'
         run: cargo clippy --all-targets --manifest-path lib/Cargo.toml -- -D warnings
 
       - name: Test
-        run: cargo test --no-fail-fast
+        shell: bash
+        run: cargo test --release --no-fail-fast ${{ matrix.tests }}

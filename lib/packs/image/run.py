@@ -17,6 +17,7 @@ import shutil
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import joedit_pack
@@ -118,12 +119,28 @@ def load_mflux(name, folder):
     else:
         from mflux.models.common.vae.tiling_config import TilingConfig
         from mflux.models.seedvr2.variants.upscale.seedvr2 import SeedVR2
+        from mflux.models.seedvr2.variants.upscale.seedvr2_util import SeedVR2Util
 
+        SeedVR2Util._hist_match = staticmethod(match_values)
         model = SeedVR2(model_path=folder, quantize=8)
         model.tiling_config = TilingConfig()
     model.report = StepReport()
     model.callbacks.register(model.report)  # mflux calls it at every step of the drawing
+    if name != "upscale":
+        model.callbacks.register(TextReader(model, os.path.join(folder, "text_encoder")))
     return model
+
+
+def match_values(picture, original):
+    """Give one channel of the enlarged picture the values of the original, in the same order from low to high. The same
+    answer as mflux's own, sorted on the GPU: a third of the time."""
+    import mlx.core as mx
+    import numpy as np
+
+    order = mx.argsort(mx.array(picture.reshape(-1)))
+    values = mx.zeros(order.shape)
+    values[order] = mx.sort(mx.array(original.reshape(-1)))
+    return np.array(values).reshape(picture.shape)
 
 
 def load_diffusers(name, folder, device=None):
@@ -134,9 +151,12 @@ def load_diffusers(name, folder, device=None):
     pipeline = {"klein": Flux2KleinPipeline, "z-image": ZImagePipeline}[name]
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     if device == "cpu" or (device == "cuda" and torch.cuda.get_device_properties(0).total_memory >= 20 * 1024**3):
-        return pipeline.from_pretrained(folder, torch_dtype=torch.bfloat16).to(device)
+        pipe = pipeline.from_pretrained(folder, torch_dtype=torch.bfloat16).to(device)
+        pipe.turns = None
+        return pipe
     # Smaller cards (8 GB and up): 4-bit weights, as on a Mac, and only the part at work (reading the prompt, drawing,
-    # developing the picture) on the GPU. The rest waits in RAM, about 5 GB of it.
+    # developing the picture) on the GPU. (8-bit ones draw 7% quicker and no better, and a big picture with references
+    # does not fit in 8 GB with them.)
     # Made from the full model (15 GB to read) the first time, then kept beside it: later starts read only that.
     small = os.path.join(HOME, f"{name}-4bit-{MODELS[name][0]['revision'][:8]}")
     if os.path.exists(small):
@@ -155,9 +175,51 @@ def load_diffusers(name, folder, device=None):
         except OSError as error:  # a full disk is no reason to stop: the next start makes it again
             print(f"The 4-bit copy was not kept: {error}", file=sys.stderr)
             shutil.rmtree(part, ignore_errors=True)
-    pipe.enable_model_cpu_offload(device=device)
-    pipe.vae.enable_tiling()
+    if name == "klein":  # it looks at the prompt after layers 9, 18 and 27 of 36: the last ones, and guessing the next word, are not needed
+        pipe.text_encoder.model.layers = pipe.text_encoder.model.layers[:28]
+        pipe.text_encoder.lm_head = torch.nn.Identity()
+    pipe.turns = Turns(pipe, small)
     return pipe
+
+
+class Turns(joedit_pack.Turns):
+    """On cards under 20 GB the part that reads the prompt, the one that draws and the one that develops the picture take
+    turns. Between pictures the card is free."""
+
+    KEPT_PROMPTS = 24  # 8 MB each
+
+    def __init__(self, pipe, folder):
+        super().__init__()
+        self.pipe, self.prompts = pipe, {}
+        for name in ("text_encoder", "transformer"):
+            self.add(name, getattr(pipe, name), os.path.join(folder, name))
+        pipe.vae.to("cuda")  # (small: it stays)
+        self.decode, pipe.vae.decode = pipe.vae.decode, self.develop
+
+    def read(self, prompt, **options):
+        """The prompt as the numbers the model draws from: read now, or kept from an earlier picture."""
+        import torch
+
+        words = self.prompts.pop(prompt, None)
+        if words is None:
+            self.give("text_encoder")
+            with torch.no_grad():
+                words = self.pipe.encode_prompt(prompt=prompt, device="cuda", **options)[0]
+        self.prompts[prompt] = words
+        for old in list(self.prompts)[:-self.KEPT_PROMPTS]:
+            del self.prompts[old]
+        return words
+
+    def develop(self, latents, **options):
+        """The finished picture: whole when the card has room for that, else in tiles, whose colours differ a little."""
+        import torch
+
+        self.clear()
+        room = torch.cuda.mem_get_info()[0] / (latents.shape[-2] * latents.shape[-1] * 64)  # bytes a pixel
+        # Whole takes 4200 bytes a pixel, or 2900 with the colours of a pixel side by side in memory (a little slower).
+        self.pipe.vae.to(memory_format=torch.contiguous_format if room > 4400 or room < 3100 else torch.channels_last)
+        self.pipe.vae.enable_tiling() if room < 3100 else self.pipe.vae.disable_tiling()
+        return self.decode(latents, **options)
 
 
 class StepReport:
@@ -174,6 +236,21 @@ class StepReport:
         if self.progress:
             self.done += 1
             self.progress(self.done, self.total)
+
+
+class TextReader:
+    """An mflux before-loop callback: once the prompt is read, the part that reads it (2 GB) leaves the memory. Its weights
+    are pointed at their files again, and MLX reads them from there when the next prompt needs them."""
+
+    def __init__(self, model, folder):
+        self.model, self.files = model, list(Path(folder).glob("*.safetensors"))  # (glob.glob trips over [ ] in a path)
+
+    def call_before_loop(self, **_):
+        import mlx.core as mx
+
+        weights = [weight for file in self.files for weight in mx.load(str(file)).items()]
+        self.model.text_encoder.load_weights(weights)
+        mx.clear_cache()
 
 
 # ---------- One picture ----------
@@ -270,10 +347,19 @@ def draw_diffusers(pipe, name, prompt, pictures, width, height, steps, seed, pro
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     options = {"image": pictures} if pictures else {}
-    return pipe(
-        prompt=prompt, width=width, height=height, num_inference_steps=steps, guidance_scale=1.0 if name == "klein" else 0.0,
-        generator=torch.Generator(device).manual_seed(seed), callback_on_step_end=step_done, **options,
-    ).images[0]
+    try:
+        if pipe.turns:
+            options["prompt_embeds"] = pipe.turns.read(prompt, **({} if name == "klein" else {"do_classifier_free_guidance": False}))
+            pipe.turns.give("transformer")
+        else:
+            options["prompt"] = prompt
+        return pipe(
+            width=width, height=height, num_inference_steps=steps, guidance_scale=1.0 if name == "klein" else 0.0,
+            generator=torch.Generator(device).manual_seed(seed), callback_on_step_end=step_done, **options,
+        ).images[0]
+    finally:
+        if pipe.turns:
+            pipe.turns.clear()
 
 
 if __name__ == "__main__":

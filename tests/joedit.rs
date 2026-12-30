@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use joedit::core::shared::{
-    ASSETS, VERSION, add_on_matches, arch, audiocpp_build, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
+    ASSETS, FFMPEG, VERSION, add_on_matches, arch, audiocpp_build, exe_name, ffmpeg_build, ffmpeg_stamp, is_asset_installed, is_newer_version, marker_matches, pack_file, platform, progress_of, raylib_library,
     sha256_of, unpack_archive, unpack_asset_zip,
 };
 use std::fs;
@@ -48,6 +48,84 @@ fn name_equals_value_works_like_name_value() {
     setup();
     let result = ok_json(&["picture", "resize", &file("in.png"), &file("eq.png"), "--width=100"]);
     assert_eq!(result["made"]["width"], 100);
+}
+
+#[test]
+fn check_finds_a_file_that_was_cut_off_and_help_is_no_error() {
+    let (whole, half) = (file("check-whole.mp4"), file("check-half.mp4"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=6", "-f", "lavfi", "-i", "sine=d=6", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", &whole]);
+    let bytes = fs::read(&whole).unwrap();
+    fs::write(&half, &bytes[..bytes.len() / 2]).unwrap();
+    let damaged = |file: &str| ok_json(&["check", file])["problems"].to_string().contains("the file is damaged");
+    assert!(damaged(&half) && !damaged(&whole));
+    for args in [&["--help"][..], &["help"], &["video", "--help"], &["video", "trim", "--help"]] {
+        assert_eq!(cli(args).code, 0, "{args:?}");
+    }
+    assert_eq!(cli(&["nonsense"]).code, 1);
+}
+
+#[test]
+fn one_file_too_many_is_refused_and_no_input_is_written_over() {
+    setup();
+    let input = file("one-too-many.mp4");
+    fs::copy(file("in.mp4"), &input).unwrap();
+    let run = cli(&["video", "frame", &input, &input, &file("one-too-many.png"), "--time", "1"]);
+    assert!(run.code == 1 && run.stderr.contains("Too many files"), "{}", run.stderr);
+    assert!(fs::read(&input).unwrap() == fs::read(file("in.mp4")).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_edit_in_place_keeps_the_permissions_and_a_full_disk_keeps_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    setup();
+    let picture = file("private.png");
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=400x300", "-frames:v", "1", &picture]);
+    fs::set_permissions(&picture, fs::Permissions::from_mode(0o600)).unwrap();
+    ok(&["picture", "resize", &picture, &picture, "--width", "300"]);
+    assert_eq!(fs::metadata(&picture).unwrap().permissions().mode() & 0o777, 0o600);
+    // No file may be bigger than 1 KB, as on a disk that is full.
+    let before = fs::read(&picture).unwrap();
+    let numbered = file("private%d.png");
+    fs::write(&numbered, &before).unwrap();
+    for output in [&picture, &numbered] {
+        let limited = format!("trap '' XFSZ; ulimit -f 1; exec {} picture resize {} {} --width 299", quoted(env!("CARGO_BIN_EXE_joedit")), quoted(&picture), quoted(output));
+        let run = std::process::Command::new("bash").args(["-c", &limited]).env("JOEDIT_HOME", lib()).output().unwrap();
+        assert!(!run.status.success(), "{}", String::from_utf8_lossy(&run.stdout));
+        assert!(fs::read(output).unwrap() == before);
+    }
+}
+
+#[test]
+fn cancelling_a_job_whose_program_is_long_gone_stops_nobody_else() {
+    setup();
+    // The id of the job's program now belongs to another one, which has just started.
+    let mut stranger = std::process::Command::new(&*FFMPEG).args(["-loglevel", "error", "-re", "-f", "lavfi", "-i", "anullsrc", "-t", "60", "-f", "null", "-"]).stdin(std::process::Stdio::null()).spawn().unwrap();
+    let job = serde_json::json!({ "id": "2026-01-01-old", "command": "video trim", "state": "running", "started": "2026-01-01T10:00:00.000Z", "pid": stranger.id() });
+    fs::create_dir_all(jobs_folder()).unwrap();
+    fs::write(jobs_folder().join("2026-01-01-old.json"), job.to_string()).unwrap();
+    let cancelled = ok_json(&["jobs", "cancel", "2026-01-01-old"])["job"].clone();
+    let still_runs = stranger.try_wait().unwrap().is_none();
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    assert!(still_runs && cancelled["state"] == "failed", "{cancelled}");
+}
+
+#[test]
+fn a_file_that_goes_in_is_never_written_over() {
+    setup();
+    // The folder "new" is not there yet, so "pictures/new/.." is the folder of the originals.
+    let folder = DIR.join("batch-in");
+    fs::create_dir_all(&folder).unwrap();
+    let picture = path(&folder.join("one.png"));
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=96x64", "-frames:v", "1", &picture]);
+    let before = fs::read(&picture).unwrap();
+    let run = cli(&["picture", "batch", &path(&folder), &path(&folder.join("new/..")), "--width", "48", "--format", "png"]);
+    assert!(run.code == 1 && fs::read(&picture).unwrap() == before, "{}", run.stdout);
+    let script = file("script-itself.txt");
+    fs::write(&script, "Hello there.").unwrap();
+    let run = cli(&["voice", "speak", &file("script-itself.wav"), "--file", &script, "--words", &script]);
+    assert!(run.code == 1 && fs::read(&script).unwrap() == b"Hello there.", "{}", run.stdout);
 }
 
 #[test]
@@ -133,7 +211,7 @@ fn cancelling_a_job_stops_the_programs_it_started() {
     let folder = DIR.join("cancel");
     fs::create_dir_all(&folder).unwrap();
     let source = path(&folder.join("long.mp4"));
-    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=20", "-c:v", "libx264", "-preset", "ultrafast", &source]);
+    run_ffmpeg(&["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=120", "-c:v", "libx264", "-preset", "ultrafast", &source]);
     let out = path(&folder.join("huge-cancelled.mp4"));
     // The answer comes at once, even to a reader that waits for joEdit's output to close (an agent's shell; on
     // Windows the job used to hold that pipe open until it ended).
@@ -690,6 +768,26 @@ fn a_cancelled_stem_separation_stops_and_writes_nothing() {
 }
 
 #[test]
+fn the_models_that_ask_to_be_named_are_named_and_every_pinned_file_is_known_by_its_checksum() {
+    let listed = ok_json(&["packs"]);
+    for (name, model) in joedit::core::shared::AI_MODELS.iter() {
+        assert!(model.sums.is_empty() || model.sums.len() == model.files.len(), "{name}: one checksum per file");
+        if !model.license.contains("CC-BY") && !model.license.contains("CC BY") {
+            continue;
+        }
+        // The maker, the source, the licence and what was changed, in the program and in the README.
+        assert_eq!(model.sums.len(), model.files.len(), "{name}: its files are checked");
+        let shown = listed["models"].as_array().unwrap().iter().find(|m| m["name"] == *name).unwrap();
+        let credit = shown["credit"].as_str().unwrap_or_else(|| panic!("{name} has no credit: {shown}"));
+        for part in [" by ", "https://", "https://creativecommons.org/licenses/by/4.0/", "Changed: "] {
+            assert!(credit.contains(part), "{name}: \"{part}\" is missing in {credit}");
+        }
+        assert!(include_str!("../README.md").contains(credit.split(" by ").next().unwrap()), "{name} is not in the README");
+    }
+    assert!(joedit::core::shared::AI_MODELS["speech"].credit.is_some() && joedit::core::shared::AI_MODELS["speakers"].credit.is_some());
+}
+
+#[test]
 fn install_song_downloads_the_main_models_before_loading_them() {
     let Some(py) = pack_python("song") else { return skip("song pack not installed") };
     fs::create_dir_all(&*DIR).unwrap();
@@ -750,6 +848,15 @@ fn a_program_that_got_a_crashed_workers_id_is_left_alone() {
     cli_in(&home, &home, &["jobs", "stop"], &[]);
     other.kill().unwrap();
     other.wait().unwrap();
+}
+
+#[test]
+fn stopping_a_program_spares_older_ones_whose_parent_had_its_id() {
+    use joedit::core::shared::{Program, with_descendants};
+    let program = |id, parent, started| Program { id, parent, started };
+    // 7 is a stranger: the program that started it had id 5 before this one, which came later.
+    let programs = [program(5, Some(1), 100), program(6, Some(5), 100), program(7, Some(5), 40), program(8, Some(6), 130), program(9, Some(7), 200)];
+    assert_eq!(with_descendants(5, &programs), [5, 6, 8]);
 }
 
 // Idle workers of these tests leave after 20 seconds anyway.
@@ -1052,6 +1159,250 @@ print("kept:", sorted(os.listdir(copies)))
     assert!(said.contains("stopped half way") && said.contains("whole: one"), "{said}");
     assert!(said.contains("again: one new revision: two"), "{said}");
     assert!(said.contains("kept: ['text_encoder-nf4-bfloat16-one', 'transformer-nf4-bfloat16-two']"), "{said}");
+}
+
+#[test]
+fn the_videogen_pack_leaves_the_card_after_every_clip() {
+    // Not every picture of a clip is wanted: also a clip that is not read to its end gives the card back.
+    let script = r#"from unittest.mock import MagicMock
+import types
+sys.modules["numpy"] = sys.modules["torch"] = MagicMock()
+import wan_torch
+said = []
+class Decoder:
+    def __init__(self, path, device): said.append("small decoder")
+    def decode(self, latents): yield from range(8)
+wan_torch.TinyDecoder = Decoder
+engine = wan_torch.Engine({"tiny": __file__})
+engine.turns = types.SimpleNamespace(clear=lambda: said.append("card free"))
+engine._decode = lambda model, latents: (said.append("full decoder"), iter(range(8)))[1]
+for places in ({"tiny": __file__}, {"tiny": "nowhere"}):
+    engine.places = places
+    for frame in engine.decode("wan-5b", MagicMock()):
+        if frame == 2:
+            break
+print(said)
+"#;
+    let Some(said) = pack_helpers("videogen", script) else { return };
+    assert_eq!(said.trim(), "['card free', 'small decoder', 'card free', 'card free', 'full decoder', 'card free']");
+}
+
+#[test]
+fn the_videogen_pack_lets_its_models_go_however_a_clip_ends() {
+    let script = r#"from unittest.mock import MagicMock
+import types
+sys.modules["numpy"] = sys.modules["torch"] = MagicMock()
+import wan_torch
+engine = wan_torch.Engine({"tiny": __file__})
+def state():
+    return " ".join([*engine.loaded, *engine.turns.there]) or "nothing"
+class Decoder:
+    def __init__(self, path, device): pass
+    def decode(self, latents): yield state()
+wan_torch.TinyDecoder = Decoder
+def begin(memory, ram):
+    engine.memory, engine.ram, engine.loaded = memory, ram, {"network": ("wan-5b", "14 GB"), "vae": ("wan-5b", "1 GB")}
+    engine.turns.parts, engine.turns.there = {"wan-5b": []}, ["wan-5b"]
+# Before it is turned into pictures, the video model goes, except where there is room for everything.
+for plan in (("gpu", 32), ("gpu", 64), ("full", 32)):
+    begin(*plan)
+    print(*plan, "while decoding:", next(engine.decode("wan-5b", MagicMock())))
+# However the clip ends.
+def ends(error):
+    def clip(*_):
+        begin("small", 32)
+        if error:
+            raise error
+        return {"model": "wan-5b"}
+    return clip
+for error in (None, joedit_pack.Cancelled(), RuntimeError("out of memory")):
+    run.make_clip = ends(error)
+    try:
+        run.make({"engine": engine}, None, None)
+    except BaseException:
+        pass
+    print("after", type(error).__name__, state())
+# Without the small decoder the clip says what to install.
+run.make_clip = ends(None)
+for run.TINY_FILE in (__file__, "nowhere"):
+    print("warned:", "joedit install videogen" in str(run.make({"engine": engine}, None, None).get("warnings")))
+"#;
+    let Some(said) = pack_helpers("videogen", script) else { return };
+    let expected = [
+        "gpu 32 while decoding: vae",
+        "gpu 64 while decoding: network vae",
+        "full 32 while decoding: network vae",
+        "after NoneType nothing",
+        "after Cancelled nothing",
+        "after RuntimeError nothing",
+        "warned: False",
+        "warned: True",
+    ];
+    assert_eq!(said.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn a_wrong_request_is_explained_and_the_next_song_starts_warm() {
+    // A worker of the song pack with stand-ins for the models and ACE-Step. It used to end after each of these.
+    let script = r#"import json, types
+from unittest.mock import MagicMock
+for name in ("acestep", "acestep.constants", "acestep.inference"):
+    sys.modules[name] = MagicMock()
+made = types.SimpleNamespace(success=True, audios=[{"path": "song.wav", "params": {"seed": 1}}])
+sys.modules["acestep.inference"].generate_music = lambda *_, **__: made
+joedit_pack.PACKS, joedit_pack.QUEUE = HOME, os.path.join(HOME, "queue")
+joedit_pack.GPU_LOCK, joedit_pack.IDLE_SECONDS = os.path.join(HOME, "gpu.lock"), 0.5
+run.CHECKPOINTS = HOME
+os.makedirs(os.path.join(HOME, "song"), exist_ok=True)
+os.makedirs(joedit_pack.QUEUE, exist_ok=True)
+requests = [["--model", "xl"], ["--bpm", "fast"], ["--task", "sing", "--model", "turbo"], ["--task", "repaint"], []]
+for n, more in enumerate(requests):
+    with open(os.path.join(joedit_pack.QUEUE, f"{n}.json"), "w") as file:
+        json.dump({"pack": "song", "args": [HOME, "--prompt", "x", *more]}, file)
+    os.utime(file.name, (n + 1, n + 1))
+loads = []
+def load():
+    loads.append(1)
+    return {"model": "turbo", "dit": None, "llm": None, "lm": None, "turns": None, "device": "cpu", "tier": "", "backend": None, "offload": False}
+out = sys.stdout
+joedit_pack._serve("song", run.parser, load, run.make)
+sys.stdout = out
+for n in range(len(requests)):
+    with open(os.path.join(joedit_pack.QUEUE, f"{n}.result.json")) as file:
+        answer = json.load(file)
+    print(answer["ok"], answer.get("error") or answer["result"]["file"])
+print("loaded", len(loads))
+"#;
+    let home = file("wrong-requests");
+    let _ = fs::remove_dir_all(&home);
+    let Some(said) = pack_helpers("song", &format!("HOME = {}\n{script}", quoted(&home))) else { return };
+    let expected = [
+        "False The \"xl\" song model is not installed. Run: joedit install song --extra xl",
+        "False argument --bpm: invalid int value: 'fast'",
+        "False sing uses the base model (the only one that adds a track to existing music).",
+        "False repaint needs --source (the music to work on).",
+        "True song.wav",
+        "loaded 1",
+    ];
+    assert_eq!(said.lines().collect::<Vec<_>>(), expected, "{said}");
+    // A model that did not start leaves nothing in the memory, on a Mac its MLX part neither.
+    let script = r#"import types
+from unittest.mock import MagicMock
+sys.modules["torch"] = MagicMock()
+run.CHECKPOINTS = HOME
+os.makedirs(os.path.join(HOME, run.MODELS["turbo"]), exist_ok=True)
+def start(**_):
+    dit.model, dit.mlx_decoder = "loaded", "loaded"
+    return "it broke", False
+dit = types.SimpleNamespace(initialize_service=start)
+try:
+    run.use_model({"model": None, "dit": dit, "offload": False, "offload_dit": False}, "turbo")
+except SystemExit as error:
+    print(error, dit.model, dit.mlx_decoder)
+"#;
+    let Some(said) = pack_helpers("song", &format!("HOME = {}\n{script}", quoted(&home))) else { return };
+    assert_eq!(said.trim(), "ACE-Step music model turbo failed to load: it broke None None");
+    // The videogen pack with a file that is no picture.
+    let script = r#"import types
+from unittest.mock import MagicMock
+def broken(path):
+    raise OSError("cannot identify image file")
+sys.modules["numpy"], sys.modules["PIL"] = MagicMock(), types.SimpleNamespace(Image=types.SimpleNamespace(open=broken), ImageOps=None)
+try:
+    run.picture("notes.txt", 64, 64)
+except SystemExit as error:
+    print(error)
+"#;
+    let Some(said) = pack_helpers("videogen", script) else { return };
+    assert!(said.contains("This picture can't be read") && said.contains("notes.txt"), "{said}");
+}
+
+#[test]
+fn the_image_pack_finds_its_model_in_a_folder_with_brackets() {
+    let folder = file("joEdit [4.1]");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(Path::new(&folder).join("0.safetensors"), "").unwrap();
+    let script = format!("print('found', len(list(run.TextReader(None, {}).files)))", quoted(&folder));
+    let Some(said) = pack_helpers("image", &script) else { return };
+    assert!(said.contains("found 1"), "{said}");
+}
+
+#[test]
+fn the_parts_of_a_packs_models_take_turns_on_a_small_card() {
+    // Stand-ins for PyTorch's tensors and models: a weight knows where it is.
+    let script = r#"import types
+from unittest.mock import MagicMock
+GB = 1024**3
+
+class Tensor:
+    def __init__(self, dtype="bf16", place="cpu", source="memory"):
+        self.dtype, self.shape, self.nbytes, self.place, self.source = dtype, (1,), 2 * GB, place, source
+    def to(self, place):
+        global room
+        if place == "cuda":
+            room -= 1
+            if room < 0:
+                raise RuntimeError("out of memory")
+        return Tensor(self.dtype, place, self.source)
+    def cpu(self):
+        return self.to("cpu")
+
+class Model:
+    def __init__(self, dtype="bf16"):
+        self.weight, self.second = (types.SimpleNamespace(data=Tensor(dtype), quant_state=None) for _ in range(2))
+    def named_parameters(self):
+        return [("weight", self.weight), ("second", self.second)]
+    def modules(self):
+        return []
+
+free, room = 8, 100
+torch = sys.modules["torch"] = MagicMock()
+torch.cuda.mem_get_info = lambda: (free * GB, 8 * GB)
+sys.modules["safetensors"] = sys.modules["safetensors.torch"] = types.SimpleNamespace(load_file=lambda file: {"weight": Tensor(source="file"), "second": Tensor(source="file")})
+os.makedirs(HOME, exist_ok=True)
+open(os.path.join(HOME, "model.safetensors"), "w").close()
+models = {"reader": Model(), "painter": Model(), "other": Model("float32")}
+turns = joedit_pack.Turns()
+for name, model in models.items():
+    turns.add(name, model, HOME)
+where = lambda: " ".join(f"{model.weight.data.source}:{model.weight.data.place}" for model in models.values())
+print("waiting", where())
+turns.give("reader")
+print("reader", where())
+turns.give("painter")
+print("painter", where())
+turns.give("reader", beside=1)
+print("both", where())
+free = 2.5
+turns.give("other", beside=1)
+print("no room", where())
+turns.clear()
+print("nobody", where())
+# The card fills up after one weight of two: that one does not stay there, and the next turn works.
+room = 1
+try:
+    turns.give("reader")
+except RuntimeError as error:
+    print(error, where(), turns.there)
+room = 100
+turns.give("reader")
+print("again", where(), models["reader"].second.data.place)
+"#;
+    let script = format!("HOME = {}\n{script}", quoted(&file("turns")));
+    let Some(said) = pack_helpers("image", &script) else { return };
+    let said: Vec<&str> = said.lines().collect();
+    // Weights wait in their files, except those the program holds as other numbers than the file does.
+    let expected = [
+        "waiting file:cpu file:cpu memory:cpu",
+        "reader file:cuda file:cpu memory:cpu",
+        "painter file:cpu file:cuda memory:cpu",
+        "both file:cuda file:cuda memory:cpu",
+        "no room file:cpu file:cpu memory:cuda",
+        "nobody file:cpu file:cpu memory:cpu",
+        "out of memory file:cpu file:cpu memory:cpu []",
+        "again file:cuda file:cpu memory:cpu cuda",
+    ];
+    assert_eq!(said, expected);
 }
 
 // Run a script with a pack's run.py loaded as `run`, without the pack's AI libraries (they load only when it works), so

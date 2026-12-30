@@ -14,6 +14,7 @@
 # The models (several GB) download into checkpoints/ next to this pack's environment when it is installed;
 # `install song --extra sft,base,xl` adds the bigger models (JOEDIT_EXTRA).
 import argparse
+import contextlib
 import os
 import sys
 import warnings
@@ -27,6 +28,9 @@ warnings.filterwarnings("ignore")
 # base can also add a track to existing music (sing); xl is the 4-billion-parameter sft (best, biggest).
 MODELS = {"turbo": "acestep-v15-turbo", "sft": "acestep-v15-sft", "base": "acestep-v15-base", "xl": "acestep-v15-xl-sft"}
 STEPS = {"turbo": 8, "sft": 32, "base": 32, "xl": 32}
+# How much of the work goes into a song's outline (the noisy first steps) rather than its detail: ACE-Step's own
+# setting for every model in its app and its server.
+SHIFT = 3.0
 
 parser = argparse.ArgumentParser()
 parser.add_argument("folder")
@@ -56,7 +60,7 @@ CHECKPOINTS = os.environ["ACESTEP_CHECKPOINTS_DIR"]
 
 def load(downloading=False):
     import torch
-    from acestep.gpu_config import find_best_lm_model_on_disk, get_gpu_config, resolve_lm_backend
+    from acestep.gpu_config import find_best_lm_model_on_disk, get_global_gpu_config, get_gpu_config, resolve_lm_backend
     from acestep.handler import AceStepHandler
     from acestep.llm_inference import LLMHandler
 
@@ -72,18 +76,148 @@ def load(downloading=False):
     # vLLM is the fast engine on Linux NVIDIA; Windows has no vLLM, so it uses plain PyTorch ("pt"); Macs use MLX.
     backend = "pt" if sys.platform == "win32" else resolve_lm_backend(None, gpu)
 
-    llm = LLMHandler()
+    device = "mps" if apple else "cuda" if torch.cuda.is_available() else "cpu"
+    models = {"dit": light_handler() if apple else AceStepHandler(), "model": None, "llm": LLMHandler(), "lm": lm_model, "backend": backend if lm_model else None,
+              "offload": offload, "offload_dit": gpu.offload_dit_to_cpu_default, "tier": gpu.tier, "device": device,
+              "turns": joedit_pack.Turns() if offload and device == "cuda" else None}
+    load_quickly()
+    # On all but the biggest cards ACE-Step stops planning a song after 8 minutes, and the rest of a longer one is silent.
+    # (By its own notes the length hardly changes what a song takes of the card.)
+    get_global_gpu_config().max_duration_with_lm = 600
+    # The music model first: loading it takes more memory than keeping it does.
+    use_model(models, "turbo")
     if lm_model:
-        status, ok = llm.initialize(
+        status, ok = models["llm"].initialize(
             checkpoint_dir=CHECKPOINTS, lm_model_path=lm_model, backend=backend, device="auto", offload_to_cpu=offload, dtype=None,
         )
         if not ok:
             raise SystemExit(f"ACE-Step language model failed to load: {status}")
-    device = "mps" if apple else "cuda" if torch.cuda.is_available() else "cpu"
-    models = {"dit": AceStepHandler(), "model": None, "llm": llm, "lm": lm_model, "backend": backend if lm_model else None,
-              "offload": offload, "offload_dit": gpu.offload_dit_to_cpu_default, "tier": gpu.tier, "device": device}
-    use_model(models, "turbo")
+    if models["turns"] and models["backend"] == "pt":
+        turns, llm = models["turns"], models["llm"]
+        turns.add("llm", llm.llm, os.path.join(CHECKPOINTS, lm_model))
+        llm._load_model_context = lambda: turn(turns, "llm")
+    if apple:
+        torch.mps.empty_cache()  # what loading left behind
     return models
+
+
+def load_quickly():
+    """Three slow things in ACE-Step's language model, without what makes them slow."""
+    import torch
+    from acestep import llm_inference
+    from transformers.models.qwen3 import modeling_qwen3
+
+    tokenizer, model = llm_inference.AutoTokenizer, llm_inference.AutoModelForCausalLM
+
+    class Tokenizer:
+        # 65,000 of its words are special, and transformers compares each with all the others (13 s) when it gets them as a
+        # list. The tokenizer's own file has them too, marked as special.
+        from_pretrained = staticmethod(lambda path, **options: tokenizer.from_pretrained(path, additional_special_tokens=[], **options))
+
+    class Model:
+        # As the numbers in the file, not first as twice as big ones.
+        from_pretrained = staticmethod(lambda path, **options: model.from_pretrained(path, torch_dtype="auto", **options))
+
+    llm_inference.AutoTokenizer, llm_inference.AutoModelForCausalLM = Tokenizer, Model
+    if torch.cuda.is_available():
+        # Two steps for the card instead of six, 113 times a word: a quarter less time, as exact. (In one step it is less exact.)
+        modeling_qwen3.Qwen3RMSNorm.forward = lambda norm, x: norm.weight * torch.nn.functional.rms_norm(x, norm.weight.shape, None, norm.variance_epsilon)
+
+
+working = []  # the parts of the models at work now, the innermost last
+
+
+@contextlib.contextmanager
+def turn(turns, name):
+    """ACE-Step's own way to put a part on the card copies it there and back up to three times a song."""
+    turns.give(name, beside=1.2)
+    working.append(name)
+    try:
+        yield
+    finally:
+        working.pop()
+        if working:  # (the part it was called from may have made room)
+            turns.give(working[-1], beside=1.2)
+
+
+def light_handler():
+    """ACE-Step's handler for Macs, lighter: ACE-Step runs the music model in MLX but keeps PyTorch's copy of it too, and
+    everything in 32-bit, which fills a 24 GB Mac. Here that copy goes once MLX has it, and the models run in bfloat16,
+    the precision they are published in (and run in on NVIDIA)."""
+    import gc
+
+    import mlx.core as mx
+    import torch
+    from acestep.handler import AceStepHandler
+    from mlx.utils import tree_map
+
+    half = lambda value: value.astype(mx.bfloat16)
+    # The decoder that makes the sound runs in float16: half the memory at its peak, and what that changes is 51 dB
+    # under the music (its own error is 14 dB under it).
+    os.environ.setdefault("ACESTEP_MLX_VAE_FP16", "1")
+
+    def failed(**_):
+        # ACE-Step calls this while it handles the error that stopped MLX: that one is told.
+        error = sys.exc_info()[1]
+        reason = f"{type(error).__name__}: {error}"
+        if any(word in reason.lower() for word in ("memory", "malloc", "allocat")):
+            raise RuntimeError(f"the music model ran out of memory: close other programs, or make a shorter song ({reason})")
+        raise RuntimeError(f"the music model stopped ({reason})")
+
+    class LightHandler(AceStepHandler):
+        def _load_main_model_from_checkpoint(self, **options):
+            self.dtype = torch.bfloat16
+            return super()._load_main_model_from_checkpoint(**options)
+
+        def _init_mlx_dit(self, compile_model=False):
+            if not super()._init_mlx_dit(compile_model):
+                return False
+            decoder, rope = self.mlx_decoder, self.mlx_decoder.rotary_emb
+            self.model.decoder = None
+            self.model.generate_audio = failed  # what ACE-Step tries when MLX fails: PyTorch's copy, which is gone
+            decoder.update(tree_map(half, decoder.parameters()))
+            rope._cos, rope._sin = half(rope._cos), half(rope._sin)
+            mx.eval(decoder.parameters(), rope._cos, rope._sin)
+            # The time of each step is worked out in 32-bit, then used in 16-bit.
+            for name in ("time_embed", "time_embed_r"):
+                setattr(decoder, name, lambda t, embed=getattr(decoder, name): tuple(half(value) for value in embed(t)))
+
+            def step(hidden_states, timestep, timestep_r, encoder_hidden_states, context_latents, **options):
+                velocity, cache = decoder(half(hidden_states), timestep, timestep_r, half(encoder_hidden_states), half(context_latents), **options)
+                return velocity.astype(mx.float32), cache
+
+            self.mlx_decoder = step
+            # What stays shares its blocks of memory with the copy that went: only moving it out and back frees them.
+            staying = [self.model, self.text_encoder, self.vae]
+            for part in staying:
+                part.to("cpu")
+            gc.collect()
+            torch.mps.empty_cache()
+            mx.clear_cache()
+            for part in staying:
+                part.to("mps")
+            return True
+
+        def _mlx_run_diffusion(self, **options):
+            # The finished song's latents stay in 32-bit for the decoder that makes the sound.
+            self.dtype = torch.float32
+            try:
+                return super()._mlx_run_diffusion(**options)
+            finally:
+                self.dtype = torch.bfloat16
+
+    return LightHandler()
+
+
+def drop_model(models):
+    """Free the music model's memory."""
+    import gc
+    import torch
+
+    models["model"] = models["dit"].model = models["dit"].mlx_decoder = None
+    gc.collect()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
 
 
 def use_model(models, name):
@@ -91,32 +225,28 @@ def use_model(models, name):
     if models["model"] == name:
         return
     if not os.path.isdir(os.path.join(CHECKPOINTS, MODELS[name])):
-        raise ValueError(f'The "{name}" song model is not installed. Run: joedit install song --extra {name}')
+        raise SystemExit(f'The "{name}" song model is not installed. Run: joedit install song --extra {name}')
     # Free the model in use first (ACE-Step only does this on NVIDIA), so two never share the memory.
     if models["model"]:
-        import gc
-        import torch
-        dit = models["dit"]
-        dit.model = None
-        dit.mlx_decoder = None
-        models["model"] = None
-        gc.collect()
-        if torch.backends.mps.is_available():
-            torch.mps.empty_cache()
+        drop_model(models)
     status, ok = models["dit"].initialize_service(
         project_root=home, config_path=MODELS[name], device="auto",
         offload_to_cpu=models["offload"], offload_dit_to_cpu=models["offload_dit"],
     )
+    if not ok:  # what did load must not stay; the next request loads its own model
+        drop_model(models)
     if not ok and "out of memory" in status:
-        # The worker stays usable: the next request loads its own model.
-        models["dit"].model = None
-        import gc
-        gc.collect()
-        raise ValueError(f'The "{name}" song model does not fit in this computer\'s free memory '
-                         "(xl needs about 20 GB on Apple Silicon, where it runs in 32-bit, and about 10 GB on NVIDIA). "
+        raise SystemExit(f'The "{name}" song model does not fit in this computer\'s free memory '
+                         "(xl needs about 10 GB for itself). "
                          "Use --model turbo or sft, or close other programs.")
     if not ok:
         raise SystemExit(f"ACE-Step music model {name} failed to load: {status}")
+    if models["turns"]:
+        turns, dit = models["turns"], models["dit"]
+        for part, folder, kind in (("model", MODELS[name], dit.dtype), ("vae", "vae", dit._get_vae_dtype()), ("text_encoder", "Qwen3-Embedding-0.6B", dit.dtype)):
+            turns.add(part, getattr(dit, part).to(kind), os.path.join(CHECKPOINTS, folder))
+        dit.silence_latent = dit.silence_latent.to("cuda", dit.dtype)
+        dit._load_model_context = lambda part: turn(turns, part)
     models["model"] = name
 
 
@@ -157,10 +287,10 @@ def seed_everything(seed, device):
 
 
 def instrumental_form(duration):
-    """Section tags for an instrumental of this length: a form for the model to follow."""
-    if duration < 25:
+    """Section tags for an instrumental of this length (joEdit asks for about 4 s more than the song gets): a form for the model to follow."""
+    if duration < 28:
         return "[Instrumental]"
-    parts = ["Intro", "Verse", "Chorus", "Outro"] if duration < 50 else ["Intro", "Verse", "Chorus", "Verse", "Chorus", "Bridge", "Chorus", "Outro"]
+    parts = ["Intro", "Verse", "Chorus", "Outro"] if duration < 54 else ["Intro", "Verse", "Chorus", "Verse", "Chorus", "Bridge", "Chorus", "Outro"]
     return "\n\n".join(f"[{part}]\n[Instrumental]" for part in parts)
 
 
@@ -170,9 +300,9 @@ def make(models, args, progress):
 
     name = args.model or ("base" if args.task == "sing" else "turbo")
     if args.task == "sing" and name != "base":
-        raise ValueError("sing uses the base model (the only one that adds a track to existing music).")
+        raise SystemExit("sing uses the base model (the only one that adds a track to existing music).")
     if args.task != "song" and not args.source:
-        raise ValueError(f"{args.task} needs --source (the music to work on).")
+        raise SystemExit(f"{args.task} needs --source (the music to work on).")
     if models["model"] != name:
         progress(phase=f"loading the {name} model")
         use_model(models, name)
@@ -181,7 +311,7 @@ def make(models, args, progress):
 
     lyrics = args.lyrics.strip()
     common = dict(caption=args.prompt, bpm=args.bpm, inference_steps=args.steps or STEPS[name], seed=args.seed, guidance_scale=args.guidance,
-                  keyscale=args.key, timesignature=args.time)
+                  keyscale=args.key, timesignature=args.time, shift=SHIFT)
     if args.task == "song":
         params = GenerationParams(
             task_type="text2music", thinking=bool(models["lm"]),  # the language model plans the song first when there is one
@@ -213,7 +343,11 @@ def make(models, args, progress):
     config = GenerationConfig(batch_size=1, audio_format="wav", use_random_seed=not fixed, seeds=[args.seed] if fixed else None)
     # ACE-Step reports progress as a fraction with a description.
     report = lambda fraction, desc=None, **_: progress(round(fraction * 100), 100, phase=desc)
-    result = generate_music(models["dit"], models["llm"], params=params, config=config, save_dir=args.folder, progress=report)
+    try:
+        result = generate_music(models["dit"], models["llm"], params=params, config=config, save_dir=args.folder, progress=report)
+    finally:
+        if models["turns"]:
+            models["turns"].clear()
     if not result.success:
         raise SystemExit(f"Song generation failed: {result.status_message}")
     audio = result.audios[0]
