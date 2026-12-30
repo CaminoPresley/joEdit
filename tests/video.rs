@@ -2038,7 +2038,7 @@ fn size(path: &str) -> u64 {
 fn wait_until(what: &str, done: impl Fn() -> bool) {
     let start = std::time::Instant::now();
     while !done() {
-        assert!(start.elapsed().as_secs() < 60, "still waiting: {what}");
+        assert!(start.elapsed().as_secs() < 300, "still waiting: {what}"); // (the lowest priority: on a busy computer it gets little time)
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
@@ -2081,17 +2081,52 @@ fn a_video_edited_while_it_is_compressed_stays_as_edited() {
     let (path, new) = (file("edited-meanwhile.mp4"), file("edited-new.mp4"));
     made_by_hardware(&path, 20.0);
     made_by_hardware(&new, 1.0);
-    let (result, edit) = std::thread::scope(|scope| {
-        let result = scope.spawn(|| make_smaller(&path, "h264", false));
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        // (Windows does not replace a file that ffmpeg reads.)
-        let edited = fs::rename(&new, &path).is_ok();
-        (result.join().unwrap().unwrap(), edited.then(|| frame_count(&path)))
+    let result = std::thread::scope(|scope| {
+        let result = scope.spawn(|| make_smaller(&path, "h264", true));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        // (Windows would refuse this if ffmpeg had opened the file itself.)
+        fs::rename(&new, &path).unwrap();
+        result.join().unwrap().unwrap()
     });
-    match edit {
-        Some(frames) => assert!(matches!(result, Smaller::Changed) && frames == 30 && is_hardware_made(&path)),
-        None => assert!(cfg!(windows) && matches!(result, Smaller::Done { .. })),
-    }
+    assert!(matches!(result, Smaller::Changed) && frame_count(&path) == 30 && is_hardware_made(&path));
+}
+
+// Only Windows keeps a file from being replaced while a program has it open.
+#[cfg(windows)]
+#[test]
+fn a_video_open_in_a_player_is_compressed_later() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    let (big, output, jobs) = (file("open-big.mp4"), file("open.mp4"), file("open-jobs"));
+    made_by_hardware(&big, 20.0);
+    let env = [("JOEDIT_JOBS", jobs.as_str()), ("JOEDIT_COMPRESS", "0.008"), ("JOEDIT_COMPRESS_ON_BATTERY", "1")];
+    let notes = |what: &str| fs::read_dir(Path::new(&jobs).join("compress")).into_iter().flatten().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(what)).count();
+    assert_eq!(cli_with(&["video", "convert", &big, &output], &env).code, 0);
+    let before = size(&output);
+    wait_until("ffmpeg", || notes("part") == 1);
+    let player = fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(&output).unwrap();
+    wait_until("the end of the first try", || notes("part") == 0);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!((size(&output), notes("waiting"), notes("part")), (before, 1, 0));
+    drop(player);
+    wait_until("the smaller file", || notes("waiting") == 0);
+    assert!(size(&output) < before * 9 / 10, "{} of {before}", size(&output));
+}
+
+// A file moved from another folder would bring that folder's rights.
+#[cfg(windows)]
+#[test]
+fn a_compressed_video_keeps_the_access_rights_of_its_folder() {
+    let folder = file("shared-folder");
+    fs::create_dir_all(&folder).unwrap();
+    let run = |args: &[&str]| String::from_utf8_lossy(&std::process::Command::new("icacls").args(args).output().unwrap().stdout).into_owned();
+    run(&[&folder, "/grant", "*S-1-1-0:(OI)(CI)R"]); // everyone may read what is in it
+    let path = Path::new(&folder).join("shared.mp4").to_string_lossy().into_owned();
+    made_by_hardware(&path, 1.0);
+    let rights = run(&[&path]);
+    ok(&["video", "compress", &path]);
+    assert!(!is_hardware_made(&path));
+    assert_eq!(run(&[&path]), rights);
 }
 
 #[test]

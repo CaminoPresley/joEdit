@@ -4036,7 +4036,7 @@ pub enum Smaller {
     Done { was: u64, size: u64 },
     /// The file stays as it is, and why.
     Kept(&'static str),
-    /// The file was edited or replaced in the meantime.
+    /// The file was edited or replaced in the meantime, or (on Windows) another program has it open.
     Changed,
 }
 
@@ -4048,6 +4048,8 @@ pub fn make_smaller(file: &str, codec: &str, behind: bool) -> Result<Smaller> {
     let Some(before) = file_state(path) else { return Ok(Smaller::Changed) };
     fs::create_dir_all(&*COMPRESSING)?;
     let part = path_string(COMPRESSING.join(format!("part-{}.{}", random_id(8), extension(&real))));
+    // On Windows a file moved here would bring the access rights of the folder it comes from. A copy gets those of this one.
+    let ready = if cfg!(windows) { temporary_sibling(&real) } else { part.clone() };
     let result = (|| -> Result<Smaller> {
         compress(&real, &part, codec, behind)?;
         let size = fs::metadata(&part)?.len();
@@ -4059,6 +4061,9 @@ pub fn make_smaller(file: &str, codec: &str, behind: bool) -> Result<Smaller> {
         }
         let sum = sha256_of(path)?;
         let facts = fs::metadata(path)?;
+        if ready != part {
+            fs::copy(&part, &ready)?;
+        }
         // No command may start while the file is replaced, and none may be working.
         let mut nobody = behind.then(|| only_one(WORKING));
         while matches!(nobody, Some(None)) {
@@ -4069,9 +4074,11 @@ pub fn make_smaller(file: &str, codec: &str, behind: bool) -> Result<Smaller> {
             return Ok(Smaller::Changed);
         }
         if cfg!(unix) {
-            fs::set_permissions(&part, facts.permissions())?; // (Windows keeps them with the folder)
+            fs::set_permissions(&part, facts.permissions())?;
         }
-        move_into_place(&part, &real, || false)?;
+        if let Err(error) = move_into_place(&ready, &real, || false) {
+            return if behind && is_open(&real) { Ok(Smaller::Changed) } else { Err(error) };
+        }
         // It is the same video: it keeps its time, and those who know it by its size are told.
         let _ = fs::OpenOptions::new().write(true).open(path).and_then(|file| file.set_modified(facts.modified()?));
         forget_probe(path);
@@ -4080,7 +4087,7 @@ pub fn make_smaller(file: &str, codec: &str, behind: bool) -> Result<Smaller> {
         write_json_file(compress_note("done", &named), &note)?;
         Ok(Smaller::Done { was: before.length, size })
     })();
-    let _ = fs::remove_file(&part);
+    let _ = (fs::remove_file(&part), fs::remove_file(&ready));
     // Edited while it was read: then whatever was found is not about the file that is there now.
     let done = matches!(result, Ok(Smaller::Done { .. }));
     if !done && file_state(path).as_ref() != Some(&before) { Ok(Smaller::Changed) } else { result }
@@ -4094,17 +4101,23 @@ pub fn compress(input: &str, output: &str, codec: &str, behind: bool) -> Result<
         "av1" => strings!["-c:v", "libsvtav1", "-preset", "6", "-crf", "24"],
         other => bail!("--codec is h264, hevc or av1 (not \"{other}\")."),
     };
-    let mut args = [counted_ffmpeg(), strings!["-i", input, "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-c", "copy"], picture].concat();
-    args.extend(strings!["-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-enc_time_base:v", "demux", output]);
-    if behind {
-        // Half of the processor at most: somebody may be playing a game.
-        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().div_ceil(2));
-        args.splice(args.len() - 1..args.len() - 1, strings!["-threads", threads]);
-    }
+    let (reading, writing) = if behind { (part_of_processor(6), part_of_processor(3)) } else { (0, 0) };
+    let mut args = [counted_ffmpeg(), strings!["-threads", reading, "-i", input, "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-c", "copy"], picture].concat();
+    args.extend(strings!["-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-threads", writing, output]);
     let args = bt709(&args);
-    let frames = run("ffprobe", &["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "default=nk=1:nw=1", input])?;
-    let (succeeded, said, messages) = run_behind(&args, behind)?;
+    let count = strings!["-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "default=nk=1:nw=1", input];
+    let (counted, frames, messages) = run_behind(&FFPROBE, &count, input, behind)?;
+    if !counted {
+        bail!("ffprobe failed: {}", messages.trim());
+    }
+    let (succeeded, said, messages) = run_behind(&FFMPEG, &args, input, behind)?;
     all_encoded(&args, succeeded, &said, &messages, js_number(frames.lines().next().unwrap_or("")) as u64)
+}
+
+// How many threads are this part of the processor (3: a third). Behind, ffmpeg gets about half in all: somebody may be
+// playing a game.
+fn part_of_processor(part: usize) -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| cores.get().div_ceil(part))
 }
 
 // Does every frame of the new video look like the old one's? The new ones have an SSIM of 0.94 (heavy moving grain) to 0.99;
@@ -4113,8 +4126,11 @@ fn looks_the_same(new: &str, old: &str, behind: bool) -> Result<bool> {
     const LEAST: f64 = 0.85;
     let frames = "settb=1/1000,setpts=N,format=yuv420p"; // the first with the first, and so on
     let compare = format!("[0:v:0]{frames}[new];[1:v:0]{frames}[old];[new][old]ssim=stats_file=-");
-    let args = strings!["-hide_banner", "-loglevel", "error", "-i", new, "-i", old, "-lavfi", compare, "-f", "null", "-"];
-    let (succeeded, said, messages) = run_behind(&args, behind)?;
+    // (Two videos are read and compared at the same time: a share for each.)
+    let threads = if behind { part_of_processor(6) } else { 0 };
+    let read = |file: &str| strings!["-threads", threads, "-i", file];
+    let args = [strings!["-hide_banner", "-loglevel", "error", "-filter_complex_threads", threads], read(new), read(old), strings!["-lavfi", compare, "-f", "null", "-"]].concat();
+    let (succeeded, said, messages) = run_behind(&FFMPEG, &args, old, behind)?;
     if !succeeded {
         bail!("ffmpeg failed: {}", messages.trim());
     }
@@ -4122,12 +4138,18 @@ fn looks_the_same(new: &str, old: &str, behind: bool) -> Result<bool> {
     Ok(alike.peek().is_some() && alike.all(|ssim| ssim >= LEAST))
 }
 
-// Run ffmpeg: whether it worked, what it wrote, and its messages. behind: hold it still while a joEdit command works.
-fn run_behind(args: &[String], behind: bool) -> Result<(bool, String, String)> {
+// Run ffmpeg or ffprobe: whether it worked, what it wrote, and its messages. behind: hold it still while a joEdit command works, and
+// open `file`, the video it reads, for it: on Windows nobody could edit, move or delete a file that ffmpeg opened itself.
+fn run_behind(program: &str, args: &[String], file: &str, behind: bool) -> Result<(bool, String, String)> {
     let ((messages, stderr), (said, stdout)) = (Messages::new()?, Messages::new()?);
-    let mut command = Process::new(FFMPEG.as_str());
-    command.args(args).stdin(Stdio::null()).stdout(stdout).stderr(stderr);
-    let mut child = spawn_safely(&mut command).map_err(|error| not_installed("ffmpeg", error))?;
+    let mut command = Process::new(program);
+    if behind {
+        // "fd:" is its standard input, read as a file.
+        command.args(args.iter().map(|arg| if arg == file { "fd:" } else { arg })).stdin(fs::File::open(file)?);
+    } else {
+        command.args(args).stdin(Stdio::null());
+    }
+    let mut child = spawn_safely(command.stdout(stdout).stderr(stderr)).map_err(|error| not_installed("ffmpeg", error))?;
     let mut held = false;
     let ended = loop {
         if let Some(ended) = child.try_wait()? {
