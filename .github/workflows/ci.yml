@@ -26,11 +26,11 @@ jobs:
             part: films
             tests: --test movie
           - os: blacksmith-4vcpu-windows-2025
-            part: effects and pages
-            tests: --test fx --test graphics
+            part: effects, pages and engine
+            tests: --test fx --test graphics --test engine
           - os: blacksmith-4vcpu-windows-2025
             part: the rest
-            tests: $(ls tests/*.rs | grep -vE '/(movie|fx|graphics).rs' | sed -E 's|tests/(.*).rs|--test \1|')
+            tests: $(ls tests/*.rs | grep -vE '/(movie|fx|graphics|engine).rs' | sed -E 's|tests/(.*).rs|--test \1|')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:

@@ -15,14 +15,13 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 include!("core/pins.rs");
 
 fn main() {
+    let start = SystemTime::now();
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=libs/ffmpeg");
-    println!("cargo:rerun-if-changed=libs/onnxruntime");
-    println!("cargo:rerun-if-changed=libs/audio");
     println!("cargo:rerun-if-changed=core/pins.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=packs");
@@ -50,11 +49,32 @@ fn main() {
     {
         println!("cargo:warning={error}");
     }
-    if std::env::var("JOEDIT_SKIP_FFMPEG").is_ok_and(|v| !v.is_empty()) {
-        return;
-    }
-    if let Err(error) = fetch_ffmpeg(&manifest.join("libs").join("ffmpeg"), &os, &arch) {
+    if !std::env::var("JOEDIT_SKIP_FFMPEG").is_ok_and(|v| !v.is_empty())
+        && let Err(error) = fetch_ffmpeg(&manifest.join("libs").join("ffmpeg"), &os, &arch)
+    {
         panic!("Could not get FFmpeg for joEdit: {error}\n(set JOEDIT_SKIP_FFMPEG=1 to build without it and use an ffmpeg on the PATH)");
+    }
+    for name in ["ffmpeg", "onnxruntime", "audio"] {
+        watch(&manifest, name, start);
+    }
+}
+
+// Run this build step again when a fetched file changes or is gone. Files fetched just now are dated before this
+// build: Cargo would take newer ones for a change and compile joEdit a second time.
+fn watch(manifest: &Path, name: &str, start: SystemTime) {
+    let folder = manifest.join("libs").join(name);
+    let files = files_in(&folder);
+    if files.is_empty() {
+        println!("cargo:rerun-if-changed=libs/{name}");
+    }
+    for file in files {
+        println!("cargo:rerun-if-changed=libs/{name}/{file}");
+        let path = folder.join(&file);
+        if fs::metadata(&path).and_then(|about| about.modified()).is_ok_and(|date| date >= start)
+            && let Ok(fetched) = fs::File::options().write(true).open(&path)
+        {
+            let _ = fetched.set_modified(start - Duration::from_secs(60));
+        }
     }
 }
 
