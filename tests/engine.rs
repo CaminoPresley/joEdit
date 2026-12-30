@@ -109,6 +109,7 @@ fn a_changed_or_replaced_file_is_probed_again() {
     // And by another program, which gives it back its length and time.
     put(&path, &new);
     assert_eq!(width(), 128);
+    std::thread::sleep(std::time::Duration::from_millis(200)); // (Linux' clock for files goes in steps, on a busy computer in long ones)
     put(&path, &old);
     assert_eq!(width(), 64, "written in place, with its old time");
 }
