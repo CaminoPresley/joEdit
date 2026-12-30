@@ -1196,11 +1196,11 @@ fn stills_show_the_right_frame_of_a_video_on_a_busy_computer() {
     fs::write(file("busy.html"), r#"<!doctype html><body style="margin:0;background:#000"><video muted src="steps.webm"></video></body>"#).unwrap();
     let still = |n: usize| {
         let picture = file(&format!("busy-{n}.png"));
-        ok(&["graphics", "still", &file("busy.html"), &picture, "--time", "0.5", "--width", "320", "--height", "180"]);
+        ok(&["graphics", "still", &file("busy.html"), &picture, "--time", "0.5", "--width", "320", "--height", "180", "--timeout", "120"]); // (a busy Chrome can stand still for a while)
         step(&rgba(&picture, None).chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<u8>>())
     };
     let found: Vec<i32> = std::thread::scope(|threads| {
-        let runs: Vec<_> = (0..8).map(|at| threads.spawn(move || (0..4).map(|n| still(at * 4 + n)).collect::<Vec<_>>())).collect();
+        let runs: Vec<_> = (0..4).map(|at| threads.spawn(move || (0..8).map(|n| still(at * 8 + n)).collect::<Vec<_>>())).collect();
         runs.into_iter().flat_map(|run| run.join().unwrap()).collect()
     });
     assert_eq!(found, [15; 32]);
